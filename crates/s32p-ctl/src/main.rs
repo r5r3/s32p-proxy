@@ -317,6 +317,16 @@ enum UserCmd {
     Add(UserAddArgs),
     Rm(UserRmArgs),
     Ls,
+    /// Change a user's username, uid and/or gid in place. Access key and
+    /// secret are kept, so the user's clients keep working.
+    ///
+    /// `--username` alone re-derives uid and gid from the new name's passwd
+    /// entry (like `user add`); explicit `--uid` / `--gid` override. The
+    /// result is checked against passwd: a username that does not resolve,
+    /// or resolves to a different uid, is refused unless `--force` — that
+    /// shape is what a recycled account looks like, and the proxy would
+    /// refuse to spawn for it anyway (`workers.identity_check`).
+    Edit(UserEditArgs),
     /// Check every user's `(username, uid, gid)` against this host's passwd
     /// database and report entries that no longer match.
     ///
@@ -326,6 +336,115 @@ enum UserCmd {
     /// workers for `unknown_user` and `uid_mismatch` entries
     /// (`workers.identity_check`); `gid_mismatch` is spawned with a warning.
     Verify(UserVerifyArgs),
+}
+
+#[derive(Args, Debug)]
+struct UserEditArgs {
+    /// The key to edit. This never changes — access keys are what clients
+    /// and ACL grants are bound to.
+    #[arg(long)]
+    access_key: String,
+
+    /// New POSIX user name. Lower-cased like `user add`.
+    #[arg(long)]
+    username: Option<String>,
+
+    /// New numeric uid.
+    #[arg(long)]
+    uid: Option<u32>,
+
+    /// New numeric gid.
+    #[arg(long)]
+    gid: Option<u32>,
+
+    /// Write even if the result does not match this host's passwd database.
+    #[arg(long)]
+    force: bool,
+}
+
+/// One field changed by `user edit`, for the confirmation printout.
+#[derive(Debug, PartialEq, Eq)]
+struct FieldChange {
+    field: &'static str,
+    from:  String,
+    to:    String,
+}
+
+/// Apply a `user edit` to an existing document. `lookup` resolves a username
+/// to passwd ids (injected so the rules can be tested without a fixture
+/// account). Returns the new document and the list of fields that changed;
+/// an empty list means the edit was a no-op.
+///
+/// Rules:
+/// - `--username` without `--uid`/`--gid` re-derives the missing ids from the
+///   new name's passwd entry when it resolves; when it does not, the stored
+///   ids are kept (the caller's passwd check will then flag it).
+/// - explicit `--uid` / `--gid` always win.
+/// - access key and secret are never touched.
+fn apply_user_edit(
+    mut doc: UserDoc,
+    args: &UserEditArgs,
+    lookup: impl Fn(&str) -> Result<Option<s32p_directory::posix_users::PosixIds>>,
+) -> Result<(UserDoc, Vec<FieldChange>)> {
+    if args.username.is_none() && args.uid.is_none() && args.gid.is_none() {
+        return Err(anyhow!("nothing to change: pass at least one of --username, --uid, --gid"));
+    }
+
+    let mut changes = Vec::new();
+
+    let (mut uid, mut gid) = (doc.uid, doc.gid);
+
+    if let Some(name) = &args.username {
+        let name = name.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            return Err(anyhow!("--username must not be empty"));
+        }
+        if name != doc.username {
+            changes.push(FieldChange {
+                field: "username",
+                from:  doc.username.clone(),
+                to:    name.clone(),
+            });
+            // Re-derive what the caller did not pin. A name that does not
+            // resolve leaves the stored ids alone; the verify step decides.
+            let needs_lookup = args.uid.is_none() || args.gid.is_none();
+            if let Some(ids) = if needs_lookup { lookup(&name)? } else { None } {
+                if args.uid.is_none() {
+                    uid = ids.uid;
+                }
+                if args.gid.is_none() {
+                    gid = ids.gid;
+                }
+            }
+            doc.username = name;
+        }
+    }
+
+    if let Some(u) = args.uid {
+        uid = u;
+    }
+    if let Some(g) = args.gid {
+        gid = g;
+    }
+
+    if uid != doc.uid {
+        changes.push(FieldChange {
+            field: "uid",
+            from:  doc.uid.to_string(),
+            to:    uid.to_string(),
+        });
+        doc.uid = uid;
+    }
+    if gid != doc.gid {
+        changes.push(FieldChange {
+            field: "gid",
+            from:  doc.gid.to_string(),
+            to:    gid.to_string(),
+        });
+        doc.gid = gid;
+    }
+
+    Ok((doc, changes))
 }
 
 #[derive(Args, Debug)]
@@ -390,6 +509,11 @@ fn report_verify(findings: &[VerifyFinding], args: &UserVerifyArgs) -> Result<i3
     }
     if !args.json {
         eprintln!("{} users checked, {} with problems", findings.len(), problems);
+        if problems > 0 {
+            eprintln!(
+                "fix with: s32p-ctl user edit --access-key <ak> [--username <name>] [--uid <n>] [--gid <n>]"
+            );
+        }
     }
     Ok(if problems == 0 { 0 } else { 2 })
 }
@@ -832,6 +956,68 @@ async fn async_main() -> Result<()> {
                     }
                 }
             },
+            UserCmd::Edit(args) => {
+                let ak = args.access_key.trim().to_string();
+                let existing = match backend {
+                    Backend::Openbao => openbao_admin(&openbao).await?.get_user(&ak).await?,
+                    Backend::Yaml => {
+                        let path = require_yaml_path(&yaml_path)?;
+                        load_yaml_or_default(&path)?.users.into_iter().find(|u| u.access_key == ak)
+                    }
+                };
+                let Some(existing) = existing else {
+                    return Err(anyhow!("user not found: {ak}"));
+                };
+
+                let (user, changes) = apply_user_edit(existing, &args, ids_for_username)?;
+                if changes.is_empty() {
+                    println!("no change");
+                    return Ok(());
+                }
+
+                // Same comparison the proxy makes before a spawn. A refusal
+                // there means this edit would lock the user out, or — worse —
+                // describes a recycled account; make the operator say so.
+                let check = s32p_directory::posix_users::verify_identity(
+                    &user.username,
+                    user.uid,
+                    user.gid,
+                )?;
+                if check.is_refusal() {
+                    if !args.force {
+                        return Err(anyhow!(
+                            "refusing: result does not match passwd ({check}); the proxy would \
+                             refuse to spawn for it. Pass --force if this host's passwd is not \
+                             authoritative (e.g. a yaml dev directory)."
+                        ));
+                    }
+                    eprintln!("warning: {check} (written anyway because of --force)");
+                } else if check != s32p_directory::posix_users::IdentityCheck::Ok {
+                    eprintln!("warning: {check}");
+                }
+
+                match backend {
+                    Backend::Openbao => {
+                        openbao_admin(&openbao).await?.upsert_user(user).await?;
+                    }
+                    Backend::Yaml => {
+                        let path = require_yaml_path(&yaml_path)?;
+                        let mut doc = load_yaml_or_default(&path)?;
+                        yaml_user_upsert(&mut doc, user);
+                        save_directory_yaml_file(path.to_str().unwrap(), &doc)?;
+                    }
+                }
+
+                println!("ok");
+                for c in &changes {
+                    println!("{}: {} -> {}", c.field, c.from, c.to);
+                }
+                println!(
+                    "running workers for {ak} are recycled by the reconciler; a cached identity \
+                     verdict expires within workers.identity_check.ttl_secs"
+                );
+            }
+
             UserCmd::Verify(args) => {
                 let users = match backend {
                     Backend::Openbao => openbao_admin(&openbao).await?.list_users().await?,
@@ -1055,7 +1241,85 @@ async fn async_main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use s32p_directory::posix_users::PosixIds;
+
     use super::*;
+
+    fn doc() -> UserDoc {
+        UserDoc {
+            access_key: "alice".into(),
+            secret_key: "s3cr3t".into(),
+            username:   "alice".into(),
+            uid:        1001,
+            gid:        2002,
+        }
+    }
+    fn edit(username: Option<&str>, uid: Option<u32>, gid: Option<u32>) -> UserEditArgs {
+        UserEditArgs {
+            access_key: "alice".into(),
+            username: username.map(str::to_string),
+            uid,
+            gid,
+            force: false,
+        }
+    }
+    /// Fake passwd: only `alice.smith` exists, as 1001/3003.
+    fn passwd(name: &str) -> Result<Option<PosixIds>> {
+        Ok((name == "alice.smith").then_some(PosixIds { uid: 1001, gid: 3003 }))
+    }
+    fn fields(changes: &[FieldChange]) -> Vec<&str> {
+        changes.iter().map(|c| c.field).collect()
+    }
+
+    #[test]
+    fn edit_requires_at_least_one_field() {
+        assert!(apply_user_edit(doc(), &edit(None, None, None), passwd).is_err());
+    }
+
+    #[test]
+    fn edit_gid_only_touches_gid_and_keeps_secret() {
+        let (u, ch) = apply_user_edit(doc(), &edit(None, None, Some(4004)), passwd).unwrap();
+        assert_eq!(fields(&ch), vec!["gid"]);
+        assert_eq!((u.uid, u.gid), (1001, 4004));
+        assert_eq!(u.secret_key, "s3cr3t");
+        assert_eq!(u.access_key, "alice");
+    }
+
+    #[test]
+    fn rename_rederives_ids_from_passwd_when_not_pinned() {
+        let (u, ch) =
+            apply_user_edit(doc(), &edit(Some("Alice.Smith"), None, None), passwd).unwrap();
+        assert_eq!(u.username, "alice.smith", "lower-cased like user add");
+        assert_eq!(
+            fields(&ch),
+            vec!["username", "gid"],
+            "uid unchanged at 1001, gid followed passwd"
+        );
+        assert_eq!(u.gid, 3003);
+    }
+
+    #[test]
+    fn explicit_ids_win_over_passwd() {
+        let (u, ch) =
+            apply_user_edit(doc(), &edit(Some("alice.smith"), Some(7), Some(8)), passwd).unwrap();
+        assert_eq!(fields(&ch), vec!["username", "uid", "gid"]);
+        assert_eq!((u.uid, u.gid), (7, 8));
+    }
+
+    #[test]
+    fn rename_to_unknown_name_keeps_stored_ids() {
+        // Not refused here — the caller's passwd check (needs --force) decides.
+        let (u, ch) = apply_user_edit(doc(), &edit(Some("ghost"), None, None), passwd).unwrap();
+        assert_eq!(fields(&ch), vec!["username"]);
+        assert_eq!((u.uid, u.gid), (1001, 2002));
+    }
+
+    #[test]
+    fn same_values_are_a_no_op() {
+        let (_, ch) =
+            apply_user_edit(doc(), &edit(Some("alice"), Some(1001), Some(2002)), passwd).unwrap();
+        assert!(ch.is_empty());
+    }
 
     fn args(username: &str) -> UserAddArgs {
         UserAddArgs {

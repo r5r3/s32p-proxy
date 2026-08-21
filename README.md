@@ -649,6 +649,8 @@ Commands:
 - `user add`
 - `user rm`
 - `user ls`
+- `user edit`
+- `user verify`
 
 Add a user. Only `--username` is required; everything else is derived from it:
 
@@ -696,6 +698,43 @@ List users:
 
 ```bash
 s32p-ctl ... user ls
+```
+
+Change a user's unix identity in place — after a rename in the directory
+service, or when a uid or primary gid changes. The access key and secret are
+kept, so the user's clients keep working:
+
+```bash
+s32p-ctl ... user edit --access-key alice --username alice.smith   # uid/gid re-derived from passwd
+s32p-ctl ... user edit --access-key alice --gid 3003                # one field only
+```
+
+```
+ok
+username: alice -> alice.smith
+gid: 2002 -> 3003
+running workers for alice are recycled by the reconciler; ...
+```
+
+`--username` alone re-derives whatever of `--uid` / `--gid` you did not pin
+from the new name's passwd entry. The result is checked against passwd the
+same way the proxy checks before spawning (see *Unix identity check* above):
+a name that does not resolve, or resolves to a **different uid**, is refused
+unless you pass `--force` — that is what a recycled account looks like, and
+the proxy would refuse it too. A stale gid only warns.
+
+Check the whole directory against passwd (exit 0 clean, 2 on findings, for
+cron or monitoring):
+
+```bash
+s32p-ctl ... user verify [--json] [--problems-only]
+```
+
+```
+alice   alice.smith  uid=1001  gid=2002  gid_mismatch  directory gid 2002 but passwd says 3003
+ghost   s32p-old     uid=4242  gid=4242  unknown_user  no passwd entry for this username
+2 users checked, 2 with problems
+fix with: s32p-ctl user edit --access-key <ak> [--username <name>] [--uid <n>] [--gid <n>]
 ```
 
 ### Buckets

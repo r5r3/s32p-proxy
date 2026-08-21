@@ -254,6 +254,14 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         Ok(())
     }
 
+    pub async fn get_user(&self, access_key: &str) -> Result<Option<UserDoc>> {
+        let ak = access_key.trim();
+        if ak.is_empty() {
+            return Err(anyhow!("access_key must not be empty"));
+        }
+        self.kv_get_opt::<UserDoc>(&self.layout.user(ak)).await
+    }
+
     pub async fn delete_user(&self, access_key: &str, cleanup_acls: bool) -> Result<()> {
         let ak = access_key.trim();
         if ak.is_empty() {
