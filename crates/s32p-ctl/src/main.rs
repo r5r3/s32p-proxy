@@ -539,7 +539,9 @@ fn parse_grant(s: &str) -> Result<AclEntry> {
     s32p_directory::validate_principal(&principal)?;
 
     let access = parse_access_level(parts[2])?;
-    Ok(AclEntry { principal, access })
+    // Stamped now; the write paths carry an older stamp forward when this
+    // principal is already granted (`inherit_acl_created_at`).
+    Ok(AclEntry { principal, access, created_at: Some(s32p_directory::now_unix()) })
 }
 
 /* ------------------- YAML backend operations ------------------- */
@@ -565,6 +567,11 @@ fn yaml_user_delete(doc: &mut DirectoryFileV1, access_key: &str, cleanup_acls: b
 }
 
 fn yaml_bucket_upsert(doc: &mut DirectoryFileV1, mut bucket: BucketDoc) {
+    if let Some(old) = doc.buckets.iter().find(|b| b.id == bucket.id) {
+        // Re-writing a bucket must not re-date it or its standing grants.
+        bucket.created_at = old.created_at.or(bucket.created_at);
+        bucket.acl = s32p_directory::inherit_acl_created_at(&old.acl, bucket.acl);
+    }
     bucket.acl = normalize_acl(bucket.acl);
     doc.buckets.retain(|b| b.id != bucket.id);
     doc.buckets.push(bucket);
@@ -600,7 +607,8 @@ fn yaml_bucket_set_acl(
         .iter_mut()
         .find(|b| b.id == bucket_id)
         .ok_or_else(|| anyhow!("bucket not found: {bucket_id}"))?;
-    b.acl = normalize_acl(acl);
+    // Re-stating a grant keeps its original stamp (incumbency, see resolve.rs).
+    b.acl = normalize_acl(s32p_directory::inherit_acl_created_at(&b.acl, acl));
     Ok(())
 }
 
@@ -764,8 +772,13 @@ async fn async_main() -> Result<()> {
                     }
 
                     if let Some(id) = args.bucket_id {
-                        let bucket =
-                            BucketDoc { id, name: args.name, data_path: args.data_path, acl };
+                        let bucket = BucketDoc {
+                            id,
+                            name: args.name,
+                            data_path: args.data_path,
+                            acl,
+                            created_at: Some(s32p_directory::now_unix()),
+                        };
                         admin.upsert_bucket(bucket).await?;
                         println!("ok");
                     } else {
@@ -791,6 +804,7 @@ async fn async_main() -> Result<()> {
                         name: args.name,
                         data_path: args.data_path,
                         acl,
+                        created_at: Some(s32p_directory::now_unix()),
                     };
                     yaml_bucket_upsert(&mut doc, bucket);
                     save_directory_yaml_file(path.to_str().unwrap(), &doc)?;

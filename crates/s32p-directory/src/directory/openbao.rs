@@ -1,14 +1,15 @@
 use std::collections::HashSet;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use async_trait::async_trait;
 use s32p_support::utils::trim_slashes;
 
 use crate::{
     directory::{
-        AccessLevel, BucketDoc, BucketView, Directory, Principal, UserDoc,
+        BucketDoc, BucketView, Directory, UserDoc,
         layout::{DirectoryLayout, IndexDoc},
         posix_groups::groups_for_user,
+        resolve::{Candidate, effective_grant, resolve_visible},
     },
     openbao_client::{OpenBaoClient, build_openbao_http_client},
 };
@@ -35,29 +36,6 @@ impl OpenBaoDirectory {
             layout:   DirectoryLayout::new(prefix),
             client:   OpenBaoClient::new_approle(address, approle_mount, role_id, secret_id, http),
         })
-    }
-
-    fn effective_access(
-        bucket: &BucketDoc,
-        access_key: &str,
-        group_names: &HashSet<String>,
-    ) -> Option<AccessLevel> {
-        let mut best: Option<AccessLevel> = None;
-
-        for e in &bucket.acl {
-            let matches = match &e.principal {
-                Principal::AccessKey { access_key: ak } => ak == access_key,
-                Principal::GroupName { name } => group_names.contains(name),
-            };
-            if matches {
-                best = Some(match best {
-                    None => e.access,
-                    Some(cur) => std::cmp::max(cur, e.access),
-                });
-            }
-        }
-
-        best
     }
 }
 
@@ -99,9 +77,7 @@ impl Directory for OpenBaoDirectory {
         }
 
         // Fetch bucket docs + evaluate ACL
-        let mut out: Vec<BucketView> = Vec::new();
-        let mut name_seen: HashSet<String> = HashSet::new();
-
+        let mut candidates: Vec<Candidate> = Vec::new();
         for id in ids {
             let Some(bucket) = self
                 .client
@@ -111,28 +87,16 @@ impl Directory for OpenBaoDirectory {
                 continue; // stale index
             };
 
-            let Some(access) = Self::effective_access(&bucket, access_key, &group_set) else {
+            let Some((access, grant_created_at)) = effective_grant(&bucket, access_key, &group_set)
+            else {
                 continue; // stale provisioning
             };
 
-            // avoid ambiguous routing: per access_key, bucket names must be unique
-            if !name_seen.insert(bucket.name.clone()) {
-                return Err(anyhow!(
-                    "access_key {} sees multiple buckets with the same name '{}' (ambiguous)",
-                    access_key,
-                    bucket.name
-                ));
-            }
-
-            out.push(BucketView {
-                bucket_id: bucket.id.clone(),
-                bucket_name: bucket.name.clone(),
-                data_path: bucket.data_path.clone(),
-                access,
-            });
+            candidates.push(Candidate { bucket, access, grant_created_at });
         }
 
-        out.sort_by(|a, b| a.bucket_name.cmp(&b.bucket_name));
-        Ok(out)
+        // Name collisions hide the newer bucket instead of failing the lookup;
+        // see `resolve` for the rule and the reason.
+        Ok(resolve_visible(access_key, candidates).views)
     }
 }

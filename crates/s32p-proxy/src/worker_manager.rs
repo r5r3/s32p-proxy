@@ -979,6 +979,9 @@ fn directory_fingerprint(user: &UserDoc, buckets: &[BucketView]) -> u64 {
     sorted.len().hash(&mut h);
     for b in sorted {
         b.bucket_id.hash(&mut h);
+        // The name is the staging symlink; a rename, or a collision resolving
+        // differently (resolve.rs), must recycle the worker too.
+        b.bucket_name.hash(&mut h);
         b.data_path.hash(&mut h);
         (b.access as u8).hash(&mut h);
     }

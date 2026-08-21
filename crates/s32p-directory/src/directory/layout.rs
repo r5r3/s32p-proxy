@@ -4,7 +4,7 @@ use anyhow::{Result, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::directory::types::{AccessLevel, AclEntry, Principal};
+use crate::directory::types::{AclEntry, Principal};
 
 /// Allowed access-key principal: must start with `[A-Za-z0-9_]`, then up to 127
 /// more of `[A-Za-z0-9_.-]`. Same shape as [`GROUP_NAME_RE`], because access
@@ -171,30 +171,57 @@ pub fn principal_key(p: &Principal) -> String {
     }
 }
 
-/// Merge duplicate principals by taking the maximum access level.
-/// Also sorts entries for stable storage/diffs.
+/// Merge duplicate principals by taking the maximum access level and the
+/// oldest `created_at` (`None` counts as oldest). Also sorts entries for
+/// stable storage/diffs.
 pub fn normalize_acl(acl: Vec<AclEntry>) -> Vec<AclEntry> {
-    let mut map: HashMap<String, (Principal, AccessLevel)> = HashMap::new();
+    let mut map: HashMap<String, AclEntry> = HashMap::new();
 
     for e in acl {
         let key = principal_key(&e.principal);
         map.entry(key)
-            .and_modify(|(_, cur)| *cur = std::cmp::max(*cur, e.access))
-            .or_insert((e.principal, e.access));
+            .and_modify(|cur| {
+                cur.access = std::cmp::max(cur.access, e.access);
+                cur.created_at = oldest(cur.created_at, e.created_at);
+            })
+            .or_insert(e);
     }
 
-    let mut out: Vec<AclEntry> = map
-        .into_values()
-        .map(|(principal, access)| AclEntry { principal, access })
-        .collect();
-
+    let mut out: Vec<AclEntry> = map.into_values().collect();
     out.sort_by(|a, b| principal_key(&a.principal).cmp(&principal_key(&b.principal)));
     out
+}
+
+/// Carry `created_at` forward from an existing ACL onto a replacement ACL for
+/// the same bucket, per principal. An `acl-set` that re-states a grant must not
+/// re-date it: `created_at` means "incumbent since", and name resolution uses
+/// it to decide who keeps a contested name (`resolve`). New principals keep
+/// whatever stamp the caller gave them.
+pub fn inherit_acl_created_at(existing: &[AclEntry], new: Vec<AclEntry>) -> Vec<AclEntry> {
+    let old: HashMap<String, Option<i64>> =
+        existing.iter().map(|e| (principal_key(&e.principal), e.created_at)).collect();
+    new.into_iter()
+        .map(|mut e| {
+            if let Some(prev) = old.get(&principal_key(&e.principal)) {
+                e.created_at = oldest(*prev, e.created_at);
+            }
+            e
+        })
+        .collect()
+}
+
+/// `None` is older than any `Some`.
+fn oldest(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (None, _) | (_, None) => None,
+        (Some(x), Some(y)) => Some(x.min(y)),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::directory::types::AccessLevel;
 
     fn ak(s: &str) -> Principal {
         Principal::AccessKey { access_key: s.to_string() }
@@ -294,10 +321,52 @@ mod tests {
     #[test]
     fn validate_acl_reports_first_bad_entry() {
         let acl = vec![
-            AclEntry { principal: ak("good"), access: AccessLevel::ReadOnly },
-            AclEntry { principal: ak(""), access: AccessLevel::ReadWrite },
+            AclEntry {
+                principal:  ak("good"),
+                access:     AccessLevel::ReadOnly,
+                created_at: None,
+            },
+            AclEntry { principal: ak(""), access: AccessLevel::ReadWrite, created_at: None },
         ];
         let err = validate_acl(&acl).unwrap_err().to_string();
         assert!(err.contains("access_key"), "error should name the field: {err}");
+    }
+
+    fn e(p: Principal, access: AccessLevel, at: Option<i64>) -> AclEntry {
+        AclEntry { principal: p, access, created_at: at }
+    }
+
+    #[test]
+    fn normalize_acl_keeps_max_access_and_oldest_stamp() {
+        let out = normalize_acl(vec![
+            e(ak("a"), AccessLevel::ReadOnly, Some(200)),
+            e(ak("a"), AccessLevel::ReadWrite, Some(100)),
+            e(grp("g"), AccessLevel::ReadOnly, Some(5)),
+            e(grp("g"), AccessLevel::ReadOnly, None),
+        ]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].access, AccessLevel::ReadWrite);
+        assert_eq!(out[0].created_at, Some(100));
+        assert_eq!(out[1].created_at, None, "undated entry is the oldest");
+    }
+
+    #[test]
+    fn inherit_acl_created_at_preserves_incumbency_for_known_principals() {
+        let existing = vec![
+            e(ak("a"), AccessLevel::ReadOnly, Some(100)),
+            e(grp("g"), AccessLevel::ReadOnly, None),
+        ];
+        let out = inherit_acl_created_at(
+            &existing,
+            vec![
+                e(ak("a"), AccessLevel::ReadWrite, Some(900)), // re-stated: keeps 100
+                e(grp("g"), AccessLevel::ReadWrite, Some(900)), // re-stated: keeps None
+                e(ak("new"), AccessLevel::ReadOnly, Some(900)), // new: keeps 900
+            ],
+        );
+        assert_eq!(out[0].created_at, Some(100));
+        assert_eq!(out[0].access, AccessLevel::ReadWrite, "access is the caller's, not inherited");
+        assert_eq!(out[1].created_at, None);
+        assert_eq!(out[2].created_at, Some(900));
     }
 }

@@ -526,6 +526,19 @@ buckets:
         access: "read_only"
 ```
 
+#### Timestamps and name collisions
+
+Buckets and ACL entries carry an optional `created_at` (unix seconds).
+`s32p-ctl` stamps it on creation and preserves it when a bucket or grant is
+re-written, so it means "in place since", not "last touched". Documents
+without the field load unchanged and are treated as older than any dated one.
+
+Bucket names only need to be unique **per access key's view**, and when two
+visible buckets do share a name the proxy keeps the incumbent — oldest grant,
+then oldest bucket, then smallest `id` — and hides the other with a `warn` log.
+The lookup never fails because of a collision: one bucket goes missing for that
+user, the rest of their access is unaffected.
+
 ### OpenBao KV layout (conceptual)
 
 Under `auth.openbao.kv_mount` + `auth.openbao.prefix`, the directory uses KV v2 documents:

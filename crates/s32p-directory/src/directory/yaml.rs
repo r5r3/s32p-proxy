@@ -7,10 +7,11 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 
 use crate::directory::{
-    AccessLevel, BucketDoc, BucketView, Directory, Principal, UserDoc,
+    BucketDoc, BucketView, Directory, Principal, UserDoc,
     file::{DirectoryFileV1, parse_directory_yaml_str},
     layout::normalize_acl,
     posix_groups::groups_for_user,
+    resolve::{Candidate, effective_grant, resolve_visible},
 };
 
 #[derive(Clone)]
@@ -96,30 +97,6 @@ impl YamlDirectory {
 
         Ok(Self { users, buckets, index_access_key, index_group })
     }
-
-    fn effective_access(
-        &self,
-        bucket: &BucketDoc,
-        access_key: &str,
-        group_names: &HashSet<String>,
-    ) -> Option<AccessLevel> {
-        let mut best: Option<AccessLevel> = None;
-
-        for e in &bucket.acl {
-            let matches = match &e.principal {
-                Principal::AccessKey { access_key: ak } => ak == access_key,
-                Principal::GroupName { name } => group_names.contains(name),
-            };
-            if matches {
-                best = Some(match best {
-                    None => e.access,
-                    Some(cur) => std::cmp::max(cur, e.access),
-                });
-            }
-        }
-
-        best
-    }
 }
 
 #[async_trait]
@@ -146,33 +123,76 @@ impl Directory for YamlDirectory {
             }
         }
 
-        let mut out: Vec<BucketView> = Vec::new();
-        let mut name_seen: HashSet<String> = HashSet::new();
-
+        let mut candidates: Vec<Candidate> = Vec::new();
         for id in ids {
             let Some(bucket) = self.buckets.get(&id) else { continue };
-
-            let Some(access) = self.effective_access(bucket, access_key, &group_set) else {
+            let Some((access, grant_created_at)) = effective_grant(bucket, access_key, &group_set)
+            else {
                 continue;
             };
-
-            if !name_seen.insert(bucket.name.clone()) {
-                return Err(anyhow!(
-                    "access_key {} sees multiple buckets with the same name '{}' (ambiguous)",
-                    access_key,
-                    bucket.name
-                ));
-            }
-
-            out.push(BucketView {
-                bucket_id: bucket.id.clone(),
-                bucket_name: bucket.name.clone(),
-                data_path: bucket.data_path.clone(),
-                access,
-            });
+            candidates.push(Candidate { bucket: bucket.clone(), access, grant_created_at });
         }
 
-        out.sort_by(|a, b| a.bucket_name.cmp(&b.bucket_name));
-        Ok(out)
+        // Name collisions hide the newer bucket instead of failing the lookup;
+        // see `resolve` for the rule and the reason.
+        Ok(resolve_visible(access_key, candidates).views)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::directory::posix_users::username_for_uid;
+
+    /// A directory whose single user is the process owner, so `getgrouplist`
+    /// resolves for real. `buckets` is the YAML `buckets:` list body.
+    fn dir_for_me(buckets: &str) -> (YamlDirectory, String) {
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+        let me = username_for_uid(uid).expect("getpwuid_r").expect("own uid resolves");
+        let yaml = format!(
+            "version: 1\nusers:\n  - access_key: me\n    secret_key: s\n    username: {me}\n    uid: {uid}\n    gid: {gid}\nbuckets:\n{buckets}"
+        );
+        (YamlDirectory::from_str(&yaml).expect("parse"), me)
+    }
+
+    #[tokio::test]
+    async fn colliding_names_hide_one_bucket_instead_of_failing_the_lookup() {
+        let (d, _) = dir_for_me(
+            "  - id: newer\n    name: data\n    data_path: /n\n    created_at: 200\n    acl: [{principal: {type: access_key, access_key: me}, access: read_only, created_at: 200}]\n\
+             \x20 - id: older\n    name: data\n    data_path: /o\n    created_at: 100\n    acl: [{principal: {type: access_key, access_key: me}, access: read_write, created_at: 100}]\n\
+             \x20 - id: other\n    name: other\n    data_path: /x\n    acl: [{principal: {type: access_key, access_key: me}, access: read_only}]\n",
+        );
+        let views = d.buckets_for_access_key("me").await.expect("must not be an Err");
+        let ids: Vec<&str> = views.iter().map(|v| v.bucket_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["older", "other"],
+            "incumbent keeps the name, unrelated bucket untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn undated_documents_round_trip_and_win_ties() {
+        let (d, _) = dir_for_me(
+            "  - id: legacy\n    name: data\n    data_path: /l\n    acl: [{principal: {type: access_key, access_key: me}, access: read_only}]\n\
+             \x20 - id: dated\n    name: data\n    data_path: /d\n    created_at: 1\n    acl: [{principal: {type: access_key, access_key: me}, access: read_only, created_at: 1}]\n",
+        );
+        let views = d.buckets_for_access_key("me").await.unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].bucket_id, "legacy");
+    }
+
+    #[test]
+    fn created_at_is_omitted_from_yaml_when_absent() {
+        let doc = BucketDoc {
+            id:         "b".into(),
+            name:       "data".into(),
+            data_path:  "/d".into(),
+            acl:        vec![],
+            created_at: None,
+        };
+        let s = serde_yaml::to_string(&doc).unwrap();
+        assert!(!s.contains("created_at"), "unexpected field in: {s}");
     }
 }

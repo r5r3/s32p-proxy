@@ -318,6 +318,7 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             name: name.to_string(),
             data_path: data_path.to_string(),
             acl,
+            created_at: Some(s32p_directory::now_unix()),
         };
         self.upsert_bucket(bucket).await?;
         Ok(id)
@@ -341,9 +342,15 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             .with_context(|| format!("bucket id {}", bucket.id))?;
         s32p_directory::validate_acl(&bucket.acl)
             .with_context(|| format!("bucket {} ({})", bucket.id, bucket.name))?;
+        let existing = self.kv_get_opt::<BucketDoc>(&self.layout.bucket(&bucket.id)).await?;
+        if let Some(old) = &existing {
+            // Re-writing a bucket must not re-date it or its standing grants:
+            // `created_at` decides who keeps a contested name (resolve.rs).
+            bucket.created_at = old.created_at.or(bucket.created_at);
+            bucket.acl = s32p_directory::inherit_acl_created_at(&old.acl, bucket.acl);
+        }
         bucket.acl = normalize_acl(bucket.acl);
 
-        let existing = self.kv_get_opt::<BucketDoc>(&self.layout.bucket(&bucket.id)).await?;
         if let Some(old) = existing {
             let old_acl = normalize_acl(old.acl);
             let new_acl = bucket.acl.clone();
