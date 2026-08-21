@@ -95,9 +95,142 @@ pub fn ids_for_username(username: &str) -> Result<Option<PosixIds>> {
     }
 }
 
+/// Outcome of comparing a directory document's `(username, uid, gid)` against
+/// the host's passwd database.
+///
+/// The directory stores the uid a worker will run as, and nothing re-derives
+/// it later — so a user removed from the directory service keeps a working
+/// credential, and if the site recycles their uid that credential now runs as
+/// the *new* holder. [`UnknownUser`] and [`UidMismatch`] are therefore
+/// **refusals**: the worker must not start. [`GidMismatch`] is a **warning**:
+/// a primary group changing is routine administration, the launcher takes the
+/// real gid from passwd anyway, and refusing would lock the user out for a
+/// bookkeeping lag — but it is still reported, because the stale gid feeds
+/// `getgrouplist` and can keep an old group's grants matching.
+///
+/// [`UnknownUser`]: IdentityCheck::UnknownUser
+/// [`UidMismatch`]: IdentityCheck::UidMismatch
+/// [`GidMismatch`]: IdentityCheck::GidMismatch
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityCheck {
+    Ok,
+    /// `getpwnam` knows no such user.
+    UnknownUser,
+    UidMismatch {
+        expected: u32,
+        actual:   u32,
+    },
+    GidMismatch {
+        expected: u32,
+        actual:   u32,
+    },
+}
+
+impl IdentityCheck {
+    /// True for the outcomes that must stop a worker from being spawned.
+    pub fn is_refusal(&self) -> bool {
+        matches!(self, IdentityCheck::UnknownUser | IdentityCheck::UidMismatch { .. })
+    }
+
+    /// Short stable label for logs, metrics and `s32p-ctl --json`.
+    pub fn label(&self) -> &'static str {
+        match self {
+            IdentityCheck::Ok => "ok",
+            IdentityCheck::UnknownUser => "unknown_user",
+            IdentityCheck::UidMismatch { .. } => "uid_mismatch",
+            IdentityCheck::GidMismatch { .. } => "gid_mismatch",
+        }
+    }
+}
+
+impl std::fmt::Display for IdentityCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            IdentityCheck::Ok => write!(f, "ok"),
+            IdentityCheck::UnknownUser => write!(f, "no passwd entry for this username"),
+            IdentityCheck::UidMismatch { expected, actual } => {
+                write!(f, "directory uid {expected} but passwd says {actual}")
+            }
+            IdentityCheck::GidMismatch { expected, actual } => {
+                write!(f, "directory gid {expected} but passwd says {actual}")
+            }
+        }
+    }
+}
+
+/// Pure comparison, separated from the lookup so it can be tested without a
+/// passwd fixture. `resolved` is what [`ids_for_username`] returned for the
+/// document's username.
+pub fn check_identity(doc_uid: u32, doc_gid: u32, resolved: Option<PosixIds>) -> IdentityCheck {
+    match resolved {
+        None => IdentityCheck::UnknownUser,
+        Some(ids) if ids.uid != doc_uid => {
+            IdentityCheck::UidMismatch { expected: doc_uid, actual: ids.uid }
+        }
+        Some(ids) if ids.gid != doc_gid => {
+            IdentityCheck::GidMismatch { expected: doc_gid, actual: ids.gid }
+        }
+        Some(_) => IdentityCheck::Ok,
+    }
+}
+
+/// Resolve `username` via `getpwnam_r` and compare against the document's
+/// ids. `Err` means the lookup itself failed (NSS unavailable), which is
+/// distinct from "the user does not exist" — callers should treat it as
+/// transient and not cache it.
+pub fn verify_identity(username: &str, uid: u32, gid: u32) -> Result<IdentityCheck> {
+    Ok(check_identity(uid, gid, ids_for_username(username)?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ids(uid: u32, gid: u32) -> Option<PosixIds> {
+        Some(PosixIds { uid, gid })
+    }
+
+    #[test]
+    fn check_identity_classifies_every_outcome() {
+        assert_eq!(check_identity(1000, 1000, ids(1000, 1000)), IdentityCheck::Ok);
+        assert_eq!(check_identity(1000, 1000, None), IdentityCheck::UnknownUser);
+        assert_eq!(
+            check_identity(1000, 1000, ids(2000, 1000)),
+            IdentityCheck::UidMismatch { expected: 1000, actual: 2000 }
+        );
+        assert_eq!(
+            check_identity(1000, 1000, ids(1000, 3000)),
+            IdentityCheck::GidMismatch { expected: 1000, actual: 3000 }
+        );
+        // uid wins over gid when both differ: it is the one that refuses.
+        assert!(check_identity(1000, 1000, ids(2000, 3000)).is_refusal());
+    }
+
+    #[test]
+    fn only_unknown_user_and_uid_mismatch_refuse() {
+        assert!(!IdentityCheck::Ok.is_refusal());
+        assert!(IdentityCheck::UnknownUser.is_refusal());
+        assert!(IdentityCheck::UidMismatch { expected: 1, actual: 2 }.is_refusal());
+        assert!(!IdentityCheck::GidMismatch { expected: 1, actual: 2 }.is_refusal());
+    }
+
+    #[test]
+    fn verify_identity_accepts_the_test_runner_and_refuses_a_ghost() {
+        let uid = unsafe { libc::getuid() } as u32;
+        let gid = unsafe { libc::getgid() } as u32;
+        let Some(name) = username_for_uid(uid).expect("getpwuid_r") else {
+            return; // nss-less host, nothing to check against
+        };
+        assert_eq!(verify_identity(&name, uid, gid).unwrap(), IdentityCheck::Ok);
+        assert_eq!(
+            verify_identity(&name, uid.wrapping_add(1), gid).unwrap(),
+            IdentityCheck::UidMismatch { expected: uid.wrapping_add(1), actual: uid }
+        );
+        assert_eq!(
+            verify_identity("s32p-definitely-no-such-user", uid, gid).unwrap(),
+            IdentityCheck::UnknownUser
+        );
+    }
 
     /// The two lookups must agree: the name `getpwuid_r` reports for the
     /// current uid has to resolve back to that same uid via `getpwnam_r`.

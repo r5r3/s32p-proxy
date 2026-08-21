@@ -15,7 +15,10 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use dashmap::DashMap;
-use s32p_directory::{AccessLevel, BucketView, Directory, UserDoc};
+use s32p_directory::{
+    AccessLevel, BucketView, Directory, UserDoc,
+    posix_users::{IdentityCheck, verify_identity},
+};
 use tempfile::TempDir;
 use tokio::{
     process::{Child, Command},
@@ -56,12 +59,47 @@ pub struct WorkerManager {
     /// in-flight requests, then terminated once `terminate_after_unix` passes
     /// (swept on the regular sweep cadence).
     retiring:           Mutex<Vec<RetiringWorker>>,
+    /// Per-access-key verdict of the unix identity check (§ `check_identity`),
+    /// reused for `cfg.identity_check.ttl_secs` so a busy key does not hit
+    /// NSS on every spawn attempt. Both outcomes are cached; lookup *errors*
+    /// are not.
+    identity_cache:     DashMap<String, IdentityVerdict>,
 }
 
 struct RetiringWorker {
     handle:               Arc<WorkerHandle>,
     terminate_after_unix: u64,
 }
+
+struct IdentityVerdict {
+    /// `Some(reason)` when the spawn must be refused.
+    refused:    Option<String>,
+    checked_at: std::time::Instant,
+}
+
+/// Spawn refused because the directory's unix identity for this access key no
+/// longer matches the host's passwd database: the username is gone, or it now
+/// maps to a different uid. Returned through `ensure_running`'s `Result` so
+/// the request path can answer `AccessDenied` rather than the generic
+/// "failed to start worker" 503.
+#[derive(Debug, Clone)]
+pub struct IdentityRefused {
+    pub access_key: String,
+    pub username:   String,
+    pub reason:     String,
+}
+
+impl fmt::Display for IdentityRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "unix identity check refused access_key {} (username {}): {}",
+            self.access_key, self.username, self.reason
+        )
+    }
+}
+
+impl std::error::Error for IdentityRefused {}
 
 struct WorkerSlot {
     state:  Mutex<SlotState>,
@@ -183,7 +221,97 @@ impl WorkerManager {
             directory,
             reconciler_started: AtomicBool::new(false),
             retiring: Mutex::new(Vec::new()),
+            identity_cache: DashMap::new(),
         })
+    }
+
+    /// Whether the unix identity check runs at all. It guards the uid the
+    /// launcher switches to, so it is inert unless the proxy is root *and*
+    /// configured to pass `--user` — single-uid development and test runs
+    /// seed synthetic users with no passwd entry and must not be refused.
+    pub fn identity_check_active(&self) -> bool {
+        self.cfg.identity_check.enabled
+            && self.cfg.launcher.pass_user_flag_if_root
+            && unsafe { libc::geteuid() == 0 }
+    }
+
+    /// Refuse to spawn a worker as `user` unless `getpwnam(user.username)`
+    /// still yields `user.uid`. Closes the gap where a user removed from the
+    /// directory service keeps a working key, and where a recycled uid would
+    /// hand that key to its new holder. A gid mismatch is logged, not
+    /// refused — see `IdentityCheck`.
+    ///
+    /// Errors: `IdentityRefused` for a definitive mismatch (cached for the
+    /// configured TTL); any other error means the lookup itself failed and is
+    /// not cached, so recovery is immediate once NSS answers again.
+    async fn check_identity(&self, user: &UserDoc) -> Result<()> {
+        if !self.identity_check_active() {
+            return Ok(());
+        }
+        let ttl = Duration::from_secs(self.cfg.identity_check.ttl_secs);
+
+        if let Some(v) = self
+            .identity_cache
+            .get(&user.access_key)
+            .filter(|v| v.checked_at.elapsed() < ttl)
+        {
+            return match &v.refused {
+                None => Ok(()),
+                Some(reason) => Err(IdentityRefused {
+                    access_key: user.access_key.clone(),
+                    username:   user.username.clone(),
+                    reason:     reason.clone(),
+                }
+                .into()),
+            };
+        }
+
+        let (username, uid, gid) = (user.username.clone(), user.uid, user.gid);
+        let check = tokio::task::spawn_blocking(move || verify_identity(&username, uid, gid))
+            .await
+            .context("identity check task panicked")?
+            .with_context(|| format!("passwd lookup failed for username {}", user.username))?;
+
+        let refused = match check {
+            IdentityCheck::Ok => None,
+            IdentityCheck::GidMismatch { expected, actual } => {
+                tracing::warn!(
+                    access_key = user.access_key.as_str(),
+                    username = user.username.as_str(),
+                    directory_gid = expected,
+                    passwd_gid = actual,
+                    "primary gid in directory is stale; spawning anyway — \
+                     fix with `s32p-ctl user verify`"
+                );
+                None
+            }
+            IdentityCheck::UnknownUser | IdentityCheck::UidMismatch { .. } => {
+                tracing::warn!(
+                    access_key = user.access_key.as_str(),
+                    username = user.username.as_str(),
+                    directory_uid = user.uid,
+                    outcome = check.label(),
+                    detail = %check,
+                    "unix identity check failed; refusing to spawn worker"
+                );
+                Some(check.to_string())
+            }
+        };
+
+        self.identity_cache.insert(
+            user.access_key.clone(),
+            IdentityVerdict { refused: refused.clone(), checked_at: std::time::Instant::now() },
+        );
+
+        match refused {
+            None => Ok(()),
+            Some(reason) => Err(IdentityRefused {
+                access_key: user.access_key.clone(),
+                username: user.username.clone(),
+                reason,
+            }
+            .into()),
+        }
     }
 
     /// Start a background sweeper exactly once (call from within an async context, e.g. first request).
@@ -248,6 +376,11 @@ impl WorkerManager {
         let roots = &self.cfg.allowed_data_path_roots;
         let grace = self.cfg.lifecycle.reconcile_grace_secs;
 
+        // Drop expired identity verdicts so the map stays bounded by the
+        // set of keys seen within one TTL, not by every key ever seen.
+        let identity_ttl = Duration::from_secs(self.cfg.identity_check.ttl_secs);
+        self.identity_cache.retain(|_, v| v.checked_at.elapsed() < identity_ttl);
+
         let keys: Vec<WorkerKey> = self.slots.iter().map(|e| e.key().clone()).collect();
 
         for key in keys {
@@ -284,6 +417,28 @@ impl WorkerManager {
                     continue;
                 }
             };
+
+            // A running worker whose unix identity no longer checks out is
+            // retired the same way a deleted key is. A lookup *error* is
+            // transient and leaves the worker alone.
+            if let Err(e) = self.check_identity(&user).await {
+                if e.downcast_ref::<IdentityRefused>().is_some() {
+                    tracing::warn!(
+                        access_key = key.access_key.as_str(),
+                        profile = key.profile.as_str(),
+                        error = %e,
+                        "unix identity check failed for a running worker; retiring it"
+                    );
+                    self.retire_worker(&key, h, grace).await;
+                } else {
+                    tracing::debug!(
+                        access_key = key.access_key.as_str(),
+                        error = %e,
+                        "reconcile: identity lookup failed; leaving worker in place"
+                    );
+                }
+                continue;
+            }
 
             let buckets = match self.directory.buckets_for_access_key(&key.access_key).await {
                 Ok(b) => b,
@@ -425,8 +580,13 @@ impl WorkerManager {
                 continue;
             }
 
-            // We are responsible for starting it
-            let start_res = self.spawn_worker(user, buckets, profile).await;
+            // We are responsible for starting it. The identity check comes
+            // first: a refusal must never reach `spawn_worker`, and it is
+            // surfaced through the same `Err` path so the slot is released.
+            let start_res = match self.check_identity(user).await {
+                Ok(()) => self.spawn_worker(user, buckets, profile).await,
+                Err(e) => Err(e),
+            };
 
             let mut state = slot.state.lock().await;
             match start_res {

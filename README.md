@@ -346,6 +346,7 @@ Group membership is resolved from the OS at runtime (username → gids → group
   - allows routing different command classes to different worker profiles per access key
 - Workers are started via a configurable launcher (default: `restricted-exec`)
   - If running as root and `pass_user_flag_if_root=true`, the proxy passes `--user <username>`
+  - **Unix identity check** (`workers.identity_check`, default on): before spawning as a user, the proxy verifies that `getpwnam(username)` still yields the directory's `uid`. A username that no longer exists, or that now maps to a different uid (a recycled account), is refused with `AccessDenied` — so a user removed from LDAP loses S3 access without anyone editing the directory, and a reused uid cannot inherit the previous holder's key. A stale primary `gid` is spawned with a warning. Verdicts are cached for `ttl_secs` (30s); the reconciler retires running workers that fail the check. The check is inert when the proxy is not switching uid (not root, or `pass_user_flag_if_root=false`), so single-uid development setups with synthetic users keep working. `s32p-ctl user verify` runs the same comparison over the whole directory and exits 2 on findings, for cron or monitoring.
   - When `workers.launcher.landlock` is enabled (default `true`), the proxy also passes `--rw <posix_root>`, then per accessible bucket either `--rw <bucket.data_path>` (for `read_write` grants) or `--ro <bucket.data_path>` (for `read_only` grants), plus `--resolve-libs` and `--allow-nss`. Landlock therefore enforces the same ACL access level the gateway already checks (see §Security Notes), at the kernel layer.
 - Upstream bind (per worker):
   - TCP loopback: `127.0.0.1:<port>`
@@ -399,6 +400,7 @@ Key sections:
 - `workers.posix_root` (base dir for per-worker temp roots)
 - `workers.launcher.*` (includes `path`, `pass_user_flag_if_root`, `landlock`)
 - `workers.lifecycle.*` (`idle_timeout_secs`, `sweep_interval_secs`)
+- `workers.identity_check.*` (`enabled`, `ttl_secs`; passwd re-check before spawning as a user)
 - `workers.profiles.*` (worker templates: `exec`, `args`, `env`, `upstream`)
 - `routing.class_map.*` (routes classifier classes to actions)
 

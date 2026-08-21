@@ -329,8 +329,45 @@ pub struct WorkersConfig {
     pub launcher:  LauncherConfig,
     pub lifecycle: LifecycleConfig,
 
+    /// Re-check a user's unix identity against the host's passwd database
+    /// before spawning a worker as them. See [`IdentityCheckConfig`].
+    #[serde(default)]
+    pub identity_check: IdentityCheckConfig,
+
     /// Named worker templates
     pub profiles: BTreeMap<String, WorkerProfile>,
+}
+
+/// The directory stores the uid a worker runs as, and nothing else re-derives
+/// it. So a user removed from LDAP keeps a working S3 credential, and once the
+/// site recycles their uid that credential runs as the *new* holder. This
+/// check closes that: before a spawn, `getpwnam(doc.username)` must still
+/// yield `doc.uid`, or the request is refused with `AccessDenied`.
+///
+/// It is only meaningful when the proxy actually switches uid — running as
+/// root with `launcher.pass_user_flag_if_root` — and is automatically inert
+/// otherwise (development and single-uid test runs use synthetic users that
+/// have no passwd entry). `enabled: false` turns it off even when switching
+/// uid; the proxy logs that loudly at startup.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct IdentityCheckConfig {
+    #[serde(default = "default_true")]
+    pub enabled:  bool,
+    /// How long a verdict (either way) is reused before `getpwnam` is asked
+    /// again. Bounds NSS traffic on a busy key; also bounds how long a
+    /// repaired account stays refused.
+    #[serde(default = "default_identity_check_ttl_secs")]
+    pub ttl_secs: u64,
+}
+
+impl Default for IdentityCheckConfig {
+    fn default() -> Self {
+        Self { enabled: true, ttl_secs: default_identity_check_ttl_secs() }
+    }
+}
+
+fn default_identity_check_ttl_secs() -> u64 {
+    30
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -662,6 +699,21 @@ mod tests {
         // And the values must be the documented defaults, not zero.
         assert_eq!(from_default.user_ttl_secs, 30);
         assert_eq!(from_default.max_entries, 4096);
+    }
+
+    /// `workers.identity_check` omitted entirely must equal the field-wise
+    /// serde defaults, and the default must be *on* — an all-false `Default`
+    /// would silently disable a security check.
+    #[test]
+    fn identity_check_default_is_enabled_and_matches_serde_defaults() {
+        let from_default = IdentityCheckConfig::default();
+        let from_empty: IdentityCheckConfig = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(from_default, from_empty);
+        assert!(from_default.enabled);
+        assert_eq!(from_default.ttl_secs, 30);
+        let off: IdentityCheckConfig = serde_yaml::from_str("enabled: false").unwrap();
+        assert!(!off.enabled);
+        assert_eq!(off.ttl_secs, 30);
     }
 
     /// Sibling regression: when `auth:` carries no `cache:` key at all,

@@ -76,6 +76,17 @@ workers:
     # used by the launcher (defaults to true).
     landlock_strict: true
 
+  # Before spawning a worker as a user, re-check that getpwnam(username) still
+  # yields the uid stored in the directory. Refuses (AccessDenied) when the
+  # username is gone or now maps to a different uid — a user removed from
+  # LDAP loses access without a directory edit, and a recycled uid cannot
+  # inherit the old key. Only takes effect when the proxy switches uid (root
+  # + pass_user_flag_if_root). `s32p-ctl user verify` reports the same thing
+  # for monitoring. Defaults shown.
+  identity_check:
+    enabled: true
+    ttl_secs: 30
+
   lifecycle:
     idle_timeout_secs: 600
     sweep_interval_secs: 10

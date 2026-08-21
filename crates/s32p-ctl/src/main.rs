@@ -317,6 +317,81 @@ enum UserCmd {
     Add(UserAddArgs),
     Rm(UserRmArgs),
     Ls,
+    /// Check every user's `(username, uid, gid)` against this host's passwd
+    /// database and report entries that no longer match.
+    ///
+    /// Read-only. Exit status 0 when every entry resolves, 2 when any entry
+    /// is unknown or has a uid/gid mismatch, 1 on a runtime error — so it can
+    /// run from cron or a monitoring check. The proxy refuses to spawn
+    /// workers for `unknown_user` and `uid_mismatch` entries
+    /// (`workers.identity_check`); `gid_mismatch` is spawned with a warning.
+    Verify(UserVerifyArgs),
+}
+
+#[derive(Args, Debug)]
+struct UserVerifyArgs {
+    /// Emit one JSON object per line instead of a table.
+    #[arg(long)]
+    json:          bool,
+    /// Only print entries that have a problem.
+    #[arg(long)]
+    problems_only: bool,
+}
+
+#[derive(serde::Serialize)]
+struct VerifyFinding {
+    access_key: String,
+    username:   String,
+    uid:        u32,
+    gid:        u32,
+    status:     &'static str,
+    detail:     String,
+}
+
+fn verify_user_docs(users: &[UserDoc]) -> Vec<VerifyFinding> {
+    users
+        .iter()
+        .map(|u| match s32p_directory::posix_users::verify_identity(&u.username, u.uid, u.gid) {
+            Ok(check) => VerifyFinding {
+                access_key: u.access_key.clone(),
+                username:   u.username.clone(),
+                uid:        u.uid,
+                gid:        u.gid,
+                status:     check.label(),
+                detail:     check.to_string(),
+            },
+            Err(e) => VerifyFinding {
+                access_key: u.access_key.clone(),
+                username:   u.username.clone(),
+                uid:        u.uid,
+                gid:        u.gid,
+                status:     "error",
+                detail:     format!("{e:#}"),
+            },
+        })
+        .collect()
+}
+
+/// Print findings and return the process exit status (0 clean, 2 problems).
+fn report_verify(findings: &[VerifyFinding], args: &UserVerifyArgs) -> Result<i32> {
+    let problems = findings.iter().filter(|f| f.status != "ok").count();
+    for f in findings {
+        if args.problems_only && f.status == "ok" {
+            continue;
+        }
+        if args.json {
+            println!("{}", serde_json::to_string(f)?);
+        } else {
+            println!(
+                "{}\t{}\tuid={}\tgid={}\t{}\t{}",
+                f.access_key, f.username, f.uid, f.gid, f.status, f.detail
+            );
+        }
+    }
+    if !args.json {
+        eprintln!("{} users checked, {} with problems", findings.len(), problems);
+    }
+    Ok(if problems == 0 { 0 } else { 2 })
 }
 
 #[derive(Args, Debug)]
@@ -757,6 +832,20 @@ async fn async_main() -> Result<()> {
                     }
                 }
             },
+            UserCmd::Verify(args) => {
+                let users = match backend {
+                    Backend::Openbao => openbao_admin(&openbao).await?.list_users().await?,
+                    Backend::Yaml => {
+                        let path = require_yaml_path(&yaml_path)?;
+                        load_yaml_or_default(&path)?.users
+                    }
+                };
+                let findings = verify_user_docs(&users);
+                let code = report_verify(&findings, &args)?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            }
         },
 
         Cmd::Bucket(sub) => match sub {

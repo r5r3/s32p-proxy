@@ -689,6 +689,20 @@ impl ProxyHttp for S3ProxyApp {
         // Start worker with staged root
         let h = match self.workers.ensure_running(&user, &buckets, profile).await {
             Ok(h) => h,
+            Err(e) if e.downcast_ref::<worker_manager::IdentityRefused>().is_some() => {
+                // Already logged at warn by the worker manager with the
+                // specifics; the client gets a deliberately generic 403.
+                responses::respond_s3_error(
+                    session,
+                    StatusCode::FORBIDDEN,
+                    responses::error_code::ACCESS_DENIED,
+                    "access key is not bound to a valid unix identity",
+                    Some(req.uri.path()),
+                    None,
+                )
+                .await?;
+                return Ok(true);
+            }
             Err(e) => {
                 tracing::error!(
                     uid = user.uid,
@@ -1142,6 +1156,22 @@ fn main() -> Result<()> {
         nss_sock_env_value.clone(),
         Arc::clone(&directory),
     );
+    if workers.identity_check_active() {
+        tracing::info!(
+            ttl_secs = cfg.workers.identity_check.ttl_secs,
+            "unix identity check active: getpwnam(username).uid must match the directory before a worker spawns"
+        );
+    } else if !cfg.workers.identity_check.enabled {
+        tracing::warn!(
+            "workers.identity_check.enabled = false: a directory entry whose uid no longer \
+             belongs to its username will still get a worker spawned as that uid"
+        );
+    } else {
+        tracing::info!(
+            "unix identity check inert: proxy is not switching uid (not root, or \
+             launcher.pass_user_flag_if_root = false)"
+        );
+    }
 
     let sessions = Arc::new(SessionStore::new(
         cfg.session.max_active,
