@@ -19,9 +19,11 @@ pub use directory::{
         validate_access_key, validate_acl, validate_bucket_name, validate_principal,
     },
     openbao, posix_groups, posix_users, resolve,
-    resolve::{Candidate, Resolved, Shadowed, effective_grant, resolve_visible},
+    resolve::{
+        Caller, Candidate, Grant, NameRank, Resolved, Shadowed, effective_grant, resolve_visible,
+    },
     types,
-    types::{AccessLevel, AclEntry, BucketDoc, BucketView, Principal, UserDoc, now_unix},
+    types::{AccessLevel, AclEntry, AliasDoc, BucketDoc, BucketView, Principal, UserDoc, now_unix},
     yaml,
 };
 // openbao client API

@@ -725,12 +725,18 @@ fn parse_grant(s: &str) -> Result<AclEntry> {
     let parts: Vec<&str> = s.split(':').collect();
     if parts.len() != 3 {
         return Err(anyhow!(
-            "invalid grant '{s}'. expected 'ak:<ACCESS_KEY>:read_only|read_write' or 'group:<NAME>:read_only|read_write'"
+            "invalid grant '{s}'. expected 'ak:<ACCESS_KEY>:<ACCESS>', 'uid:<UID>:<ACCESS>' or 'group:<NAME>:<ACCESS>', where <ACCESS> is read_only or read_write"
         ));
     }
 
     let principal = match parts[0].trim().to_ascii_lowercase().as_str() {
         "ak" | "access_key" => Principal::AccessKey { access_key: parts[1].trim().to_string() },
+        "uid" => Principal::Uid {
+            uid: parts[1]
+                .trim()
+                .parse()
+                .map_err(|_| anyhow!("invalid uid '{}' in grant '{s}'", parts[1].trim()))?,
+        },
         "group" | "group_name" => Principal::GroupName { name: parts[1].trim().to_string() },
         other => return Err(anyhow!("invalid grant principal type '{other}' in '{s}'")),
     };
@@ -740,7 +746,9 @@ fn parse_grant(s: &str) -> Result<AclEntry> {
     let access = parse_access_level(parts[2])?;
     // Stamped now; the write paths carry an older stamp forward when this
     // principal is already granted (`inherit_acl_created_at`).
-    Ok(AclEntry { principal, access, created_at: Some(s32p_directory::now_unix()) })
+    // `share_as` is not settable here: naming a share is `bucket share`, which
+    // checks the recipient's namespace for a collision first.
+    Ok(AclEntry { principal, access, share_as: None, created_at: Some(s32p_directory::now_unix()) })
 }
 
 /* ------------------- YAML backend operations ------------------- */
@@ -1052,6 +1060,7 @@ async fn async_main() -> Result<()> {
                             name: args.name,
                             data_path: args.data_path,
                             acl,
+                            owner_uid: None,
                             created_at: Some(s32p_directory::now_unix()),
                         };
                         admin.upsert_bucket(bucket).await?;
@@ -1079,6 +1088,7 @@ async fn async_main() -> Result<()> {
                         name: args.name,
                         data_path: args.data_path,
                         acl,
+                        owner_uid: None,
                         created_at: Some(s32p_directory::now_unix()),
                     };
                     yaml_bucket_upsert(&mut doc, bucket);

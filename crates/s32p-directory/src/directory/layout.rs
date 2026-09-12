@@ -81,6 +81,10 @@ pub fn validate_access_key(access_key: &str) -> Result<()> {
 pub fn validate_principal(p: &Principal) -> Result<()> {
     match p {
         Principal::AccessKey { access_key } => validate_access_key(access_key)?,
+        // Any uid is structurally valid: it is a number, it cannot be empty or
+        // a wildcard, and it is safe as a KV path segment. Whether it names a
+        // real user is an NSS question, checked where grants are created.
+        Principal::Uid { .. } => {}
         Principal::GroupName { name } => {
             if !GROUP_NAME_RE.is_match(name) {
                 bail!(
@@ -155,6 +159,13 @@ impl DirectoryLayout {
     pub fn idx_group(&self, group_name: &str) -> String {
         self.join(&format!("index/group/{}", group_name))
     }
+
+    /// Buckets carrying a `Principal::Uid` grant for this user. Separate from
+    /// `index/access_key/` because a uid grant belongs to the person, not to
+    /// any one of their keys.
+    pub fn idx_uid_grant(&self, uid: u32) -> String {
+        self.join(&format!("index/uid_grant/{}", uid))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -167,6 +178,7 @@ pub struct IndexDoc {
 pub fn principal_key(p: &Principal) -> String {
     match p {
         Principal::AccessKey { access_key } => format!("ak:{access_key}"),
+        Principal::Uid { uid } => format!("uid:{uid}"),
         Principal::GroupName { name } => format!("group:{name}"),
     }
 }
@@ -174,6 +186,11 @@ pub fn principal_key(p: &Principal) -> String {
 /// Merge duplicate principals by taking the maximum access level and the
 /// oldest `created_at` (`None` counts as oldest). Also sorts entries for
 /// stable storage/diffs.
+///
+/// `share_as` of the first entry that carries one survives. Two entries for the
+/// same principal proposing *different* names is an operator mistake — there is
+/// no meaningful union of two names — so this resolves it rather than
+/// pretending to merge it.
 pub fn normalize_acl(acl: Vec<AclEntry>) -> Vec<AclEntry> {
     let mut map: HashMap<String, AclEntry> = HashMap::new();
 
@@ -183,6 +200,9 @@ pub fn normalize_acl(acl: Vec<AclEntry>) -> Vec<AclEntry> {
             .and_modify(|cur| {
                 cur.access = std::cmp::max(cur.access, e.access);
                 cur.created_at = oldest(cur.created_at, e.created_at);
+                if cur.share_as.is_none() {
+                    cur.share_as = e.share_as.clone();
+                }
             })
             .or_insert(e);
     }
@@ -324,16 +344,22 @@ mod tests {
             AclEntry {
                 principal:  ak("good"),
                 access:     AccessLevel::ReadOnly,
+                share_as:   None,
                 created_at: None,
             },
-            AclEntry { principal: ak(""), access: AccessLevel::ReadWrite, created_at: None },
+            AclEntry {
+                principal:  ak(""),
+                access:     AccessLevel::ReadWrite,
+                share_as:   None,
+                created_at: None,
+            },
         ];
         let err = validate_acl(&acl).unwrap_err().to_string();
         assert!(err.contains("access_key"), "error should name the field: {err}");
     }
 
     fn e(p: Principal, access: AccessLevel, at: Option<i64>) -> AclEntry {
-        AclEntry { principal: p, access, created_at: at }
+        AclEntry { principal: p, access, share_as: None, created_at: at }
     }
 
     #[test]

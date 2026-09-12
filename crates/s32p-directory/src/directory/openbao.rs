@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -9,7 +9,7 @@ use crate::{
         BucketDoc, BucketView, Directory, UserDoc,
         layout::{DirectoryLayout, IndexDoc},
         posix_groups::groups_for_user,
-        resolve::{Candidate, effective_grant, resolve_visible},
+        resolve::{Caller, Candidate, effective_grant, resolve_visible},
     },
     openbao_client::{OpenBaoClient, build_openbao_http_client},
 };
@@ -76,6 +76,15 @@ impl Directory for OpenBaoDirectory {
             }
         }
 
+        // Grants addressed to the person rather than to this key.
+        if let Some(idx) = self
+            .client
+            .kv2_read_opt::<IndexDoc>(&self.kv_mount, &self.layout.idx_uid_grant(user.uid))
+            .await?
+        {
+            ids.extend(idx.bucket_ids);
+        }
+
         // Fetch bucket docs + evaluate ACL
         let mut candidates: Vec<Candidate> = Vec::new();
         for id in ids {
@@ -87,16 +96,21 @@ impl Directory for OpenBaoDirectory {
                 continue; // stale index
             };
 
-            let Some((access, grant_created_at)) = effective_grant(&bucket, access_key, &group_set)
-            else {
+            let Some(grant) = effective_grant(&bucket, access_key, user.uid, &group_set) else {
                 continue; // stale provisioning
             };
 
-            candidates.push(Candidate { bucket, access, grant_created_at });
+            candidates.push(Candidate { bucket, grant });
         }
 
-        // Name collisions hide the newer bucket instead of failing the lookup;
-        // see `resolve` for the rule and the reason.
-        Ok(resolve_visible(access_key, candidates).views)
+        // TODO(phase 1): read `aliases/<uid>` here, in this same fill, and pass
+        // it below. Until then every caller resolves with no aliases, which is
+        // what an unmigrated directory holds anyway.
+        let aliases = BTreeMap::new();
+        let caller = Caller { access_key, uid: user.uid, aliases: &aliases };
+
+        // Name collisions hide the lower-priority claim instead of failing the
+        // lookup; see `resolve` for the rules and the reasons.
+        Ok(resolve_visible(&caller, candidates).views)
     }
 }

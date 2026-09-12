@@ -208,6 +208,9 @@ path "{kv_mount}/metadata/{prefix}/*" {{
                     self.index_add_bucket(&self.layout.idx_access_key(access_key), bucket_id)
                         .await?;
                 }
+                Principal::Uid { uid } => {
+                    self.index_add_bucket(&self.layout.idx_uid_grant(*uid), bucket_id).await?;
+                }
                 Principal::GroupName { name } => {
                     self.index_add_bucket(&self.layout.idx_group(name), bucket_id).await?;
                 }
@@ -222,6 +225,9 @@ path "{kv_mount}/metadata/{prefix}/*" {{
                 Principal::AccessKey { access_key } => {
                     self.index_remove_bucket(&self.layout.idx_access_key(access_key), bucket_id)
                         .await?;
+                }
+                Principal::Uid { uid } => {
+                    self.index_remove_bucket(&self.layout.idx_uid_grant(*uid), bucket_id).await?;
                 }
                 Principal::GroupName { name } => {
                     self.index_remove_bucket(&self.layout.idx_group(name), bucket_id).await?;
@@ -326,6 +332,9 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             name: name.to_string(),
             data_path: data_path.to_string(),
             acl,
+            // Operator-created: no owner, so no privileged namespace. Ownership
+            // arrives with self-service registration and `bucket set-owner`.
+            owner_uid: None,
             created_at: Some(s32p_directory::now_unix()),
         };
         self.upsert_bucket(bucket).await?;

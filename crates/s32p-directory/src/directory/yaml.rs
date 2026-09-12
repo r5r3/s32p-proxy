@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
 };
 
@@ -11,7 +11,7 @@ use crate::directory::{
     file::{DirectoryFileV1, parse_directory_yaml_str},
     layout::normalize_acl,
     posix_groups::groups_for_user,
-    resolve::{Candidate, effective_grant, resolve_visible},
+    resolve::{Caller, Candidate, effective_grant, resolve_visible},
 };
 
 #[derive(Clone)]
@@ -21,6 +21,7 @@ pub struct YamlDirectory {
 
     index_access_key: HashMap<String, Vec<String>>, // access_key -> bucket_ids
     index_group:      HashMap<String, Vec<String>>, // group_name -> bucket_ids
+    index_uid_grant:  HashMap<u32, Vec<String>>,    // uid -> bucket_ids
 }
 
 impl YamlDirectory {
@@ -69,6 +70,7 @@ impl YamlDirectory {
 
         let mut index_access_key: HashMap<String, Vec<String>> = HashMap::new();
         let mut index_group: HashMap<String, Vec<String>> = HashMap::new();
+        let mut index_uid_grant: HashMap<u32, Vec<String>> = HashMap::new();
 
         for (bucket_id, bucket) in &buckets {
             for entry in &bucket.acl {
@@ -78,6 +80,9 @@ impl YamlDirectory {
                             .entry(access_key.clone())
                             .or_default()
                             .push(bucket_id.clone());
+                    }
+                    Principal::Uid { uid } => {
+                        index_uid_grant.entry(*uid).or_default().push(bucket_id.clone());
                     }
                     Principal::GroupName { name } => {
                         index_group.entry(name.clone()).or_default().push(bucket_id.clone());
@@ -94,8 +99,12 @@ impl YamlDirectory {
             v.sort();
             v.dedup();
         }
+        for v in index_uid_grant.values_mut() {
+            v.sort();
+            v.dedup();
+        }
 
-        Ok(Self { users, buckets, index_access_key, index_group })
+        Ok(Self { users, buckets, index_access_key, index_group, index_uid_grant })
     }
 }
 
@@ -122,20 +131,27 @@ impl Directory for YamlDirectory {
                 ids.extend(v.iter().cloned());
             }
         }
+        if let Some(v) = self.index_uid_grant.get(&user.uid) {
+            ids.extend(v.iter().cloned());
+        }
 
         let mut candidates: Vec<Candidate> = Vec::new();
         for id in ids {
             let Some(bucket) = self.buckets.get(&id) else { continue };
-            let Some((access, grant_created_at)) = effective_grant(bucket, access_key, &group_set)
-            else {
+            let Some(grant) = effective_grant(bucket, access_key, user.uid, &group_set) else {
                 continue;
             };
-            candidates.push(Candidate { bucket: bucket.clone(), access, grant_created_at });
+            candidates.push(Candidate { bucket: bucket.clone(), grant });
         }
 
-        // Name collisions hide the newer bucket instead of failing the lookup;
-        // see `resolve` for the rule and the reason.
-        Ok(resolve_visible(access_key, candidates).views)
+        // TODO(phase 1): aliases come from a top-level `aliases:` mapping in the
+        // YAML document, which this backend does not read yet.
+        let aliases = BTreeMap::new();
+        let caller = Caller { access_key, uid: user.uid, aliases: &aliases };
+
+        // Name collisions hide the lower-priority claim instead of failing the
+        // lookup; see `resolve` for the rules and the reasons.
+        Ok(resolve_visible(&caller, candidates).views)
     }
 }
 
@@ -184,15 +200,18 @@ mod tests {
     }
 
     #[test]
-    fn created_at_is_omitted_from_yaml_when_absent() {
+    fn absent_optional_fields_are_omitted_from_yaml() {
         let doc = BucketDoc {
             id:         "b".into(),
             name:       "data".into(),
             data_path:  "/d".into(),
             acl:        vec![],
+            owner_uid:  None,
             created_at: None,
         };
         let s = serde_yaml::to_string(&doc).unwrap();
-        assert!(!s.contains("created_at"), "unexpected field in: {s}");
+        for field in ["created_at", "owner_uid"] {
+            assert!(!s.contains(field), "unexpected field {field} in: {s}");
+        }
     }
 }

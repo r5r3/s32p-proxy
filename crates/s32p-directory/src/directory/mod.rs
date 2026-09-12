@@ -18,8 +18,12 @@ pub use layout::{
     DirectoryLayout, IndexDoc, inherit_acl_created_at, normalize_acl, principal_key,
     validate_access_key, validate_acl, validate_bucket_name, validate_principal,
 };
-pub use resolve::{Candidate, Resolved, Shadowed, effective_grant, resolve_visible};
-pub use types::{AccessLevel, AclEntry, BucketDoc, BucketView, Principal, UserDoc, now_unix};
+pub use resolve::{
+    Caller, Candidate, Grant, NameRank, Resolved, Shadowed, effective_grant, resolve_visible,
+};
+pub use types::{
+    AccessLevel, AclEntry, AliasDoc, BucketDoc, BucketView, Principal, UserDoc, now_unix,
+};
 
 #[async_trait]
 pub trait Directory: Send + Sync {

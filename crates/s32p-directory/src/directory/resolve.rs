@@ -19,9 +19,27 @@
 //! future admin surface can report them. The user loses one bucket instead of
 //! all of them, and nothing else about their access changes.
 //!
+//! # Where a name comes from
+//!
+//! Every visible bucket yields exactly **one** candidate name, from the
+//! highest-priority source that applies to it ([`NameRank`]):
+//!
+//! | Rank | Source | Name | Why here |
+//! | --- | --- | --- | --- |
+//! | 0 | the caller owns it | `bucket.name` | your own namespace is inviolable |
+//! | 1 | the caller aliased it | `aliases[bucket_id]` | a deliberate act by the recipient outranks anything pushed at them |
+//! | 2 | direct grant (`Uid` or `AccessKey`) | `share_as`, else `bucket.name` | named for this recipient specifically |
+//! | 3 | group grant | `share_as`, else `bucket.name` | membership changes outside the directory's control, so least stable |
+//!
+//! Ownership and aliases affect *naming only*. Visibility comes from the ACL
+//! alone, so a bucket the caller owns but holds no grant on is not visible —
+//! rank 0 cannot conjure access, only rename what access already reached.
+//!
 //! # Which bucket wins
 //!
-//! The **incumbent**: the candidate whose *grant* is oldest, then whose
+//! Candidates are bound **in rank order**, so nothing another user shares can
+//! take a name the caller owns or has deliberately chosen. Within one rank the
+//! **incumbent** wins: the candidate whose *grant* is oldest, then whose
 //! *bucket* is oldest, then the smaller `bucket_id`. Age comes from
 //! `created_at`; a missing value sorts as older than any dated one, because a
 //! document without the field provably predates it. The ordering is total and
@@ -29,17 +47,60 @@
 //! yields the same view — a name a user's scripts already rely on cannot be
 //! silently re-pointed by a newer grant.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::directory::types::{AccessLevel, AclEntry, BucketDoc, BucketView, Principal};
+
+/// Priority of the source a candidate's name comes from. Lower binds first;
+/// see the module docs for the table and the reasoning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NameRank {
+    /// The caller owns the bucket: `bucket.name`, and nothing outranks it.
+    Owner = 0,
+    /// The caller has chosen a local name for it.
+    Alias = 1,
+    /// Granted to this caller specifically, by uid or access key.
+    DirectGrant = 2,
+    /// Granted to a group the caller belongs to.
+    GroupGrant = 3,
+}
+
+/// Who is asking. Everything here is already in hand when a backend resolves a
+/// caller — `uid` from their `UserDoc`, `aliases` from their [`AliasDoc`] — so
+/// assembling it costs no extra backend read.
+///
+/// [`AliasDoc`]: crate::directory::types::AliasDoc
+#[derive(Clone, Copy, Debug)]
+pub struct Caller<'a> {
+    pub access_key: &'a str,
+    pub uid:        u32,
+    /// `bucket_id` -> local name. Empty is the common case.
+    pub aliases:    &'a BTreeMap<String, String>,
+}
+
+/// What a bucket's ACL grants one caller: the access it confers, how old the
+/// grant is, and — because the two are decided by the same walk over the ACL —
+/// which name it offers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Grant {
+    /// Maximum access level over every matching entry.
+    pub access:     AccessLevel,
+    /// `created_at` of the oldest matching entry; `None` counts as oldest.
+    pub created_at: Option<i64>,
+    /// [`NameRank::DirectGrant`] if any uid or access-key entry matched,
+    /// otherwise [`NameRank::GroupGrant`]. Never `Owner` or `Alias` — those
+    /// are properties of the caller, not of the ACL, and are applied by
+    /// [`resolve_visible`].
+    pub rank:       NameRank,
+    /// `share_as` of the entry that set `rank`, if it carried one.
+    pub share_as:   Option<String>,
+}
 
 /// One bucket the caller is granted on, before names are bound.
 #[derive(Clone, Debug)]
 pub struct Candidate {
-    pub bucket:           BucketDoc,
-    pub access:           AccessLevel,
-    /// `created_at` of the oldest grant that matched the caller.
-    pub grant_created_at: Option<i64>,
+    pub bucket: BucketDoc,
+    pub grant:  Grant,
 }
 
 /// A bucket excluded from the view because another claimed its name first.
@@ -59,40 +120,79 @@ pub struct Resolved {
     pub shadowed: Vec<Shadowed>,
 }
 
-/// Evaluate a bucket's ACL for the caller. Returns the maximum access level
-/// over all matching entries and the `created_at` of the oldest matching
-/// entry, or `None` if nothing matches.
+/// Evaluate a bucket's ACL for one caller: maximum access over all matching
+/// entries, `created_at` of the oldest matching entry, and the name the ACL
+/// offers. `None` if nothing matches.
+///
+/// Access and age are aggregated over *every* matching entry, because that is
+/// what they mean — the caller really does hold the union of their grants, and
+/// the oldest grant really is when they became the incumbent. The name is not
+/// aggregated: it comes from the single best-ranked matching entry, since a
+/// bucket can only appear under one name.
 pub fn effective_grant(
     bucket: &BucketDoc,
     access_key: &str,
-    group_names: &std::collections::HashSet<String>,
-) -> Option<(AccessLevel, Option<i64>)> {
-    let mut best: Option<(AccessLevel, Option<i64>)> = None;
+    uid: u32,
+    group_names: &HashSet<String>,
+) -> Option<Grant> {
+    let mut out: Option<Grant> = None;
 
     for e in &bucket.acl {
-        if !grant_matches(e, access_key, group_names) {
-            continue;
-        }
-        best = Some(match best {
-            None => (e.access, e.created_at),
-            Some((cur_access, cur_at)) => {
-                (std::cmp::max(cur_access, e.access), older(cur_at, e.created_at))
+        let Some(rank) = grant_rank(e, access_key, uid, group_names) else { continue };
+        out = Some(match out {
+            None => Grant {
+                access: e.access,
+                created_at: e.created_at,
+                rank,
+                share_as: e.share_as.clone(),
+            },
+            Some(cur) => {
+                let (rank, share_as) = if name_source_key(rank, e.share_as.as_deref(), e.created_at)
+                    < name_source_key(cur.rank, cur.share_as.as_deref(), cur.created_at)
+                {
+                    (rank, e.share_as.clone())
+                } else {
+                    (cur.rank, cur.share_as)
+                };
+                Grant {
+                    access: std::cmp::max(cur.access, e.access),
+                    created_at: older(cur.created_at, e.created_at),
+                    rank,
+                    share_as,
+                }
             }
         });
     }
 
-    best
+    out
 }
 
-fn grant_matches(
+/// Which rank an ACL entry grants this caller, or `None` if it does not match.
+fn grant_rank(
     e: &AclEntry,
     access_key: &str,
-    group_names: &std::collections::HashSet<String>,
-) -> bool {
+    uid: u32,
+    group_names: &HashSet<String>,
+) -> Option<NameRank> {
     match &e.principal {
-        Principal::AccessKey { access_key: ak } => ak == access_key,
-        Principal::GroupName { name } => group_names.contains(name),
+        Principal::Uid { uid: u } if *u == uid => Some(NameRank::DirectGrant),
+        Principal::AccessKey { access_key: ak } if ak == access_key => Some(NameRank::DirectGrant),
+        Principal::GroupName { name } if group_names.contains(name) => Some(NameRank::GroupGrant),
+        _ => None,
     }
+}
+
+/// Total order picking which matching entry supplies the name: best rank, then
+/// the older grant, then the name itself. The last component only matters when
+/// a document holds two same-ranked, same-dated grants for one caller — a
+/// legacy `AccessKey` entry alongside its `Uid` replacement, say — and exists
+/// so the answer does not depend on ACL order.
+fn name_source_key(
+    rank: NameRank,
+    share_as: Option<&str>,
+    created_at: Option<i64>,
+) -> (NameRank, i64, Option<&str>) {
+    (rank, age_key(created_at), share_as)
 }
 
 /// `None` is older than any `Some`.
@@ -109,42 +209,67 @@ fn age_key(t: Option<i64>) -> i64 {
     t.unwrap_or(i64::MIN)
 }
 
+/// The name this caller sees a bucket under, and where it came from. See the
+/// module docs for the table.
+fn name_for(caller: &Caller<'_>, c: &Candidate) -> (NameRank, String) {
+    if c.bucket.owner_uid == Some(caller.uid) {
+        return (NameRank::Owner, c.bucket.name.clone());
+    }
+    if let Some(alias) = caller.aliases.get(&c.bucket.id) {
+        return (NameRank::Alias, alias.clone());
+    }
+    let name = c.grant.share_as.clone().unwrap_or_else(|| c.bucket.name.clone());
+    (c.grant.rank, name)
+}
+
 /// Bind names for one caller. See the module docs for the rules.
-pub fn resolve_visible(access_key: &str, mut candidates: Vec<Candidate>) -> Resolved {
-    candidates.sort_by(|a, b| {
-        age_key(a.grant_created_at)
-            .cmp(&age_key(b.grant_created_at))
+pub fn resolve_visible(caller: &Caller<'_>, candidates: Vec<Candidate>) -> Resolved {
+    let mut named: Vec<(NameRank, String, Candidate)> = candidates
+        .into_iter()
+        .map(|c| {
+            let (rank, name) = name_for(caller, &c);
+            (rank, name, c)
+        })
+        .collect();
+
+    // Rank first: nothing another user shares can take a name this caller owns
+    // or chose. Then the phase-0 incumbency order, within the rank.
+    named.sort_by(|(ra, na, a), (rb, nb, b)| {
+        ra.cmp(rb)
+            .then_with(|| age_key(a.grant.created_at).cmp(&age_key(b.grant.created_at)))
             .then_with(|| age_key(a.bucket.created_at).cmp(&age_key(b.bucket.created_at)))
             .then_with(|| a.bucket.id.cmp(&b.bucket.id))
+            .then_with(|| na.cmp(nb))
     });
 
-    let mut owner_of_name: HashMap<String, String> = HashMap::new();
-    let mut views = Vec::with_capacity(candidates.len());
+    let mut holder_of_name: HashMap<String, String> = HashMap::new();
+    let mut views = Vec::with_capacity(named.len());
     let mut shadowed = Vec::new();
 
-    for c in candidates {
-        match owner_of_name.get(&c.bucket.name) {
+    for (rank, name, c) in named {
+        match holder_of_name.get(&name) {
             Some(winner) => {
                 tracing::warn!(
-                    access_key,
-                    bucket_name = c.bucket.name.as_str(),
+                    access_key = caller.access_key,
+                    bucket_name = name.as_str(),
+                    name_rank = ?rank,
                     shadowed_bucket_id = c.bucket.id.as_str(),
                     kept_bucket_id = winner.as_str(),
-                    "bucket name collision: hiding the newer grant, keeping the incumbent"
+                    "bucket name collision: hiding the lower-priority claim, keeping the incumbent"
                 );
                 shadowed.push(Shadowed {
-                    bucket_id:   c.bucket.id,
-                    name:        c.bucket.name,
+                    bucket_id: c.bucket.id,
+                    name,
                     shadowed_by: winner.clone(),
                 });
             }
             None => {
-                owner_of_name.insert(c.bucket.name.clone(), c.bucket.id.clone());
+                holder_of_name.insert(name.clone(), c.bucket.id.clone());
                 views.push(BucketView {
                     bucket_id:   c.bucket.id,
-                    bucket_name: c.bucket.name,
+                    bucket_name: name,
                     data_path:   c.bucket.data_path,
-                    access:      c.access,
+                    access:      c.grant.access,
                 });
             }
         }
@@ -157,18 +282,27 @@ pub fn resolve_visible(access_key: &str, mut candidates: Vec<Candidate>) -> Reso
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use super::*;
 
     fn ak(s: &str) -> Principal {
         Principal::AccessKey { access_key: s.to_string() }
     }
+    fn uid(u: u32) -> Principal {
+        Principal::Uid { uid: u }
+    }
     fn grp(s: &str) -> Principal {
         Principal::GroupName { name: s.to_string() }
     }
     fn entry(p: Principal, access: AccessLevel, at: Option<i64>) -> AclEntry {
-        AclEntry { principal: p, access, created_at: at }
+        AclEntry { principal: p, access, share_as: None, created_at: at }
+    }
+    fn shared(p: Principal, at: Option<i64>, share_as: &str) -> AclEntry {
+        AclEntry {
+            principal:  p,
+            access:     AccessLevel::ReadOnly,
+            share_as:   Some(share_as.to_string()),
+            created_at: at,
+        }
     }
     fn bucket(id: &str, name: &str, created_at: Option<i64>, acl: Vec<AclEntry>) -> BucketDoc {
         BucketDoc {
@@ -176,24 +310,67 @@ mod tests {
             name: name.to_string(),
             data_path: format!("/data/{id}"),
             acl,
+            owner_uid: None,
             created_at,
         }
     }
+    fn owned(
+        id: &str,
+        name: &str,
+        owner: u32,
+        created_at: Option<i64>,
+        acl: Vec<AclEntry>,
+    ) -> BucketDoc {
+        BucketDoc { owner_uid: Some(owner), ..bucket(id, name, created_at, acl) }
+    }
+
+    /// A candidate whose grant is a direct one, dated `grant_at`.
     fn cand(b: BucketDoc, grant_at: Option<i64>) -> Candidate {
         Candidate {
-            bucket:           b,
-            access:           AccessLevel::ReadOnly,
-            grant_created_at: grant_at,
+            bucket: b,
+            grant:  Grant {
+                access:     AccessLevel::ReadOnly,
+                created_at: grant_at,
+                rank:       NameRank::DirectGrant,
+                share_as:   None,
+            },
         }
+    }
+    fn cand_ranked(b: BucketDoc, grant_at: Option<i64>, rank: NameRank) -> Candidate {
+        Candidate { grant: Grant { rank, ..cand(b.clone(), grant_at).grant }, bucket: b }
+    }
+    fn cand_named(
+        b: BucketDoc,
+        grant_at: Option<i64>,
+        rank: NameRank,
+        share_as: &str,
+    ) -> Candidate {
+        let mut c = cand_ranked(b, grant_at, rank);
+        c.grant.share_as = Some(share_as.to_string());
+        c
+    }
+
+    const NO_ALIASES: &BTreeMap<String, String> = &BTreeMap::new();
+
+    fn caller(uid: u32) -> Caller<'static> {
+        Caller { access_key: "alice", uid, aliases: NO_ALIASES }
+    }
+    fn groups(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|s| s.to_string()).collect()
     }
     fn ids(r: &Resolved) -> Vec<&str> {
         r.views.iter().map(|v| v.bucket_id.as_str()).collect()
     }
+    fn names(r: &Resolved) -> Vec<&str> {
+        r.views.iter().map(|v| v.bucket_name.as_str()).collect()
+    }
+
+    /* ------------------------- phase-0 behaviour ------------------------- */
 
     #[test]
     fn no_collision_passes_everything_through_sorted_by_name() {
         let r = resolve_visible(
-            "alice",
+            &caller(1000),
             vec![
                 cand(bucket("b2", "zeta", None, vec![]), None),
                 cand(bucket("b1", "alpha", None, vec![]), None),
@@ -206,7 +383,7 @@ mod tests {
     #[test]
     fn collision_is_not_an_error_and_drops_exactly_one() {
         let r = resolve_visible(
-            "alice",
+            &caller(1000),
             vec![
                 cand(bucket("b1", "data", Some(100), vec![]), Some(100)),
                 cand(bucket("b2", "data", Some(200), vec![]), Some(200)),
@@ -228,10 +405,8 @@ mod tests {
     fn older_grant_wins_regardless_of_input_order() {
         let newer = || cand(bucket("b-new", "data", Some(10), vec![]), Some(900));
         let older = || cand(bucket("b-old", "data", Some(500), vec![]), Some(100));
-        // Bucket b-new is the older *bucket*, but b-old holds the older *grant*.
-        // The grant decides.
         for order in [vec![newer(), older()], vec![older(), newer()]] {
-            let r = resolve_visible("alice", order);
+            let r = resolve_visible(&caller(1000), order);
             assert_eq!(ids(&r), vec!["b-old"]);
         }
     }
@@ -239,7 +414,7 @@ mod tests {
     #[test]
     fn undated_legacy_entries_are_the_incumbents() {
         let r = resolve_visible(
-            "alice",
+            &caller(1000),
             vec![
                 cand(bucket("dated", "data", Some(1), vec![]), Some(1)),
                 cand(bucket("legacy", "data", None, vec![]), None),
@@ -251,7 +426,7 @@ mod tests {
     #[test]
     fn full_tie_breaks_on_bucket_id() {
         let r = resolve_visible(
-            "alice",
+            &caller(1000),
             vec![
                 cand(bucket("zz", "data", Some(5), vec![]), Some(5)),
                 cand(bucket("aa", "data", Some(5), vec![]), Some(5)),
@@ -261,9 +436,118 @@ mod tests {
         assert_eq!(r.shadowed[0].bucket_id, "zz");
     }
 
+    /* ---------------------------- §4.2 ranks ---------------------------- */
+
+    #[test]
+    fn owner_keeps_the_name_against_an_older_group_share() {
+        // The share is older by every phase-0 tie-break, and still loses:
+        // rank is the primary key.
+        let mine = cand_ranked(
+            owned("mine", "data", 1000, Some(999), vec![]),
+            Some(999),
+            NameRank::DirectGrant,
+        );
+        let theirs =
+            cand_ranked(bucket("theirs", "data", Some(1), vec![]), Some(1), NameRank::GroupGrant);
+        for order in [vec![mine.clone(), theirs.clone()], vec![theirs, mine]] {
+            let r = resolve_visible(&caller(1000), order);
+            assert_eq!(ids(&r), vec!["mine"], "the owner must keep their own name");
+            assert_eq!(r.shadowed[0].bucket_id, "theirs");
+        }
+    }
+
+    #[test]
+    fn a_direct_share_outranks_a_group_share() {
+        let direct = cand_named(
+            bucket("d", "orig-d", Some(500), vec![]),
+            Some(500),
+            NameRank::DirectGrant,
+            "data",
+        );
+        let group = cand_named(
+            bucket("g", "orig-g", Some(1), vec![]),
+            Some(1),
+            NameRank::GroupGrant,
+            "data",
+        );
+        let r = resolve_visible(&caller(1000), vec![group, direct]);
+        assert_eq!(ids(&r), vec!["d"]);
+        assert_eq!(names(&r), vec!["data"]);
+        assert_eq!(r.shadowed[0].bucket_id, "g");
+    }
+
+    #[test]
+    fn an_alias_outranks_every_share_and_renames_the_bucket() {
+        let aliases: BTreeMap<String, String> =
+            [("b-far".to_string(), "data".to_string())].into_iter().collect();
+        let c = Caller { access_key: "alice", uid: 1000, aliases: &aliases };
+
+        // b-far is aliased to "data"; b-near is *shared as* "data" and older.
+        let far = cand_ranked(
+            bucket("b-far", "someone-elses-name", Some(900), vec![]),
+            Some(900),
+            NameRank::GroupGrant,
+        );
+        let near = cand_named(
+            bucket("b-near", "orig", Some(1), vec![]),
+            Some(1),
+            NameRank::DirectGrant,
+            "data",
+        );
+        let r = resolve_visible(&c, vec![near, far]);
+        assert_eq!(ids(&r), vec!["b-far"]);
+        assert_eq!(names(&r), vec!["data"]);
+        assert_eq!(r.shadowed[0].bucket_id, "b-near");
+    }
+
+    #[test]
+    fn an_alias_on_an_owned_bucket_is_inert() {
+        // Rank 0 beats rank 1, so the owner still sees their canonical name.
+        let aliases: BTreeMap<String, String> =
+            [("mine".to_string(), "nickname".to_string())].into_iter().collect();
+        let c = Caller { access_key: "alice", uid: 1000, aliases: &aliases };
+        let r =
+            resolve_visible(&c, vec![cand(owned("mine", "canonical", 1000, None, vec![]), None)]);
+        assert_eq!(names(&r), vec!["canonical"]);
+    }
+
+    #[test]
+    fn share_as_names_the_bucket_and_falls_back_to_the_canonical_name() {
+        let renamed = cand_named(
+            bucket("r", "owners-name", None, vec![]),
+            None,
+            NameRank::DirectGrant,
+            "my-name-for-it",
+        );
+        let plain = cand(bucket("p", "plain", None, vec![]), None);
+        let r = resolve_visible(&caller(1000), vec![renamed, plain]);
+        assert_eq!(names(&r), vec!["my-name-for-it", "plain"]);
+    }
+
+    #[test]
+    fn ownership_of_a_different_uid_confers_no_rank() {
+        let r = resolve_visible(
+            &caller(1000),
+            vec![
+                cand_ranked(
+                    owned("bobs", "data", 2000, Some(1), vec![]),
+                    Some(1),
+                    NameRank::GroupGrant,
+                ),
+                cand_ranked(
+                    owned("mine", "data", 1000, Some(999), vec![]),
+                    Some(999),
+                    NameRank::DirectGrant,
+                ),
+            ],
+        );
+        assert_eq!(ids(&r), vec!["mine"]);
+    }
+
+    /* -------------------------- effective_grant -------------------------- */
+
     #[test]
     fn effective_grant_takes_max_access_and_oldest_timestamp() {
-        let groups: HashSet<String> = ["physics".to_string()].into_iter().collect();
         let b = bucket(
             "b",
             "data",
@@ -273,13 +557,16 @@ mod tests {
                 entry(grp("physics"), AccessLevel::ReadWrite, Some(100)),
                 entry(grp("chemistry"), AccessLevel::ReadWrite, Some(1)), // not a member
                 entry(ak("bob"), AccessLevel::ReadWrite, None),           // not the caller
+                entry(uid(2000), AccessLevel::ReadWrite, None),           // not the caller
             ],
         );
-        assert_eq!(
-            effective_grant(&b, "alice", &groups),
-            Some((AccessLevel::ReadWrite, Some(100)))
-        );
-        assert_eq!(effective_grant(&b, "carol", &HashSet::new()), None);
+        let g = effective_grant(&b, "alice", 1000, &groups(&["physics"])).unwrap();
+        assert_eq!(g.access, AccessLevel::ReadWrite);
+        assert_eq!(g.created_at, Some(100));
+        // A direct access-key grant matched, so the name source is rank 2 even
+        // though the group grant is older and carries the access level.
+        assert_eq!(g.rank, NameRank::DirectGrant);
+        assert_eq!(effective_grant(&b, "carol", 3000, &HashSet::new()), None);
     }
 
     #[test]
@@ -293,7 +580,77 @@ mod tests {
                 entry(grp("g"), AccessLevel::ReadOnly, None),
             ],
         );
-        let groups: HashSet<String> = ["g".to_string()].into_iter().collect();
-        assert_eq!(effective_grant(&b, "alice", &groups), Some((AccessLevel::ReadOnly, None)));
+        let g = effective_grant(&b, "alice", 1000, &groups(&["g"])).unwrap();
+        assert_eq!((g.access, g.created_at), (AccessLevel::ReadOnly, None));
+    }
+
+    #[test]
+    fn a_uid_principal_matches_the_caller_by_uid() {
+        let b = bucket("b", "data", None, vec![shared(uid(1000), Some(5), "shared-name")]);
+        let g = effective_grant(&b, "alice-ci", 1000, &HashSet::new()).unwrap();
+        assert_eq!(g.rank, NameRank::DirectGrant);
+        assert_eq!(g.share_as.as_deref(), Some("shared-name"));
+        // The same grant is invisible to a different uid, whatever the key is
+        // called.
+        assert_eq!(effective_grant(&b, "alice-ci", 1001, &HashSet::new()), None);
+    }
+
+    #[test]
+    fn a_uid_grant_survives_the_key_it_was_not_addressed_to() {
+        // One user, two keys: both resolve the same grant, because it names the
+        // uid and not a key.
+        let b = bucket("b", "data", None, vec![entry(uid(1000), AccessLevel::ReadWrite, None)]);
+        for key in ["alice", "alice-ci"] {
+            assert!(effective_grant(&b, key, 1000, &HashSet::new()).is_some());
+        }
+    }
+
+    #[test]
+    fn direct_grant_supplies_the_name_over_an_older_group_grant() {
+        let b = bucket(
+            "b",
+            "canonical",
+            None,
+            vec![
+                shared(grp("physics"), Some(1), "group-name"),
+                shared(uid(1000), Some(900), "direct-name"),
+            ],
+        );
+        let g = effective_grant(&b, "alice", 1000, &groups(&["physics"])).unwrap();
+        assert_eq!(g.rank, NameRank::DirectGrant);
+        assert_eq!(g.share_as.as_deref(), Some("direct-name"));
+        assert_eq!(g.created_at, Some(1), "age still aggregates over every match");
+    }
+
+    #[test]
+    fn same_ranked_grants_pick_a_name_independently_of_acl_order() {
+        // A legacy access-key grant beside its uid replacement: same rank, same
+        // date, different proposed names. The answer must not depend on order.
+        let a = shared(ak("alice"), Some(7), "aaa");
+        let z = shared(uid(1000), Some(7), "zzz");
+        let g1 = effective_grant(
+            &bucket("b", "c", None, vec![a.clone(), z.clone()]),
+            "alice",
+            1000,
+            &HashSet::new(),
+        )
+        .unwrap();
+        let g2 =
+            effective_grant(&bucket("b", "c", None, vec![z, a]), "alice", 1000, &HashSet::new())
+                .unwrap();
+        assert_eq!(g1.share_as, g2.share_as);
+        assert_eq!(g1.share_as.as_deref(), Some("aaa"));
+    }
+
+    #[test]
+    fn older_same_ranked_grant_supplies_the_name() {
+        let b = bucket(
+            "b",
+            "c",
+            None,
+            vec![shared(ak("alice"), Some(900), "newer"), shared(uid(1000), Some(5), "older")],
+        );
+        let g = effective_grant(&b, "alice", 1000, &HashSet::new()).unwrap();
+        assert_eq!(g.share_as.as_deref(), Some("older"));
     }
 }

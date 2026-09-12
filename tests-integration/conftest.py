@@ -242,6 +242,69 @@ def _virtual_hosted_dns_works(suffix: str) -> bool:
             return True
     return False
 
+# `kernel.io_uring_disabled`: 0 = allowed, 1 = restricted to
+# `kernel.io_uring_group` (root always allowed), 2 = denied to everyone.
+# Present since kernel 6.6; absent on older kernels, where io_uring is
+# unconditionally available.
+_IO_URING_MODE = Path("/proc/sys/kernel/io_uring_disabled")
+_IO_URING_GROUP = Path("/proc/sys/kernel/io_uring_group")
+
+
+def _sysctl_int(path: Path) -> int | None:
+    try:
+        return int(path.read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _io_uring_blocked() -> str | None:
+    """Why io_uring is unusable here, or None if it looks available.
+
+    The gateway worker creates an io_uring instance during startup and has
+    no fallback path (`crates/s32p-gateway/src/uring_io.rs`), so when the
+    host forbids it every worker spawn times out after 20s, the proxy
+    answers 503, and each test fails on its *client's* timeout with no hint
+    as to why. This probe turns that into one skip with the remedy in it.
+
+    Best-effort by design: a container seccomp profile can block io_uring
+    with this sysctl wide open, so a `None` here is "nothing ruled it out",
+    not a guarantee.
+    """
+    mode = _sysctl_int(_IO_URING_MODE)
+    if mode is None or mode == 0:
+        return None
+
+    if mode == 2:
+        return "kernel.io_uring_disabled = 2 (io_uring denied to every process on this host)"
+
+    if mode == 1:
+        if os.geteuid() == 0:
+            return None
+        gid = _sysctl_int(_IO_URING_GROUP)
+        if gid is not None and gid >= 0 and gid in os.getgroups():
+            return None
+        allowed = f"gid {gid}" if gid is not None and gid >= 0 else "root only"
+        return (
+            f"kernel.io_uring_disabled = 1 (io_uring restricted to {allowed}; "
+            f"this process runs as uid {os.geteuid()})"
+        )
+
+    return f"kernel.io_uring_disabled = {mode} (unrecognised; assuming io_uring is unavailable)"
+
+
+def _skip_without_io_uring() -> None:
+    """Skip the calling fixture when this host forbids io_uring."""
+    reason = _io_uring_blocked()
+    if reason is None:
+        return
+    pytest.skip(
+        f"{reason}. The gateway worker needs io_uring and has no fallback, so "
+        "every spawn would time out after 20s and tests would fail on client "
+        "timeouts instead. Fix with `sudo sysctl -w kernel.io_uring_disabled=0` "
+        "(see README, 'Running (development)'), persist it via "
+        "/etc/sysctl.d/, or point --proxy-url at a host that allows io_uring."
+    )
+
 
 @pytest.fixture(scope="session")
 def proxy_harness(tmp_path_factory, request) -> ProxyHarness:
@@ -253,6 +316,10 @@ def proxy_harness(tmp_path_factory, request) -> ProxyHarness:
     """
     if request.config.getoption("--proxy-url"):
         pytest.skip("--proxy-url path uses `endpoint` directly, no harness")
+
+    # Checked after the --proxy-url early-out: a remote proxy runs workers on
+    # its own host, where this host's sysctl says nothing.
+    _skip_without_io_uring()
 
     session_dir = tmp_path_factory.mktemp("s32p")
     me = pwd.getpwuid(os.getuid())
@@ -649,6 +716,8 @@ def tls_proxy_harness(tmp_path_factory, request, tls_material) -> ProxyHarness:
     test actually asks for it."""
     if request.config.getoption("--proxy-url"):
         pytest.skip("--proxy-url targets an external endpoint; no local TLS proxy")
+
+    _skip_without_io_uring()
 
     cert, key = tls_material
     session_dir = tmp_path_factory.mktemp("s32p-tls")
