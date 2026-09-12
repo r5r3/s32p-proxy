@@ -53,6 +53,11 @@ OB_ACCESS_KEY = "OBACCESSKEY123"
 OB_SECRET_KEY = "OBSECRETKEY456"  # noqa: S105 (test fixture, not a real secret)
 OB_BUCKET = "openbao-bucket"
 
+# Ownership is a uid in a document, so "owned by somebody else" needs a number
+# that is not ours, not a second real account: this one has no passwd entry and
+# needs none.
+OB_OTHER_UID = 525252
+
 
 @pytest.fixture(scope="session")
 def openbao_server(tmp_path_factory):
@@ -117,6 +122,44 @@ def openbao_harness(openbao_server, tmp_path_factory) -> ProxyHarness:
         grants=(Grant("ak", OB_ACCESS_KEY, "read_write"),),
         bucket_id="bkt-openbao",
     ))
+
+    # The phase-1 name model, seeded before the proxy starts so no cache TTL is
+    # involved. The rank *rules* are covered against the YAML backend
+    # (tests/test_name_resolution.py); what is unique here is that the documents
+    # have to be **found**. A uid grant is reachable only through
+    # `index/uid_grant/<uid>`, an alias only through `aliases/<uid>`, and
+    # ownership only by reading the bucket document — so a grant that is stored
+    # but not indexed is invisible to this path and to no other. That was
+    # exactly the bug in 403decb, and nothing outside these tests would catch it.
+    scenarios = (
+        # A uid grant and no access-key grant at all: only the uid index leads
+        # here. The name falls back to the canonical one.
+        ("uid-grant", "ob-uid-grant", None,
+         (Grant("uid", str(me.pw_uid), "read_write"),)),
+        # Somebody else's bucket, shared to us under a name of their choosing.
+        ("shared", "ob-share-canonical", OB_OTHER_UID,
+         (Grant("uid", str(me.pw_uid), "read_write", share_as="ob-renamed"),)),
+        # Somebody else's bucket that we renamed for ourselves, below.
+        ("aliased", "ob-alias-canonical", OB_OTHER_UID,
+         (Grant("uid", str(me.pw_uid), "read_write"),)),
+        # Ours, and a rival pushing our own name at us from rank 2.
+        ("owned", "ob-owned", me.pw_uid,
+         (Grant("uid", str(me.pw_uid), "read_write"),)),
+        ("owned-rival", "ob-owned-rival", OB_OTHER_UID,
+         (Grant("uid", str(me.pw_uid), "read_only", share_as="ob-owned"),)),
+    )
+    for suffix, name, owner_uid, grants in scenarios:
+        directory.add_bucket(Bucket(
+            name=name,
+            data_path=session_dir / "buckets" / f"ob-{suffix}",
+            grants=grants,
+            bucket_id=f"bkt-ob-{suffix}",
+            owner_uid=owner_uid,
+        ))
+
+    # Set after the bucket exists: this is what makes `bkt-ob-aliased` resolve to
+    # `ob-aliased` rather than to its canonical name.
+    directory.alias_set(me.pw_uid, "bkt-ob-aliased", "ob-aliased")
 
     # Proxy reads via the proxy AppRole pair.
     auth_config = {
@@ -185,6 +228,62 @@ def test_list_objects(openbao_harness):
         for o in s3.list_objects_v2(Bucket=OB_BUCKET, Prefix=prefix).get("Contents", [])
     }
     assert keys <= listed
+
+
+def _listed(s3) -> set[str]:
+    return {b["Name"] for b in s3.list_buckets()["Buckets"]}
+
+
+def test_a_uid_grant_is_reachable_through_the_uid_index(openbao_harness):
+    """`bkt-ob-uid-grant` carries no access-key grant, so the only path to it is
+    `index/uid_grant/<uid>`. A grant written to the document but not to that
+    index is stored and invisible — the shape of the bug in 403decb, which no
+    unit test and no YAML-backed test can see."""
+    assert "ob-uid-grant" in _listed(_s3(openbao_harness))
+
+
+def test_a_share_name_replaces_the_canonical_one(openbao_harness):
+    """Their bucket, their choice of name for us: `share_as` travels in the ACL
+    entry and the canonical name never reaches us."""
+    listed = _listed(_s3(openbao_harness))
+    assert "ob-renamed" in listed
+    assert "ob-share-canonical" not in listed
+
+
+def test_an_alias_comes_from_the_alias_document(openbao_harness):
+    """The alias lives in `aliases/<uid>`, a document the resolver reads in the
+    same fill as the indices. If that read were dropped the bucket would simply
+    appear under its canonical name — a silent wrong answer, not an error."""
+    listed = _listed(_s3(openbao_harness))
+    assert "ob-aliased" in listed
+    assert "ob-alias-canonical" not in listed
+
+
+def test_ownership_read_from_the_document_outranks_a_share(openbao_harness):
+    """rank 0 over rank 2, with `owner_uid` coming out of the bucket document.
+    `bkt-ob-owned-rival` pushes `ob-owned` at us; ours keeps it and the rival is
+    shadowed — absent, not renamed."""
+    listed = _listed(_s3(openbao_harness))
+    assert "ob-owned" in listed
+    assert "ob-owned-rival" not in listed
+
+
+def test_a_resolved_name_is_what_the_worker_staged(openbao_harness):
+    """The names above are resolved in the proxy; this proves the worker was
+    staged with them. An object written through the alias has to land in the
+    aliased bucket's own directory, which is the whole chain: uid index, alias
+    document, resolution, staging, io_uring."""
+    s3 = _s3(openbao_harness)
+    key = f"aliased-{uuid.uuid4().hex}.txt"
+    body = b"reached through a name only this caller sees"
+    s3.put_object(Bucket="ob-aliased", Key=key, Body=body)
+    assert s3.get_object(Bucket="ob-aliased", Key=key)["Body"].read() == body
+
+    # And it really is the aliased bucket's data path, not a coincidence of
+    # naming: the canonical name is not addressable by us at all.
+    with pytest.raises(ClientError) as ei:
+        s3.get_object(Bucket="ob-alias-canonical", Key=key)
+    assert ei.value.response["ResponseMetadata"]["HTTPStatusCode"] in (403, 404)
 
 
 def test_wrong_secret_rejected(openbao_harness):
