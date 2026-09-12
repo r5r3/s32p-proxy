@@ -70,6 +70,28 @@ impl YamlDirectory {
             }
         }
 
+        // The OpenBao backend enforces per-owner name uniqueness with a
+        // check-and-set claim (`layout::idx_name`). A YAML document is a single
+        // file with no concurrent writers, so there is nothing to serialise —
+        // but a duplicate is still worth saying out loud, because resolution
+        // will silently shadow one of them. Reported, never fatal: failing the
+        // load would take down access to every unrelated bucket.
+        let mut seen_names: HashMap<(Option<u32>, &str), &str> = HashMap::new();
+        for (bucket_id, bucket) in &buckets {
+            if let Some(first) =
+                seen_names.insert((bucket.owner_uid, bucket.name.as_str()), bucket_id.as_str())
+            {
+                tracing::warn!(
+                    name = bucket.name.as_str(),
+                    owner_uid = ?bucket.owner_uid,
+                    bucket_id = bucket_id.as_str(),
+                    also_held_by = first,
+                    "two buckets share a canonical name in the same namespace; \
+                     resolution will shadow one of them"
+                );
+            }
+        }
+
         let mut index_access_key: HashMap<String, Vec<String>> = HashMap::new();
         let mut index_group: HashMap<String, Vec<String>> = HashMap::new();
         let mut index_uid_grant: HashMap<u32, Vec<String>> = HashMap::new();

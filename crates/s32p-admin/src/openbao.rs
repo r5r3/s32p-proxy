@@ -1,19 +1,32 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, Result, anyhow};
 pub use s32p_directory::openbao_client::OpenBaoAuth;
 use s32p_directory::{
     DirectoryFileV1,
     directory::layout::{
-        DirectoryLayout, IndexDoc, normalize_acl, principal_key, validate_bucket_name,
+        DirectoryLayout, IndexDoc, NameClaimDoc, normalize_acl, principal_key, validate_bucket_name,
     },
-    openbao_client::{OpenBaoClient, build_openbao_http_client},
+    openbao_client::{CasOutcome, OpenBaoClient, build_openbao_http_client},
     parse_directory_yaml_str, render_directory_yaml_string,
     types::{AclEntry, AliasDoc, BucketDoc, Principal, UserDoc},
 };
 use s32p_support::utils::trim_slashes;
 use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
+
+/// What happened when a canonical name was claimed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NameClaim {
+    /// The claim is ours now.
+    Claimed,
+    /// We already held it — a re-write of the same bucket.
+    AlreadyOurs,
+    /// Another bucket holds it.
+    HeldByOther(String),
+    /// Held when we wrote, gone when we read it back.
+    Vanished,
+}
 
 #[derive(Clone, Debug)]
 pub struct AppRoleCredentials {
@@ -203,38 +216,29 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         Ok(())
     }
 
+    /// The index a grant to this principal belongs in. The **only** place that
+    /// mapping is made, and an exhaustive match, so a new `Principal` variant
+    /// is a compile error here rather than a grant that quietly never gets
+    /// indexed.
+    fn idx_for_principal(&self, p: &Principal) -> String {
+        match p {
+            Principal::AccessKey { access_key } => self.layout.idx_access_key(access_key),
+            Principal::Uid { uid } => self.layout.idx_uid_grant(*uid),
+            Principal::GroupName { name } => self.layout.idx_group(name),
+        }
+    }
+
     async fn add_bucket_to_indices(&self, bucket_id: &str, acl: &[AclEntry]) -> Result<()> {
         for e in acl {
-            match &e.principal {
-                Principal::AccessKey { access_key } => {
-                    self.index_add_bucket(&self.layout.idx_access_key(access_key), bucket_id)
-                        .await?;
-                }
-                Principal::Uid { uid } => {
-                    self.index_add_bucket(&self.layout.idx_uid_grant(*uid), bucket_id).await?;
-                }
-                Principal::GroupName { name } => {
-                    self.index_add_bucket(&self.layout.idx_group(name), bucket_id).await?;
-                }
-            }
+            self.index_add_bucket(&self.idx_for_principal(&e.principal), bucket_id).await?;
         }
         Ok(())
     }
 
     async fn remove_bucket_from_indices(&self, bucket_id: &str, acl: &[AclEntry]) -> Result<()> {
         for e in acl {
-            match &e.principal {
-                Principal::AccessKey { access_key } => {
-                    self.index_remove_bucket(&self.layout.idx_access_key(access_key), bucket_id)
-                        .await?;
-                }
-                Principal::Uid { uid } => {
-                    self.index_remove_bucket(&self.layout.idx_uid_grant(*uid), bucket_id).await?;
-                }
-                Principal::GroupName { name } => {
-                    self.index_remove_bucket(&self.layout.idx_group(name), bucket_id).await?;
-                }
-            }
+            self.index_remove_bucket(&self.idx_for_principal(&e.principal), bucket_id)
+                .await?;
         }
         Ok(())
     }
@@ -320,6 +324,95 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         Ok(out)
     }
 
+    /* -------------------------- Canonical names -------------------------- */
+
+    /// Try to record `bucket_id` as the holder of `name` in `owner_uid`'s
+    /// namespace. `cas = 0` makes this a claim: concurrent attempts serialise
+    /// in the directory and exactly one wins.
+    async fn claim_name(
+        &self,
+        owner_uid: Option<u32>,
+        name: &str,
+        bucket_id: &str,
+    ) -> Result<NameClaim> {
+        let path = self.layout.idx_name(owner_uid, name);
+        let doc = NameClaimDoc { bucket_id: bucket_id.to_string() };
+
+        match self.client.kv2_write_cas(&self.kv_mount, &path, &doc, 0).await? {
+            CasOutcome::Written => Ok(NameClaim::Claimed),
+            CasOutcome::Conflict => {
+                // Somebody holds it. Who decides whether this is a no-op or a
+                // refusal, so read it back rather than guessing.
+                match self.kv_get_opt::<NameClaimDoc>(&path).await? {
+                    Some(held) if held.bucket_id == bucket_id => Ok(NameClaim::AlreadyOurs),
+                    Some(held) => Ok(NameClaim::HeldByOther(held.bucket_id)),
+                    // Claimed and released between our write and our read. Rare
+                    // and self-correcting: the caller retries or the next write
+                    // claims it.
+                    None => Ok(NameClaim::Vanished),
+                }
+            }
+        }
+    }
+
+    /// Drop a claim, but only if it still points at `bucket_id`. Guarding on
+    /// the holder keeps a late delete from freeing a name somebody else has
+    /// since taken.
+    async fn release_name(
+        &self,
+        owner_uid: Option<u32>,
+        name: &str,
+        bucket_id: &str,
+    ) -> Result<()> {
+        let path = self.layout.idx_name(owner_uid, name);
+        match self.kv_get_opt::<NameClaimDoc>(&path).await? {
+            Some(held) if held.bucket_id == bucket_id => {
+                self.kv_delete_metadata(&path).await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Enforce the claim for a bucket that is being created, renamed, or having
+    /// its owner changed.
+    ///
+    /// **An owned name is enforced; an owner-less one is only recorded.** For a
+    /// real owner a taken name is a refusal — that is the whole point of the
+    /// index, and self-service registration needs a definite answer. For
+    /// `_operator` a duplicate is reported and allowed through: operators have
+    /// always been able to create two buckets with the same name, resolution
+    /// shadows the loser deterministically, and turning that into a hard error
+    /// would break existing workflows to enforce a namespace nobody registers
+    /// into.
+    async fn reserve_name(
+        &self,
+        owner_uid: Option<u32>,
+        name: &str,
+        bucket_id: &str,
+    ) -> Result<()> {
+        match self.claim_name(owner_uid, name, bucket_id).await? {
+            NameClaim::Claimed | NameClaim::AlreadyOurs => Ok(()),
+            NameClaim::Vanished => Ok(()),
+            NameClaim::HeldByOther(holder) => {
+                if owner_uid.is_none() {
+                    tracing::warn!(
+                        name,
+                        bucket_id,
+                        holder = holder.as_str(),
+                        "two owner-less buckets share a name; resolution will shadow one of \
+                         them. Rename one, or give them owners."
+                    );
+                    return Ok(());
+                }
+                Err(anyhow!(
+                    "name {name:?} is already used by bucket {holder} for this owner; \
+                     pick another name"
+                ))
+            }
+        }
+    }
+
     /* ----------------------------- Buckets ----------------------------- */
 
     pub async fn create_bucket(
@@ -370,42 +463,43 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         }
         bucket.acl = normalize_acl(bucket.acl);
 
+        // Claim the name before the document is written, so a refused claim
+        // leaves nothing behind. On a rename the old claim is released only
+        // after the new one succeeds — the reverse order would free the old
+        // name and then fail, leaving the bucket holding neither.
+        let previous_name_claim = existing
+            .as_ref()
+            .filter(|old| old.name != bucket.name || old.owner_uid != bucket.owner_uid)
+            .map(|old| (old.owner_uid, old.name.clone()));
+        self.reserve_name(bucket.owner_uid, &bucket.name, &bucket.id).await?;
+
         if let Some(old) = existing {
             let old_acl = normalize_acl(old.acl);
             let new_acl = bucket.acl.clone();
 
-            let old_set: HashSet<String> =
-                old_acl.iter().map(|e| principal_key(&e.principal)).collect();
-            let new_set: HashSet<String> =
-                new_acl.iter().map(|e| principal_key(&e.principal)).collect();
+            // Diff on the principals themselves, never on a parsed
+            // `principal_key` string: the string form needs a catch-all arm,
+            // and a catch-all here means a grant kind the dispatch does not
+            // know is stored in the document but never indexed — invisible to
+            // the read path, with nothing to warn about it.
+            let old_by_key: HashMap<String, Principal> = old_acl
+                .iter()
+                .map(|e| (principal_key(&e.principal), e.principal.clone()))
+                .collect();
+            let new_by_key: HashMap<String, Principal> = new_acl
+                .iter()
+                .map(|e| (principal_key(&e.principal), e.principal.clone()))
+                .collect();
 
-            for pk in old_set.difference(&new_set) {
-                if let Some((kind, value)) = pk.split_once(':') {
-                    match kind {
-                        "ak" => {
-                            self.index_remove_bucket(&self.layout.idx_access_key(value), &bucket.id)
-                                .await?
-                        }
-                        "group" => {
-                            self.index_remove_bucket(&self.layout.idx_group(value), &bucket.id)
-                                .await?
-                        }
-                        _ => {}
-                    }
+            for (key, principal) in &old_by_key {
+                if !new_by_key.contains_key(key) {
+                    self.index_remove_bucket(&self.idx_for_principal(principal), &bucket.id)
+                        .await?;
                 }
             }
-            for pk in new_set.difference(&old_set) {
-                if let Some((kind, value)) = pk.split_once(':') {
-                    match kind {
-                        "ak" => {
-                            self.index_add_bucket(&self.layout.idx_access_key(value), &bucket.id)
-                                .await?
-                        }
-                        "group" => {
-                            self.index_add_bucket(&self.layout.idx_group(value), &bucket.id).await?
-                        }
-                        _ => {}
-                    }
+            for (key, principal) in &new_by_key {
+                if !old_by_key.contains_key(key) {
+                    self.index_add_bucket(&self.idx_for_principal(principal), &bucket.id).await?;
                 }
             }
         } else {
@@ -413,6 +507,10 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         }
 
         self.kv_put(&self.layout.bucket(&bucket.id), &bucket).await?;
+
+        if let Some((old_owner, old_name)) = previous_name_claim {
+            self.release_name(old_owner, &old_name, &bucket.id).await?;
+        }
         Ok(())
     }
 
@@ -427,6 +525,7 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         };
 
         self.remove_bucket_from_indices(bid, &bucket.acl).await?;
+        self.release_name(bucket.owner_uid, &bucket.name, bid).await?;
         self.kv_delete_metadata(&self.layout.bucket(bid)).await?;
         Ok(())
     }

@@ -26,6 +26,14 @@ pub fn build_openbao_http_client() -> Result<reqwest::Client> {
         .context("build OpenBao HTTP client")
 }
 
+/// Result of a check-and-set write: losing the race is an outcome, not an
+/// error. See [`OpenBaoClient::kv2_write_cas`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CasOutcome {
+    Written,
+    Conflict,
+}
+
 #[derive(Clone, Debug)]
 pub enum OpenBaoAuth {
     Token(String),
@@ -236,6 +244,103 @@ impl OpenBaoClient {
         )
         .await?;
         Ok(())
+    }
+
+    /// Write only if the stored version is exactly `cas`.
+    ///
+    /// `cas = 0` means **"must not exist"**, which is how a claim on a
+    /// contested name is made: two concurrent writers both send `cas = 0`, the
+    /// directory serialises them, and exactly one gets [`CasOutcome::Written`].
+    /// A non-zero `cas` is the version the caller last read, so an update
+    /// cannot silently clobber a change it did not see.
+    ///
+    /// A losing race is [`CasOutcome::Conflict`], not an `Err`: it is an
+    /// expected outcome that the caller has to handle (re-read, or report the
+    /// name as taken), and making it an error would push every caller into
+    /// string-matching the body. Genuine failures — auth, transport, a mount
+    /// that is not KV v2 — stay errors.
+    pub async fn kv2_write_cas<T>(
+        &self,
+        kv_mount: &str,
+        rel_path: &str,
+        doc: &T,
+        cas: u64,
+    ) -> Result<CasOutcome>
+    where
+        T: Serialize,
+    {
+        let m = trim_slashes(kv_mount);
+        let p = rel_path.trim().trim_start_matches('/');
+
+        let api_path = format!("{}/data/{}", m, p);
+        let data = serde_json::to_value(doc).context("kv2 cas write serialize doc")?;
+
+        let resp = self
+            .request(Method::POST, &api_path)
+            .await?
+            .json(&json!({ "options": { "cas": cas }, "data": data }))
+            .send()
+            .await
+            .context("kv2 cas write send")?;
+
+        if resp.status().is_success() {
+            return Ok(CasOutcome::Written);
+        }
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+
+        // Vault and OpenBao both answer 400 with this phrase when the version
+        // does not match. Matched on the phrase rather than the status alone
+        // because a 400 also covers malformed requests, which are bugs and must
+        // not be reported to the caller as a lost race.
+        if status == StatusCode::BAD_REQUEST
+            && body.to_ascii_lowercase().contains("check-and-set parameter did not match")
+        {
+            return Ok(CasOutcome::Conflict);
+        }
+
+        Err(anyhow!("kv2 cas write failed: {status} {body}"))
+    }
+
+    /// Current version of a document, or `None` if it does not exist. Read
+    /// before a `cas` update; a claim uses `cas = 0` and needs no read.
+    pub async fn kv2_version(&self, kv_mount: &str, rel_path: &str) -> Result<Option<u64>> {
+        #[derive(Debug, Deserialize)]
+        struct Resp {
+            data: Option<Data>,
+        }
+        #[derive(Debug, Deserialize)]
+        struct Data {
+            metadata: Option<Metadata>,
+        }
+        #[derive(Debug, Deserialize)]
+        struct Metadata {
+            version: Option<u64>,
+        }
+
+        let m = trim_slashes(kv_mount);
+        let p = rel_path.trim().trim_start_matches('/');
+        let api_path = format!("{}/data/{}", m, p);
+
+        let resp = self
+            .request(Method::GET, &api_path)
+            .await?
+            .send()
+            .await
+            .context("kv2 version read send")?;
+
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("kv2 version read failed: {status} {body}"));
+        }
+
+        let r: Resp = resp.json().await.context("kv2 version read json parse")?;
+        Ok(r.data.and_then(|d| d.metadata).and_then(|m| m.version))
     }
 
     pub async fn kv2_delete_metadata(&self, kv_mount: &str, rel_path: &str) -> Result<()> {

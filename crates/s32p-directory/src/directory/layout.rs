@@ -175,12 +175,47 @@ impl DirectoryLayout {
     pub fn aliases(&self, uid: u32) -> String {
         self.join(&format!("aliases/{}", uid))
     }
+
+    /// Claim on one canonical name inside one owner's namespace.
+    ///
+    /// **Names are unique per owner, never globally.** Resolution is per user
+    /// and only an owner ever sees the canonical name bare, so nothing needs
+    /// global uniqueness — and a global index would answer "does a bucket
+    /// called X exist anywhere?" to anyone who can attempt a registration, as
+    /// well as handing each user a squatting budget over everyone else.
+    ///
+    /// Buckets with no owner share the reserved `_operator` namespace. `_` is
+    /// outside the bucket-name charset, so no real owner uid and no bucket name
+    /// can collide with the reserved segment.
+    pub fn idx_name(&self, owner_uid: Option<u32>, name: &str) -> String {
+        match owner_uid {
+            Some(uid) => self.join(&format!("index/name/{}/{}", uid, name)),
+            None => self.join(&format!("index/name/_operator/{}", name)),
+        }
+    }
+
+    /// All claims in one owner's namespace, for listing and repair.
+    pub fn idx_name_root(&self, owner_uid: Option<u32>) -> String {
+        match owner_uid {
+            Some(uid) => self.join(&format!("index/name/{}", uid)),
+            None => self.join("index/name/_operator"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct IndexDoc {
     #[serde(default)]
     pub bucket_ids: Vec<String>,
+}
+
+/// A claim on one canonical name: which bucket holds it. One document per
+/// `(owner, name)` pair, written with check-and-set so two concurrent
+/// registrations cannot both believe they won. See
+/// [`DirectoryLayout::idx_name`].
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct NameClaimDoc {
+    pub bucket_id: String,
 }
 
 /// Stable string key for principals, useful for sorting/merging.
@@ -257,6 +292,40 @@ mod tests {
     }
     fn grp(s: &str) -> Principal {
         Principal::GroupName { name: s.to_string() }
+    }
+
+    #[test]
+    fn name_index_paths_separate_owners_from_the_operator_namespace() {
+        let l = DirectoryLayout::new("s32p");
+        assert_eq!(l.idx_name(Some(1000), "data"), "s32p/index/name/1000/data");
+        assert_eq!(l.idx_name(None, "data"), "s32p/index/name/_operator/data");
+        // Names are unique per owner, not globally: the same name under two
+        // owners is two different documents, so one user's registration can
+        // never tell them anything about another's.
+        assert_ne!(l.idx_name(Some(1000), "data"), l.idx_name(Some(1001), "data"));
+        // `_` is outside the bucket-name charset, so no owner uid and no bucket
+        // name can collide with the reserved segment.
+        assert!(validate_bucket_name("_operator").is_err());
+    }
+
+    #[test]
+    fn alias_and_uid_grant_paths() {
+        let l = DirectoryLayout::new("s32p");
+        assert_eq!(l.aliases(1000), "s32p/aliases/1000");
+        assert_eq!(l.idx_uid_grant(1000), "s32p/index/uid_grant/1000");
+        // Both live under trees `purge_tree` already walks, so an
+        // `import --replace` clears them.
+        assert!(l.idx_uid_grant(1000).starts_with(&l.index_root()));
+        assert!(l.idx_name(Some(1000), "d").starts_with(&l.index_root()));
+        assert!(l.aliases(1000).starts_with(&l.aliases_root()));
+    }
+
+    #[test]
+    fn a_uid_principal_gets_its_own_stable_key() {
+        // `normalize_acl` and the index diff in `s32p-admin` both key on this,
+        // so a uid grant must not collide with an access key called "1000".
+        assert_eq!(principal_key(&Principal::Uid { uid: 1000 }), "uid:1000");
+        assert_ne!(principal_key(&Principal::Uid { uid: 1000 }), principal_key(&ak("1000")));
     }
 
     #[test]
