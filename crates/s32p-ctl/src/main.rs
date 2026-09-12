@@ -167,8 +167,59 @@ enum Cmd {
     /// in the directory are not touched. Always merges (no `--replace`).
     ImportVersityIam(ImportVersityIamArgs),
 
+    #[command(subcommand)]
+    /// Manage one user's local bucket names.
+    Alias(AliasCmd),
+
+    /// Check that every canonical name is claimed in its owner's namespace.
+    ///
+    /// Reports by default. Pass `--write` to create the missing claims — the
+    /// one-off migration for a directory that predates the name index.
+    ReindexNames(ReindexNamesArgs),
+
     /// Export backend state to a directory.yaml.
     ExportYaml(ExportYamlArgs),
+}
+
+#[derive(Subcommand, Debug)]
+enum AliasCmd {
+    /// Give one user a local name for one bucket.
+    Set(AliasSetArgs),
+    /// Drop one user's local name for one bucket.
+    Rm(AliasRmArgs),
+    /// List one user's local names.
+    Ls(AliasLsArgs),
+}
+
+#[derive(Args, Debug)]
+struct AliasSetArgs {
+    #[command(flatten)]
+    owner:     OwnerRef,
+    #[arg(long)]
+    bucket_id: String,
+    #[arg(long)]
+    name:      String,
+}
+
+#[derive(Args, Debug)]
+struct AliasRmArgs {
+    #[command(flatten)]
+    owner:     OwnerRef,
+    #[arg(long)]
+    bucket_id: String,
+}
+
+#[derive(Args, Debug)]
+struct AliasLsArgs {
+    #[command(flatten)]
+    owner: OwnerRef,
+}
+
+#[derive(Args, Debug)]
+struct ReindexNamesArgs {
+    /// Create the missing claims instead of only reporting them.
+    #[arg(long)]
+    write: bool,
 }
 
 /* ------------------- OpenBao connection args (validated only if backend=openbao) ------------------- */
@@ -625,6 +676,68 @@ enum BucketCmd {
     Rm(BucketRmArgs),
     Ls,
     AclSet(BucketAclSetArgs),
+    /// Record which Unix user owns a bucket, and therefore whose namespace its
+    /// name lives in. Ownership decides naming, not access: it gives the name
+    /// top priority for that user and nothing else.
+    SetOwner(BucketSetOwnerArgs),
+    /// Grant a person access to a bucket, optionally under a name of your
+    /// choosing. The grant names their uid, so it survives every change to
+    /// their access keys.
+    Share(BucketShareArgs),
+    /// Withdraw a person's grant on a bucket.
+    Unshare(BucketUnshareArgs),
+}
+
+/// A Unix user named either numerically or by name. `--user` needs a passwd
+/// entry on this host; `--uid` always works, which matters for synthetic test
+/// identities and for hosts that are not NSS-configured.
+#[derive(Args, Debug)]
+struct OwnerRef {
+    #[arg(long, conflicts_with = "user", required_unless_present = "user")]
+    uid:  Option<u32>,
+    #[arg(long, conflicts_with = "uid", required_unless_present = "uid")]
+    user: Option<String>,
+}
+
+/// The same, for the recipient of a share. Spelled `--to-*` so a command that
+/// names two people cannot confuse them.
+#[derive(Args, Debug)]
+struct RecipientRef {
+    #[arg(long = "to-uid", conflicts_with = "to_user", required_unless_present = "to_user")]
+    to_uid:  Option<u32>,
+    #[arg(long = "to-user", conflicts_with = "to_uid", required_unless_present = "to_uid")]
+    to_user: Option<String>,
+}
+
+#[derive(Args, Debug)]
+struct BucketSetOwnerArgs {
+    #[arg(long)]
+    bucket_id: String,
+    #[command(flatten)]
+    owner:     OwnerRef,
+}
+
+#[derive(Args, Debug)]
+struct BucketShareArgs {
+    #[arg(long)]
+    bucket_id: String,
+    #[command(flatten)]
+    to:        RecipientRef,
+    /// read_only (default) or read_write.
+    #[arg(long, default_value = "read_only")]
+    access:    String,
+    /// The name the recipient sees the bucket under. Defaults to the bucket's
+    /// own name. Their own buckets and aliases still outrank it.
+    #[arg(long)]
+    share_as:  Option<String>,
+}
+
+#[derive(Args, Debug)]
+struct BucketUnshareArgs {
+    #[arg(long)]
+    bucket_id: String,
+    #[command(flatten)]
+    to:        RecipientRef,
 }
 
 #[derive(Args, Debug)]
@@ -638,7 +751,9 @@ struct BucketAddArgs {
     #[arg(long)]
     data_path: String,
 
-    /// Repeatable: "ak:<ACCESS_KEY>:read_only|read_write" or "group:<NAME>:read_only|read_write"
+    /// Repeatable: "<KIND>:<WHO>:<ACCESS>[:<SHARE_AS>]" where KIND is ak, uid
+    /// or group and ACCESS is read_only|read_write. The optional fourth field
+    /// is the name the recipient sees the bucket under.
     #[arg(long = "grant")]
     grants: Vec<String>,
 }
@@ -654,7 +769,9 @@ struct BucketAclSetArgs {
     #[arg(long)]
     bucket_id: String,
 
-    /// Repeatable: "ak:<ACCESS_KEY>:read_only|read_write" or "group:<NAME>:read_only|read_write"
+    /// Repeatable: "<KIND>:<WHO>:<ACCESS>[:<SHARE_AS>]" where KIND is ak, uid
+    /// or group and ACCESS is read_only|read_write. The optional fourth field
+    /// is the name the recipient sees the bucket under.
     #[arg(long = "grant")]
     grants: Vec<String>,
 }
@@ -728,9 +845,12 @@ fn parse_access_level(s: &str) -> Result<AccessLevel> {
 
 fn parse_grant(s: &str) -> Result<AclEntry> {
     let parts: Vec<&str> = s.split(':').collect();
-    if parts.len() != 3 {
+    if parts.len() < 3 || parts.len() > 4 {
         return Err(anyhow!(
-            "invalid grant '{s}'. expected 'ak:<ACCESS_KEY>:<ACCESS>', 'uid:<UID>:<ACCESS>' or 'group:<NAME>:<ACCESS>', where <ACCESS> is read_only or read_write"
+            "invalid grant '{s}'. expected '<KIND>:<WHO>:<ACCESS>[:<SHARE_AS>]', where <KIND> is \
+             ak, uid or group and <ACCESS> is read_only or read_write. The optional fourth field \
+             is the name the recipient sees the bucket under; ':' cannot appear in a bucket name, \
+             so it is unambiguous"
         ));
     }
 
@@ -751,9 +871,24 @@ fn parse_grant(s: &str) -> Result<AclEntry> {
     let access = parse_access_level(parts[2])?;
     // Stamped now; the write paths carry an older stamp forward when this
     // principal is already granted (`inherit_acl_created_at`).
-    // `share_as` is not settable here: naming a share is `bucket share`, which
-    // checks the recipient's namespace for a collision first.
-    Ok(AclEntry { principal, access, share_as: None, created_at: Some(s32p_directory::now_unix()) })
+    let share_as = match parts.get(3).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+        Some(name) => {
+            // An alias or share name becomes a staged directory name and an S3
+            // bucket name, so it is held to the same rules as a canonical one.
+            s32p_directory::validate_bucket_name(name).context("grant share_as")?;
+            Some(name.to_string())
+        }
+        None => None,
+    };
+
+    Ok(AclEntry {
+        principal,
+        access,
+        share_as,
+        // Stamped now; the write paths carry an older stamp forward when this
+        // principal is already granted (`inherit_acl_created_at`).
+        created_at: Some(s32p_directory::now_unix()),
+    })
 }
 
 /* ------------------- YAML backend operations ------------------- */
@@ -822,6 +957,120 @@ fn yaml_bucket_set_acl(
     // Re-stating a grant keeps its original stamp (incumbency, see resolve.rs).
     b.acl = normalize_acl(s32p_directory::inherit_acl_created_at(&b.acl, acl));
     Ok(())
+}
+
+/// Resolve a user named either numerically or by name.
+fn resolve_uid(uid: Option<u32>, user: Option<&str>) -> Result<u32> {
+    if let Some(uid) = uid {
+        return Ok(uid);
+    }
+    let name =
+        user.ok_or_else(|| anyhow!("one of --uid/--user (or --to-uid/--to-user) is required"))?;
+    // `getpwnam_r` matches exactly, so a case-variant name does not resolve —
+    // which is the same rule the proxy applies, and the reason `--uid` exists as
+    // an escape hatch.
+    let ids = s32p_directory::directory::posix_users::ids_for_username(name)?
+        .ok_or_else(|| anyhow!("no passwd entry for user {name:?}; pass --uid instead"))?;
+    Ok(ids.uid)
+}
+
+impl OwnerRef {
+    fn resolve(&self) -> Result<u32> {
+        resolve_uid(self.uid, self.user.as_deref())
+    }
+}
+
+impl RecipientRef {
+    fn resolve(&self) -> Result<u32> {
+        resolve_uid(self.to_uid, self.to_user.as_deref())
+    }
+}
+
+fn yaml_bucket_set_owner(doc: &mut DirectoryFileV1, bucket_id: &str, uid: u32) -> Result<()> {
+    let b = doc
+        .buckets
+        .iter_mut()
+        .find(|b| b.id == bucket_id)
+        .ok_or_else(|| anyhow!("bucket not found: {bucket_id}"))?;
+    b.owner_uid = Some(uid);
+    Ok(())
+}
+
+/// Add or replace one uid grant, leaving every other grant alone. Re-sharing an
+/// existing grant keeps its original `created_at`, so it does not lose its
+/// incumbency on a contested name.
+fn yaml_bucket_share(
+    doc: &mut DirectoryFileV1,
+    bucket_id: &str,
+    uid: u32,
+    access: AccessLevel,
+    share_as: Option<String>,
+) -> Result<()> {
+    let b = doc
+        .buckets
+        .iter_mut()
+        .find(|b| b.id == bucket_id)
+        .ok_or_else(|| anyhow!("bucket not found: {bucket_id}"))?;
+
+    let entry = AclEntry {
+        principal: Principal::Uid { uid },
+        access,
+        share_as,
+        created_at: Some(s32p_directory::now_unix()),
+    };
+    let mut acl: Vec<AclEntry> = b
+        .acl
+        .iter()
+        .filter(|e| !matches!(&e.principal, Principal::Uid { uid: u } if *u == uid))
+        .cloned()
+        .collect();
+    let previous = b
+        .acl
+        .iter()
+        .find(|e| matches!(&e.principal, Principal::Uid { uid: u } if *u == uid));
+    acl.push(match previous {
+        Some(prev) => AclEntry { created_at: prev.created_at, ..entry },
+        None => entry,
+    });
+    b.acl = normalize_acl(acl);
+    Ok(())
+}
+
+fn yaml_bucket_unshare(doc: &mut DirectoryFileV1, bucket_id: &str, uid: u32) -> Result<bool> {
+    let b = doc
+        .buckets
+        .iter_mut()
+        .find(|b| b.id == bucket_id)
+        .ok_or_else(|| anyhow!("bucket not found: {bucket_id}"))?;
+    let before = b.acl.len();
+    b.acl
+        .retain(|e| !matches!(&e.principal, Principal::Uid { uid: u } if *u == uid));
+    Ok(b.acl.len() != before)
+}
+
+/// Duplicate canonical names, grouped by namespace. The order within a group is
+/// the incumbency order `resolve` uses, so the first entry is the one that will
+/// keep the name.
+fn duplicate_names(buckets: &[BucketDoc]) -> Vec<(Option<u32>, String, Vec<String>)> {
+    let mut by_ns: std::collections::BTreeMap<(Option<u32>, String), Vec<&BucketDoc>> =
+        std::collections::BTreeMap::new();
+    for b in buckets {
+        by_ns.entry((b.owner_uid, b.name.clone())).or_default().push(b);
+    }
+    let mut out = Vec::new();
+    for ((owner, name), mut group) in by_ns {
+        if group.len() < 2 {
+            continue;
+        }
+        group.sort_by(|a, b| {
+            a.created_at
+                .unwrap_or(i64::MIN)
+                .cmp(&b.created_at.unwrap_or(i64::MIN))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        out.push((owner, name, group.iter().map(|b| b.id.clone()).collect()));
+    }
+    out
 }
 
 /* ------------------- main ------------------- */
@@ -1167,7 +1416,215 @@ async fn async_main() -> Result<()> {
                     println!("ok");
                 }
             },
+
+            BucketCmd::SetOwner(args) => {
+                let uid = args.owner.resolve()?;
+                match backend {
+                    Backend::Openbao => {
+                        let admin = openbao_admin(&openbao).await?;
+                        let bid = args.bucket_id.trim();
+                        let Some(mut b) = admin.get_bucket(bid).await? else {
+                            return Err(anyhow!("bucket not found: {bid}"));
+                        };
+                        b.owner_uid = Some(uid);
+                        // Goes through upsert_bucket, which moves the name claim
+                        // into the new owner's namespace and refuses if that
+                        // owner already uses the name.
+                        admin.upsert_bucket(b).await?;
+                        println!("ok");
+                    }
+                    Backend::Yaml => {
+                        let path = require_yaml_path(&yaml_path)?;
+                        let mut doc = load_yaml_or_default(&path)?;
+                        yaml_bucket_set_owner(&mut doc, args.bucket_id.trim(), uid)?;
+                        save_directory_yaml_file(path.to_str().unwrap(), &doc)?;
+                        println!("ok");
+                    }
+                }
+            }
+
+            BucketCmd::Share(args) => {
+                let uid = args.to.resolve()?;
+                let access = parse_access_level(&args.access)?;
+                if let Some(name) = &args.share_as {
+                    s32p_directory::validate_bucket_name(name).context("--share-as")?;
+                }
+                match backend {
+                    Backend::Openbao => {
+                        let admin = openbao_admin(&openbao).await?;
+                        admin
+                            .share_bucket(args.bucket_id.trim(), uid, access, args.share_as.clone())
+                            .await?;
+                        println!("ok");
+                    }
+                    Backend::Yaml => {
+                        let path = require_yaml_path(&yaml_path)?;
+                        let mut doc = load_yaml_or_default(&path)?;
+                        yaml_bucket_share(
+                            &mut doc,
+                            args.bucket_id.trim(),
+                            uid,
+                            access,
+                            args.share_as.clone(),
+                        )?;
+                        save_directory_yaml_file(path.to_str().unwrap(), &doc)?;
+                        println!("ok");
+                    }
+                }
+            }
+
+            BucketCmd::Unshare(args) => {
+                let uid = args.to.resolve()?;
+                match backend {
+                    Backend::Openbao => {
+                        let admin = openbao_admin(&openbao).await?;
+                        let removed = admin.unshare_bucket(args.bucket_id.trim(), uid).await?;
+                        println!("{}", if removed { "ok" } else { "no such grant" });
+                    }
+                    Backend::Yaml => {
+                        let path = require_yaml_path(&yaml_path)?;
+                        let mut doc = load_yaml_or_default(&path)?;
+                        let removed = yaml_bucket_unshare(&mut doc, args.bucket_id.trim(), uid)?;
+                        save_directory_yaml_file(path.to_str().unwrap(), &doc)?;
+                        println!("{}", if removed { "ok" } else { "no such grant" });
+                    }
+                }
+            }
         },
+
+        Cmd::Alias(cmd) => match cmd {
+            AliasCmd::Set(args) => {
+                let uid = args.owner.resolve()?;
+                match backend {
+                    Backend::Openbao => {
+                        let admin = openbao_admin(&openbao).await?;
+                        // Refuses an alias on a bucket this user owns: rank 0
+                        // beats rank 1, so it could never apply.
+                        admin.set_alias(uid, args.bucket_id.trim(), args.name.trim()).await?;
+                        println!("ok");
+                    }
+                    Backend::Yaml => {
+                        let path = require_yaml_path(&yaml_path)?;
+                        let mut doc = load_yaml_or_default(&path)?;
+                        let bid = args.bucket_id.trim();
+                        let name = args.name.trim();
+                        s32p_directory::validate_bucket_name(name).context("alias name")?;
+                        let bucket = doc
+                            .buckets
+                            .iter()
+                            .find(|b| b.id == bid)
+                            .ok_or_else(|| anyhow!("bucket not found: {bid}"))?;
+                        if bucket.owner_uid == Some(uid) {
+                            return Err(anyhow!(
+                                "uid {uid} owns bucket {bid}, so an alias on it would never \
+                                 apply: rename the bucket instead"
+                            ));
+                        }
+                        doc.aliases
+                            .entry(uid)
+                            .or_default()
+                            .names
+                            .insert(bid.to_string(), name.to_string());
+                        save_directory_yaml_file(path.to_str().unwrap(), &doc)?;
+                        println!("ok");
+                    }
+                }
+            }
+
+            AliasCmd::Rm(args) => {
+                let uid = args.owner.resolve()?;
+                match backend {
+                    Backend::Openbao => {
+                        let admin = openbao_admin(&openbao).await?;
+                        let removed = admin.remove_alias(uid, args.bucket_id.trim()).await?;
+                        println!("{}", if removed { "ok" } else { "no such alias" });
+                    }
+                    Backend::Yaml => {
+                        let path = require_yaml_path(&yaml_path)?;
+                        let mut doc = load_yaml_or_default(&path)?;
+                        let removed = doc
+                            .aliases
+                            .get_mut(&uid)
+                            .and_then(|d| d.names.remove(args.bucket_id.trim()))
+                            .is_some();
+                        // Drop the whole entry rather than leaving an empty one,
+                        // matching the OpenBao path.
+                        if doc.aliases.get(&uid).is_some_and(|d| d.names.is_empty()) {
+                            doc.aliases.remove(&uid);
+                        }
+                        save_directory_yaml_file(path.to_str().unwrap(), &doc)?;
+                        println!("{}", if removed { "ok" } else { "no such alias" });
+                    }
+                }
+            }
+
+            AliasCmd::Ls(args) => {
+                let uid = args.owner.resolve()?;
+                let names = match backend {
+                    Backend::Openbao => {
+                        let admin = openbao_admin(&openbao).await?;
+                        admin.get_alias(uid).await?.names
+                    }
+                    Backend::Yaml => {
+                        let path = require_yaml_path(&yaml_path)?;
+                        let doc = load_yaml_or_default(&path)?;
+                        doc.aliases.get(&uid).map(|d| d.names.clone()).unwrap_or_default()
+                    }
+                };
+                for (bucket_id, name) in names {
+                    println!("{bucket_id}\t{name}");
+                }
+            }
+        },
+
+        Cmd::ReindexNames(args) => {
+            let buckets = match backend {
+                Backend::Openbao => {
+                    let admin = openbao_admin(&openbao).await?;
+                    admin.list_buckets().await?
+                }
+                Backend::Yaml => {
+                    let path = require_yaml_path(&yaml_path)?;
+                    load_yaml_or_default(&path)?.buckets
+                }
+            };
+
+            let dupes = duplicate_names(&buckets);
+            for (owner, name, ids) in &dupes {
+                let ns = match owner {
+                    Some(uid) => format!("uid {uid}"),
+                    None => "_operator".to_string(),
+                };
+                let keeps = &ids[0];
+                let losers = ids[1..].join(", ");
+                println!("duplicate {name:?} in {ns}: {keeps} keeps the name, shadowed: {losers}");
+            }
+
+            if args.write {
+                match backend {
+                    Backend::Openbao => {
+                        let admin = openbao_admin(&openbao).await?;
+                        let claimed = admin.reindex_names(&buckets).await?;
+                        println!("claims written: {claimed}");
+                    }
+                    // A YAML directory has no name index: it is one file, read
+                    // whole on startup, and `resolve` derives the same answer
+                    // from the documents themselves. Nothing to write.
+                    Backend::Yaml => {
+                        return Err(anyhow!(
+                            "--write is meaningless for the yaml backend: it has no name index. \
+                             The report above is the whole check."
+                        ));
+                    }
+                }
+            }
+
+            if !dupes.is_empty() {
+                // Same convention as `user verify`: a non-zero exit is the
+                // monitoring hook.
+                std::process::exit(2);
+            }
+        }
 
         Cmd::ImportYaml(args) => match backend {
             Backend::Openbao => {

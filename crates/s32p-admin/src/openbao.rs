@@ -7,9 +7,10 @@ use s32p_directory::{
     directory::layout::{
         DirectoryLayout, IndexDoc, NameClaimDoc, normalize_acl, principal_key, validate_bucket_name,
     },
+    now_unix,
     openbao_client::{CasOutcome, OpenBaoClient, build_openbao_http_client},
     parse_directory_yaml_str, render_directory_yaml_string,
-    types::{AclEntry, AliasDoc, BucketDoc, Principal, UserDoc},
+    types::{AccessLevel, AclEntry, AliasDoc, BucketDoc, Principal, UserDoc},
 };
 use s32p_support::utils::trim_slashes;
 use serde::{Serialize, de::DeserializeOwned};
@@ -564,6 +565,101 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         bucket.acl = acl;
         self.upsert_bucket(bucket).await?;
         Ok(())
+    }
+
+    pub async fn get_bucket(&self, bucket_id: &str) -> Result<Option<BucketDoc>> {
+        let bid = bucket_id.trim();
+        if bid.is_empty() {
+            return Err(anyhow!("bucket_id must not be empty"));
+        }
+        self.kv_get_opt::<BucketDoc>(&self.layout.bucket(bid)).await
+    }
+
+    /// Grant one person access to one bucket, by uid.
+    ///
+    /// Add-or-replace on that one principal; every other grant is left alone,
+    /// which is what makes this safe to run against a live bucket where
+    /// `set_bucket_acl` would replace the whole list. A re-share keeps the
+    /// original `created_at`, so re-stating a grant does not cost the recipient
+    /// their incumbency on a contested name (`resolve`).
+    pub async fn share_bucket(
+        &self,
+        bucket_id: &str,
+        uid: u32,
+        access: AccessLevel,
+        share_as: Option<String>,
+    ) -> Result<()> {
+        if let Some(name) = &share_as {
+            validate_bucket_name(name).context("share_as")?;
+        }
+
+        let Some(bucket) = self.get_bucket(bucket_id).await? else {
+            return Err(anyhow!("bucket not found: {}", bucket_id.trim()));
+        };
+
+        let previous = bucket
+            .acl
+            .iter()
+            .find(|e| matches!(&e.principal, Principal::Uid { uid: u } if *u == uid));
+        let created_at = previous.and_then(|e| e.created_at).or_else(|| Some(now_unix()));
+
+        let mut acl: Vec<AclEntry> = bucket
+            .acl
+            .iter()
+            .filter(|e| !matches!(&e.principal, Principal::Uid { uid: u } if *u == uid))
+            .cloned()
+            .collect();
+        acl.push(AclEntry { principal: Principal::Uid { uid }, access, share_as, created_at });
+
+        self.set_bucket_acl(bucket_id, acl).await
+    }
+
+    /// Withdraw one person's grant. `false` if they had none.
+    pub async fn unshare_bucket(&self, bucket_id: &str, uid: u32) -> Result<bool> {
+        let Some(bucket) = self.get_bucket(bucket_id).await? else {
+            return Err(anyhow!("bucket not found: {}", bucket_id.trim()));
+        };
+        let before = bucket.acl.len();
+        let acl: Vec<AclEntry> = bucket
+            .acl
+            .into_iter()
+            .filter(|e| !matches!(&e.principal, Principal::Uid { uid: u } if *u == uid))
+            .collect();
+        if acl.len() == before {
+            return Ok(false);
+        }
+        self.set_bucket_acl(bucket_id, acl).await?;
+        Ok(true)
+    }
+
+    /// Create any missing name claims for existing buckets. The one-off
+    /// migration for a directory that predates the index. Returns how many
+    /// claims were written.
+    ///
+    /// Idempotent and non-destructive: a name already claimed by its own bucket
+    /// is left alone, and a name claimed by a *different* bucket is reported
+    /// rather than stolen — that is a pre-existing duplicate, which resolution
+    /// already handles by shadowing, and picking a winner here would change
+    /// which bucket a user's scripts reach.
+    pub async fn reindex_names(&self, buckets: &[BucketDoc]) -> Result<usize> {
+        let mut written = 0usize;
+        for b in buckets {
+            match self.claim_name(b.owner_uid, &b.name, &b.id).await? {
+                NameClaim::Claimed => written += 1,
+                NameClaim::AlreadyOurs | NameClaim::Vanished => {}
+                NameClaim::HeldByOther(holder) => {
+                    tracing::warn!(
+                        name = b.name.as_str(),
+                        bucket_id = b.id.as_str(),
+                        owner_uid = ?b.owner_uid,
+                        holder = holder.as_str(),
+                        "name already claimed by another bucket; leaving the existing claim in \
+                         place. Rename one of them to resolve it."
+                    );
+                }
+            }
+        }
+        Ok(written)
     }
 
     /* ----------------------------- Aliases ----------------------------- */
