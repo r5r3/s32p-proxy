@@ -144,6 +144,10 @@ impl DirectoryLayout {
         self.join("index")
     }
 
+    pub fn aliases_root(&self) -> String {
+        self.join("aliases")
+    }
+
     pub fn user(&self, access_key: &str) -> String {
         self.join(&format!("users/{}", access_key))
     }
@@ -165,6 +169,11 @@ impl DirectoryLayout {
     /// any one of their keys.
     pub fn idx_uid_grant(&self, uid: u32) -> String {
         self.join(&format!("index/uid_grant/{}", uid))
+    }
+
+    /// One document per user holding their local bucket names.
+    pub fn aliases(&self, uid: u32) -> String {
+        self.join(&format!("aliases/{}", uid))
     }
 }
 

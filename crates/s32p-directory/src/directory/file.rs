@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs::{self, OpenOptions, Permissions},
     io::Write,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -7,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 
-use crate::directory::types::{BucketDoc, UserDoc};
+use crate::directory::types::{AliasDoc, BucketDoc, UserDoc};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DirectoryFileV1 {
@@ -16,6 +17,15 @@ pub struct DirectoryFileV1 {
     pub users:   Vec<UserDoc>,
     #[serde(default)]
     pub buckets: Vec<BucketDoc>,
+    /// Local bucket names, per uid. Keyed by uid rather than username to match
+    /// `aliases/<uid>` in the OpenBao layout and the uid the resolver works
+    /// from; a YAML directory may also hold synthetic users with no passwd
+    /// entry to resolve a name against.
+    ///
+    /// Skipped when empty so `s32p-ctl` rewriting the file does not add a key
+    /// to every existing operator's directory.yaml.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aliases: BTreeMap<u32, AliasDoc>,
 }
 
 impl DirectoryFileV1 {
@@ -38,6 +48,18 @@ impl DirectoryFileV1 {
                 .with_context(|| format!("bucket id {}", b.id))?;
             crate::directory::layout::validate_acl(&b.acl)
                 .with_context(|| format!("bucket {} ({})", b.id, b.name))?;
+        }
+        // An alias becomes a `BucketView::bucket_name`, which is staged as a
+        // directory name and served to S3 clients, so it is held to exactly the
+        // same rules as a canonical name. An alias pointing at a bucket id that
+        // does not exist is *not* an error here — see `yaml`: it is inert, and
+        // failing the whole load over one stale entry would take down access to
+        // every unrelated bucket.
+        for (uid, doc) in &self.aliases {
+            for (bucket_id, name) in &doc.names {
+                crate::directory::layout::validate_bucket_name(name)
+                    .with_context(|| format!("alias for uid {uid}, bucket {bucket_id}"))?;
+            }
         }
         Ok(())
     }
@@ -81,4 +103,56 @@ pub fn save_directory_yaml_file(path: &str, doc: &DirectoryFileV1) -> Result<()>
     fs::set_permissions(path, Permissions::from_mode(0o600))
         .with_context(|| format!("chmod 0600 directory yaml file: {path}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINIMAL: &str = "version: 1\nusers: []\nbuckets: []\n";
+
+    #[test]
+    fn a_document_without_aliases_loads_and_renders_without_the_key() {
+        let doc = parse_directory_yaml_str(MINIMAL).expect("parse");
+        assert!(doc.aliases.is_empty());
+        let out = render_directory_yaml_string(&doc).expect("render");
+        assert!(
+            !out.contains("aliases"),
+            "an empty alias map must not appear in the rendered file, so that \
+             rewriting an existing directory.yaml produces no spurious diff: {out}"
+        );
+    }
+
+    #[test]
+    fn aliases_round_trip() {
+        let src = "version: 1\nusers: []\nbuckets: []\naliases:\n  1000:\n    names:\n      b-1: my-name\n";
+        let doc = parse_directory_yaml_str(src).expect("parse");
+        assert_eq!(doc.aliases[&1000].names["b-1"], "my-name");
+
+        let out = render_directory_yaml_string(&doc).expect("render");
+        let again = parse_directory_yaml_str(&out).expect("reparse");
+        assert_eq!(
+            again.aliases.keys().collect::<Vec<_>>(),
+            doc.aliases.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(again.aliases[&1000].names, doc.aliases[&1000].names);
+    }
+
+    #[test]
+    fn an_alias_name_is_held_to_the_bucket_name_rules() {
+        // An alias becomes a staged directory name and an S3 bucket name, so
+        // anything a canonical name may not be, an alias may not be either.
+        for bad in ["x", "UPPER", "has/slash", "..", "-leading", "trailing-"] {
+            let src = format!(
+                "version: 1\nusers: []\nbuckets: []\naliases:\n  1000:\n    names:\n      b-1: \"{bad}\"\n"
+            );
+            let err = parse_directory_yaml_str(&src)
+                .expect_err(&format!("alias name {bad:?} must be rejected"));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("alias for uid 1000"),
+                "the error should say which alias is at fault: {msg}"
+            );
+        }
+    }
 }

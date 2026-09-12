@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -6,7 +6,7 @@ use s32p_support::utils::trim_slashes;
 
 use crate::{
     directory::{
-        BucketDoc, Directory, UserDoc,
+        AliasDoc, BucketDoc, Directory, UserDoc,
         layout::{DirectoryLayout, IndexDoc},
         posix_groups::groups_for_user,
         resolve::{Caller, Candidate, Resolved, effective_grant, resolve_visible},
@@ -103,10 +103,17 @@ impl Directory for OpenBaoDirectory {
             candidates.push(Candidate { bucket, grant });
         }
 
-        // TODO(phase 1): read `aliases/<uid>` here, in this same fill, and pass
-        // it below. Until then every caller resolves with no aliases, which is
-        // what an unmigrated directory holds anyway.
-        let aliases = BTreeMap::new();
+        // Read in this same fill, deliberately: the whole resolution is cached
+        // as one value, so an alias fetched through a separate cache would miss
+        // on its own schedule and put a round trip back on a path that has
+        // none. A user with no aliases is the common case and costs one read of
+        // a missing key.
+        let aliases = self
+            .client
+            .kv2_read_opt::<AliasDoc>(&self.kv_mount, &self.layout.aliases(user.uid))
+            .await?
+            .map(|d| d.names)
+            .unwrap_or_default();
         let caller = Caller { access_key, uid: user.uid, aliases: &aliases };
 
         // Name collisions hide the lower-priority claim instead of failing the

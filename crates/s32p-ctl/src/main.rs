@@ -306,7 +306,12 @@ fn load_yaml_or_default(path: &Path) -> Result<DirectoryFileV1> {
     if path.exists() {
         load_directory_yaml_file(path.to_str().unwrap())
     } else {
-        Ok(DirectoryFileV1 { version: 1, users: vec![], buckets: vec![] })
+        Ok(DirectoryFileV1 {
+            version: 1,
+            users:   vec![],
+            buckets: vec![],
+            aliases: Default::default(),
+        })
     }
 }
 
@@ -896,7 +901,12 @@ async fn async_main() -> Result<()> {
             }
             Backend::Yaml => {
                 let path = require_yaml_path(&yaml_path)?;
-                let doc = DirectoryFileV1 { version: 1, users: vec![], buckets: vec![] };
+                let doc = DirectoryFileV1 {
+                    version: 1,
+                    users:   vec![],
+                    buckets: vec![],
+                    aliases: Default::default(),
+                };
                 save_directory_yaml_file(path.to_str().unwrap(), &doc)?;
                 println!("ok: wrote {}", path.display());
             }

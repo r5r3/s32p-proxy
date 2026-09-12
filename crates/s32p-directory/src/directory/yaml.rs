@@ -22,6 +22,8 @@ pub struct YamlDirectory {
     index_access_key: HashMap<String, Vec<String>>, // access_key -> bucket_ids
     index_group:      HashMap<String, Vec<String>>, // group_name -> bucket_ids
     index_uid_grant:  HashMap<u32, Vec<String>>,    // uid -> bucket_ids
+
+    aliases: HashMap<u32, BTreeMap<String, String>>, // uid -> (bucket_id -> name)
 }
 
 impl YamlDirectory {
@@ -104,7 +106,26 @@ impl YamlDirectory {
             v.dedup();
         }
 
-        Ok(Self { users, buckets, index_access_key, index_group, index_uid_grant })
+        // An alias naming a bucket that is not in the document is inert rather
+        // than fatal: `resolve` only consults the map for buckets the caller is
+        // already granted on, so a stale entry cannot affect anything. It is
+        // worth a line in the log, because the usual cause is a typo.
+        let mut aliases: HashMap<u32, BTreeMap<String, String>> = HashMap::new();
+        for (uid, doc) in doc.aliases {
+            for (bucket_id, name) in doc.names {
+                if !buckets.contains_key(&bucket_id) {
+                    tracing::warn!(
+                        uid,
+                        bucket_id = bucket_id.as_str(),
+                        alias = name.as_str(),
+                        "alias names a bucket that is not in the directory; ignoring it"
+                    );
+                }
+                aliases.entry(uid).or_default().insert(bucket_id, name);
+            }
+        }
+
+        Ok(Self { users, buckets, index_access_key, index_group, index_uid_grant, aliases })
     }
 }
 
@@ -144,10 +165,9 @@ impl Directory for YamlDirectory {
             candidates.push(Candidate { bucket: bucket.clone(), grant });
         }
 
-        // TODO(phase 1): aliases come from a top-level `aliases:` mapping in the
-        // YAML document, which this backend does not read yet.
-        let aliases = BTreeMap::new();
-        let caller = Caller { access_key, uid: user.uid, aliases: &aliases };
+        static NO_ALIASES: BTreeMap<String, String> = BTreeMap::new();
+        let aliases = self.aliases.get(&user.uid).unwrap_or(&NO_ALIASES);
+        let caller = Caller { access_key, uid: user.uid, aliases };
 
         // Name collisions hide the lower-priority claim instead of failing the
         // lookup; see `resolve` for the rules and the reasons.
@@ -170,6 +190,88 @@ mod tests {
             "version: 1\nusers:\n  - access_key: me\n    secret_key: s\n    username: {me}\n    uid: {uid}\n    gid: {gid}\nbuckets:\n{buckets}"
         );
         (YamlDirectory::from_str(&yaml).expect("parse"), me)
+    }
+
+    /// Like `dir_for_me`, plus a raw `aliases:` block for the running uid.
+    fn dir_for_me_with_aliases(buckets: &str, aliases: &str) -> YamlDirectory {
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+        let me = username_for_uid(uid).expect("getpwuid_r").expect("own uid resolves");
+        let yaml = format!(
+            "version: 1\nusers:\n  - access_key: me\n    secret_key: s\n    username: {me}\n    uid: {uid}\n    gid: {gid}\nbuckets:\n{buckets}aliases:\n  {uid}:\n    names:\n{aliases}"
+        );
+        YamlDirectory::from_str(&yaml).expect("parse")
+    }
+
+    fn my_uid() -> u32 {
+        unsafe { libc::getuid() }
+    }
+
+    #[tokio::test]
+    async fn an_alias_renames_a_shared_bucket() {
+        let d = dir_for_me_with_aliases(
+            "  - id: theirs\n    name: someone-elses-name\n    data_path: /t\n    acl: [{principal: {type: access_key, access_key: me}, access: read_only}]\n",
+            "      theirs: my-name\n",
+        );
+        let r = d.buckets_for_access_key("me").await.unwrap();
+        assert_eq!(r.views.len(), 1);
+        assert_eq!(r.views[0].bucket_name, "my-name");
+        assert_eq!(r.views[0].bucket_id, "theirs");
+    }
+
+    #[tokio::test]
+    async fn an_alias_beats_a_share_name_for_the_same_name() {
+        // `near` is shared under the name "data" and is older by every phase-0
+        // tie-break; `far` is aliased to "data". Rank 1 beats rank 2.
+        let d = dir_for_me_with_aliases(
+            "  - id: near\n    name: orig-near\n    data_path: /n\n    created_at: 1\n    acl: [{principal: {type: access_key, access_key: me}, access: read_only, created_at: 1, share_as: data}]\n\
+             \x20 - id: far\n    name: orig-far\n    data_path: /f\n    created_at: 900\n    acl: [{principal: {type: access_key, access_key: me}, access: read_only, created_at: 900}]\n",
+            "      far: data\n",
+        );
+        let r = d.buckets_for_access_key("me").await.unwrap();
+        let named: Vec<(&str, &str)> =
+            r.views.iter().map(|v| (v.bucket_name.as_str(), v.bucket_id.as_str())).collect();
+        assert_eq!(named, vec![("data", "far")]);
+        assert_eq!(r.shadowed[0].bucket_id, "near");
+    }
+
+    #[tokio::test]
+    async fn an_alias_on_an_owned_bucket_is_ignored() {
+        let uid = my_uid();
+        let d = dir_for_me_with_aliases(
+            &format!(
+                "  - id: mine\n    name: canonical\n    data_path: /m\n    owner_uid: {uid}\n    acl: [{{principal: {{type: uid, uid: {uid}}}, access: read_write}}]\n"
+            ),
+            "      mine: nickname\n",
+        );
+        let r = d.buckets_for_access_key("me").await.unwrap();
+        assert_eq!(r.views[0].bucket_name, "canonical");
+    }
+
+    #[tokio::test]
+    async fn an_alias_for_an_unknown_bucket_is_inert_not_fatal() {
+        let d = dir_for_me_with_aliases(
+            "  - id: real\n    name: real-name\n    data_path: /r\n    acl: [{principal: {type: access_key, access_key: me}, access: read_only}]\n",
+            "      ghost: some-name\n",
+        );
+        let r = d.buckets_for_access_key("me").await.unwrap();
+        assert_eq!(r.views.len(), 1);
+        assert_eq!(r.views[0].bucket_name, "real-name");
+    }
+
+    #[tokio::test]
+    async fn a_uid_grant_is_resolved_from_the_uid_index() {
+        let uid = my_uid();
+        let d = dir_for_me_with_aliases(
+            &format!(
+                "  - id: shared\n    name: proj\n    data_path: /s\n    acl: [{{principal: {{type: uid, uid: {uid}}}, access: read_only, share_as: from-bob}}]\n"
+            ),
+            "      unrelated: other-name\n",
+        );
+        // The access key holds no grant of its own; only the uid index finds it.
+        let r = d.buckets_for_access_key("me").await.unwrap();
+        assert_eq!(r.views.len(), 1);
+        assert_eq!(r.views[0].bucket_name, "from-bob");
     }
 
     #[tokio::test]

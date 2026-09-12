@@ -1,13 +1,15 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Context, Result, anyhow};
 pub use s32p_directory::openbao_client::OpenBaoAuth;
 use s32p_directory::{
     DirectoryFileV1,
-    directory::layout::{DirectoryLayout, IndexDoc, normalize_acl, principal_key},
+    directory::layout::{
+        DirectoryLayout, IndexDoc, normalize_acl, principal_key, validate_bucket_name,
+    },
     openbao_client::{OpenBaoClient, build_openbao_http_client},
     parse_directory_yaml_str, render_directory_yaml_string,
-    types::{AclEntry, BucketDoc, Principal, UserDoc},
+    types::{AclEntry, AliasDoc, BucketDoc, Principal, UserDoc},
 };
 use s32p_support::utils::trim_slashes;
 use serde::{Serialize, de::DeserializeOwned};
@@ -465,13 +467,112 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         Ok(())
     }
 
-    /* ----------------------------- Import / Export (unchanged) ----------------------------- */
+    /* ----------------------------- Aliases ----------------------------- */
+
+    pub async fn get_alias(&self, uid: u32) -> Result<AliasDoc> {
+        Ok(self
+            .kv_get_opt::<AliasDoc>(&self.layout.aliases(uid))
+            .await?
+            .unwrap_or_default())
+    }
+
+    /// Give one user a local name for one bucket.
+    ///
+    /// Two rules are enforced here rather than at the caller, because both are
+    /// properties of the data and every write path has to honour them:
+    ///
+    /// * **The name is held to the bucket-name rules.** An alias becomes a
+    ///   `BucketView::bucket_name`, which is staged as a directory name and
+    ///   served to S3 clients, so anything a canonical name may not be, an
+    ///   alias may not be either.
+    /// * **An owner may not alias their own bucket.** Ownership already gives
+    ///   `bucket.name` rank 0 and an alias is rank 1, so the alias could never
+    ///   take effect (`resolve`). Storing a setting that provably does nothing
+    ///   is worse than refusing it: the user would rename a bucket, see no
+    ///   change, and have nothing to look at. Owners rename the bucket itself.
+    pub async fn set_alias(&self, uid: u32, bucket_id: &str, name: &str) -> Result<()> {
+        let bid = bucket_id.trim();
+        if bid.is_empty() {
+            return Err(anyhow!("bucket_id must not be empty"));
+        }
+        validate_bucket_name(name).context("alias name")?;
+
+        // Requiring the bucket to exist catches the typo at the point it is
+        // made. A *stale* alias left behind by a deleted bucket stays inert and
+        // harmless (see the YAML loader), so this is not an invariant the read
+        // path depends on.
+        let Some(bucket) = self.kv_get_opt::<BucketDoc>(&self.layout.bucket(bid)).await? else {
+            return Err(anyhow!("bucket not found: {bid}"));
+        };
+        if bucket.owner_uid == Some(uid) {
+            return Err(anyhow!(
+                "uid {uid} owns bucket {bid}, so an alias on it would never apply: \
+                 rename the bucket instead of aliasing it"
+            ));
+        }
+
+        let mut doc = self.get_alias(uid).await?;
+        doc.names.insert(bid.to_string(), name.to_string());
+        self.kv_put(&self.layout.aliases(uid), &doc).await?;
+        Ok(())
+    }
+
+    /// Drop one user's local name for one bucket. Removing the last alias
+    /// deletes the document rather than leaving an empty one behind.
+    pub async fn remove_alias(&self, uid: u32, bucket_id: &str) -> Result<bool> {
+        let bid = bucket_id.trim();
+        if bid.is_empty() {
+            return Err(anyhow!("bucket_id must not be empty"));
+        }
+
+        let mut doc = self.get_alias(uid).await?;
+        if doc.names.remove(bid).is_none() {
+            return Ok(false);
+        }
+        if doc.names.is_empty() {
+            self.kv_delete_metadata(&self.layout.aliases(uid)).await?;
+        } else {
+            self.kv_put(&self.layout.aliases(uid), &doc).await?;
+        }
+        Ok(true)
+    }
+
+    /// Every user's alias document, keyed by uid. Used by the YAML export so
+    /// an export/import cycle does not silently drop local names.
+    pub async fn list_aliases(&self) -> Result<BTreeMap<u32, AliasDoc>> {
+        let mut out = BTreeMap::new();
+
+        let Some(keys) = self.kv_list_opt(&self.layout.aliases_root()).await? else {
+            return Ok(out);
+        };
+
+        for k in keys {
+            let k = k.trim_end_matches('/');
+            if k.is_empty() {
+                continue;
+            }
+            let Ok(uid) = k.parse::<u32>() else {
+                tracing::warn!(key = k, "alias document key is not a uid; skipping it");
+                continue;
+            };
+            if let Some(doc) = self.kv_get_opt::<AliasDoc>(&self.layout.aliases(uid)).await?
+                && !doc.names.is_empty()
+            {
+                out.insert(uid, doc);
+            }
+        }
+
+        Ok(out)
+    }
+
+    /* ----------------------------- Import / Export ----------------------------- */
 
     pub async fn export_yaml_string(&self) -> Result<String> {
         let users = self.list_users().await?;
         let buckets = self.list_buckets().await?;
+        let aliases = self.list_aliases().await?;
 
-        let root = DirectoryFileV1 { version: 1, users, buckets };
+        let root = DirectoryFileV1 { version: 1, users, buckets, aliases };
 
         render_directory_yaml_string(&root)
     }
@@ -534,6 +635,7 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             self.purge_tree("users").await?;
             self.purge_tree("buckets").await?;
             self.purge_tree("index").await?;
+            self.purge_tree("aliases").await?;
         }
 
         for u in root.users {
@@ -543,6 +645,17 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         for mut b in root.buckets {
             b.acl = normalize_acl(b.acl);
             self.upsert_bucket(b).await?;
+        }
+
+        // Written directly rather than through `set_alias`: the buckets are in
+        // place by now, but an imported document may legitimately carry an
+        // alias whose bucket the import does not include, and the whole point
+        // of an import is to reproduce the document it was given.
+        for (uid, doc) in root.aliases {
+            if doc.names.is_empty() {
+                continue;
+            }
+            self.kv_put(&self.layout.aliases(uid), &doc).await?;
         }
 
         Ok(())
