@@ -1370,6 +1370,12 @@ mod tests {
             bucket_name: name.to_string(),
             data_path: format!("/srv/{name}"),
             access,
+            // The staging path does not read either field; they exist for the
+            // admin API, which is served from the same resolution (§6.2).
+            owner_uid: None,
+            name_source: s32p_directory::NameSource::Grant {
+                principal: s32p_directory::Principal::Uid { uid: 1000 },
+            },
         }
     }
 

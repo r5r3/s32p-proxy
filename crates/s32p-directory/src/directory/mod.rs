@@ -20,7 +20,8 @@ pub use layout::{
     validate_principal,
 };
 pub use resolve::{
-    Caller, Candidate, Grant, NameRank, Resolved, Shadowed, effective_grant, resolve_visible,
+    Caller, Candidate, Grant, NameRank, NameSource, Resolved, Shadowed, effective_grant,
+    resolve_visible,
 };
 pub use types::{
     AccessLevel, AclEntry, AliasDoc, BucketDoc, BucketView, Principal, UserDoc, now_unix,

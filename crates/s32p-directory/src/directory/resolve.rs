@@ -57,6 +57,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::directory::types::{AccessLevel, AclEntry, BucketDoc, BucketView, Principal};
 
 /// Priority of the source a candidate's name comes from. Lower binds first;
@@ -71,6 +73,30 @@ pub enum NameRank {
     DirectGrant = 2,
     /// Granted to a group the caller belongs to.
     GroupGrant = 3,
+}
+
+/// Where a name came from, in the form a person can be shown.
+///
+/// [`NameRank`] is an ordering key; this is the same fact as something to
+/// *explain*. The admin API has to render "`data` from group `physics` cannot
+/// appear because you already have a bucket called `data`" (web UI design §7.3),
+/// and the rule that no user-visible sentence is composed server-side means the
+/// pieces of that sentence have to reach the client as fields.
+///
+/// The principal in [`Self::Grant`] is always one of the **caller's own**
+/// identities — their uid, one of their access keys, or a group they belong to —
+/// because it is the ACL entry that matched *them*. It discloses nothing about
+/// whoever granted it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NameSource {
+    /// The caller owns the bucket, so it appears under `bucket.name`.
+    Owner,
+    /// The caller chose this name for themselves.
+    Alias,
+    /// An ACL entry supplied it — with `share_as` if it carried one, otherwise
+    /// the bucket's own name.
+    Grant { principal: Principal },
 }
 
 /// Who is asking. Everything here is already in hand when a backend resolves a
@@ -102,6 +128,9 @@ pub struct Grant {
     pub rank:       NameRank,
     /// `share_as` of the entry that set `rank`, if it carried one.
     pub share_as:   Option<String>,
+    /// The principal of that same entry — the caller's own identity that the ACL
+    /// matched. Carried so a name can be explained without re-walking the ACL.
+    pub principal:  Principal,
 }
 
 /// One bucket the caller is granted on, before names are bound.
@@ -116,8 +145,15 @@ pub struct Candidate {
 pub struct Shadowed {
     pub bucket_id:   String,
     pub name:        String,
-    /// The bucket that kept the name.
+    /// The bucket that kept the name. Look it up in the same [`Resolved`] to say
+    /// what the caller already has under that name — one response, a local join,
+    /// never a second request (web UI design §7.0).
     pub shadowed_by: String,
+    /// Who owns the hidden bucket, if anyone.
+    pub owner_uid:   Option<u32>,
+    /// Where its name would have come from — what the caller is told it is
+    /// "from".
+    pub name_source: NameSource,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -153,20 +189,23 @@ pub fn effective_grant(
                 created_at: e.created_at,
                 rank,
                 share_as: e.share_as.clone(),
+                principal: e.principal.clone(),
             },
             Some(cur) => {
-                let (rank, share_as) = if name_source_key(rank, e.share_as.as_deref(), e.created_at)
-                    < name_source_key(cur.rank, cur.share_as.as_deref(), cur.created_at)
-                {
-                    (rank, e.share_as.clone())
-                } else {
-                    (cur.rank, cur.share_as)
-                };
+                let (rank, share_as, principal) =
+                    if name_source_key(rank, e.share_as.as_deref(), e.created_at)
+                        < name_source_key(cur.rank, cur.share_as.as_deref(), cur.created_at)
+                    {
+                        (rank, e.share_as.clone(), e.principal.clone())
+                    } else {
+                        (cur.rank, cur.share_as, cur.principal)
+                    };
                 Grant {
                     access: std::cmp::max(cur.access, e.access),
                     created_at: older(cur.created_at, e.created_at),
                     rank,
                     share_as,
+                    principal,
                 }
             }
         });
@@ -234,30 +273,30 @@ fn age_key(t: Option<i64>) -> i64 {
 
 /// The name this caller sees a bucket under, and where it came from. See the
 /// module docs for the table.
-fn name_for(caller: &Caller<'_>, c: &Candidate) -> (NameRank, String) {
+fn name_for(caller: &Caller<'_>, c: &Candidate) -> (NameRank, String, NameSource) {
     if c.bucket.owner_uid == Some(caller.uid) {
-        return (NameRank::Owner, c.bucket.name.clone());
+        return (NameRank::Owner, c.bucket.name.clone(), NameSource::Owner);
     }
     if let Some(alias) = caller.aliases.get(&c.bucket.id) {
-        return (NameRank::Alias, alias.clone());
+        return (NameRank::Alias, alias.clone(), NameSource::Alias);
     }
     let name = c.grant.share_as.clone().unwrap_or_else(|| c.bucket.name.clone());
-    (c.grant.rank, name)
+    (c.grant.rank, name, NameSource::Grant { principal: c.grant.principal.clone() })
 }
 
 /// Bind names for one caller. See the module docs for the rules.
 pub fn resolve_visible(caller: &Caller<'_>, candidates: Vec<Candidate>) -> Resolved {
-    let mut named: Vec<(NameRank, String, Candidate)> = candidates
+    let mut named: Vec<(NameRank, String, NameSource, Candidate)> = candidates
         .into_iter()
         .map(|c| {
-            let (rank, name) = name_for(caller, &c);
-            (rank, name, c)
+            let (rank, name, source) = name_for(caller, &c);
+            (rank, name, source, c)
         })
         .collect();
 
     // Rank first: nothing another user shares can take a name this caller owns
     // or chose. Then the phase-0 incumbency order, within the rank.
-    named.sort_by(|(ra, na, a), (rb, nb, b)| {
+    named.sort_by(|(ra, na, _, a), (rb, nb, _, b)| {
         ra.cmp(rb)
             .then_with(|| age_key(a.grant.created_at).cmp(&age_key(b.grant.created_at)))
             .then_with(|| age_key(a.bucket.created_at).cmp(&age_key(b.bucket.created_at)))
@@ -269,7 +308,7 @@ pub fn resolve_visible(caller: &Caller<'_>, candidates: Vec<Candidate>) -> Resol
     let mut views = Vec::with_capacity(named.len());
     let mut shadowed = Vec::new();
 
-    for (rank, name, c) in named {
+    for (rank, name, name_source, c) in named {
         match holder_of_name.get(&name) {
             Some(winner) => {
                 tracing::warn!(
@@ -284,15 +323,19 @@ pub fn resolve_visible(caller: &Caller<'_>, candidates: Vec<Candidate>) -> Resol
                     bucket_id: c.bucket.id,
                     name,
                     shadowed_by: winner.clone(),
+                    owner_uid: c.bucket.owner_uid,
+                    name_source,
                 });
             }
             None => {
                 holder_of_name.insert(name.clone(), c.bucket.id.clone());
                 views.push(BucketView {
-                    bucket_id:   c.bucket.id,
+                    bucket_id: c.bucket.id,
                     bucket_name: name,
-                    data_path:   c.bucket.data_path,
-                    access:      c.grant.access,
+                    data_path: c.bucket.data_path,
+                    access: c.grant.access,
+                    owner_uid: c.bucket.owner_uid,
+                    name_source,
                 });
             }
         }
@@ -347,6 +390,16 @@ mod tests {
         BucketDoc { owner_uid: Some(owner), ..bucket(id, name, created_at, acl) }
     }
 
+    /// The identity an ACL entry of this rank would have matched, so a test
+    /// candidate's provenance is consistent with its rank without every test
+    /// having to say so.
+    fn principal_for(rank: NameRank) -> Principal {
+        match rank {
+            NameRank::GroupGrant => grp("team"),
+            _ => uid(1000),
+        }
+    }
+
     /// A candidate whose grant is a direct one, dated `grant_at`.
     fn cand(b: BucketDoc, grant_at: Option<i64>) -> Candidate {
         Candidate {
@@ -356,11 +409,19 @@ mod tests {
                 created_at: grant_at,
                 rank:       NameRank::DirectGrant,
                 share_as:   None,
+                principal:  principal_for(NameRank::DirectGrant),
             },
         }
     }
     fn cand_ranked(b: BucketDoc, grant_at: Option<i64>, rank: NameRank) -> Candidate {
-        Candidate { grant: Grant { rank, ..cand(b.clone(), grant_at).grant }, bucket: b }
+        Candidate {
+            grant:  Grant {
+                rank,
+                principal: principal_for(rank),
+                ..cand(b.clone(), grant_at).grant
+            },
+            bucket: b,
+        }
     }
     fn cand_named(
         b: BucketDoc,
@@ -420,6 +481,8 @@ mod tests {
                 bucket_id:   "b2".into(),
                 name:        "data".into(),
                 shadowed_by: "b1".into(),
+                owner_uid:   None,
+                name_source: NameSource::Grant { principal: uid(1000) },
             }]
         );
     }

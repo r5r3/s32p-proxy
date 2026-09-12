@@ -403,6 +403,10 @@ mod tests {
             bucket_name: name.to_string(),
             data_path: format!("/srv/{name}"),
             access,
+            owner_uid: None,
+            name_source: crate::NameSource::Grant {
+                principal: crate::Principal::Uid { uid: 1000 },
+            },
         }
     }
 

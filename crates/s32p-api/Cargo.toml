@@ -9,6 +9,11 @@ description = "Admin API contract: request/response types, error codes, and a th
 [dependencies]
 serde = { workspace = true }
 
+# The shared domain types (`AccessLevel`, `Principal`, `NameSource`, `Resolved`).
+# Re-declaring them here to keep this list short would reintroduce exactly the
+# drift this crate exists to prevent (web UI design §5.2).
+s32p-directory = { path = "../s32p-directory" }
+
 # For `ErrorCode::http_status`. The mapping belongs in the contract — a server
 # that answers 404 and a client that treats it as 500 is exactly the drift this
 # crate exists to prevent — and a typed status is worth one dependency that is

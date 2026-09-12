@@ -40,6 +40,9 @@
 //! request types for endpoints whose semantics are still undecided would be
 //! guesses with no server, no client and no test to keep them honest.
 
+mod buckets;
 mod error;
+pub mod paths;
 
+pub use buckets::{BucketEntry, BucketsResponse, ConflictEntry, ConflictsResponse, UserRef};
 pub use error::{ApiError, ErrorCode};

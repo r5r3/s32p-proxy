@@ -5,6 +5,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::directory::resolve::NameSource;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UserDoc {
     pub access_key: String,
@@ -58,7 +60,10 @@ pub struct AclEntry {
     pub created_at: Option<i64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+// `PartialEq`/`Eq`/`Hash`: a principal is an identity, and the code compares and
+// keys on identities — the ACL diff in `s32p-admin` does, and so does
+// `NameSource`, which carries one into an API response.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Principal {
     AccessKey {
@@ -89,6 +94,19 @@ pub struct BucketView {
     pub bucket_name: String,
     pub data_path:   String,
     pub access:      AccessLevel,
+    /// Who owns the bucket, if anyone. A *fact about the bucket*, not about the
+    /// caller — whether the caller owns it is `owner_uid == Some(caller.uid)`,
+    /// which the admin API derives.
+    pub owner_uid:   Option<u32>,
+    /// Why the name above is the name: ownership, the caller's own alias, or the
+    /// ACL entry that supplied it.
+    ///
+    /// Carried here, on the value the data path already resolves and caches,
+    /// rather than looked up by the admin API on its own. The API has to explain
+    /// a name to the person seeing it ("`data` from group `physics`"), and §6.2
+    /// requirement 2 is that one fill serves both consumers — a second lookup
+    /// would put a round trip on a path the budget says has none.
+    pub name_source: NameSource,
 }
 
 /// One document per Unix user, holding the local names that user has chosen
