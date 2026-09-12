@@ -35,12 +35,20 @@
 //! alone, so a bucket the caller owns but holds no grant on is not visible —
 //! rank 0 cannot conjure access, only rename what access already reached.
 //!
+//! One caller can match several entries of one bucket's ACL — a `Uid` grant and
+//! an `AccessKey` grant for the key in use, say. Which of them supplies the name
+//! is `name_source_key`: best rank, then an entry that proposes a name over one
+//! that does not, then the older grant. That is a question *within* one bucket,
+//! and not the same question as which bucket keeps a contested name below; the
+//! two use `created_at` for different purposes and neither constrains the other.
+//!
 //! # Which bucket wins
 //!
-//! Candidates are bound **in rank order**, so nothing another user shares can
-//! take a name the caller owns or has deliberately chosen. Within one rank the
-//! **incumbent** wins: the candidate whose *grant* is oldest, then whose
-//! *bucket* is oldest, then the smaller `bucket_id`. Age comes from
+//! Once every bucket has offered its one name, candidates are bound **in rank
+//! order**, so nothing another user shares can take a name the caller owns or
+//! has deliberately chosen. Within one rank the **incumbent** wins: the
+//! candidate whose *grant* is oldest, then whose *bucket* is oldest, then the
+//! smaller `bucket_id`. Age comes from
 //! `created_at`; a missing value sorts as older than any dated one, because a
 //! document without the field provably predates it. The ordering is total and
 //! independent of `HashSet` iteration, so the same directory state always
@@ -182,17 +190,32 @@ fn grant_rank(
     }
 }
 
-/// Total order picking which matching entry supplies the name: best rank, then
-/// the older grant, then the name itself. The last component only matters when
-/// a document holds two same-ranked, same-dated grants for one caller — a
-/// legacy `AccessKey` entry alongside its `Uid` replacement, say — and exists
-/// so the answer does not depend on ACL order.
+/// Total order picking which of a caller's matching ACL entries supplies the
+/// name: best rank, then an entry that **proposes** a name over one that does
+/// not, then the older grant, then the name itself.
+///
+/// The second component is not incumbency and does not touch it. An entry with
+/// no `share_as` expresses no opinion about the name, so letting it outrank one
+/// that does made `share --share-as` silently inert whenever the recipient also
+/// held an access-key grant on the same bucket — which is not a legacy state:
+/// an `ak:` grant written first, or both grants written by one `acl-set` (equal
+/// timestamps, and `None` sorted before `Some`), produced it on a new bucket.
+/// Worse, because an access-key entry only matches the key actually in use, the
+/// same share resolved to two different names depending on which of their keys
+/// the recipient authenticated with.
+///
+/// Between two entries that *both* propose a name, the older one still wins:
+/// two deliberate names are a genuine contest, and incumbency is the rule for
+/// those. The last component only matters when both are same-ranked and
+/// same-dated, and exists so the answer does not depend on ACL order.
 fn name_source_key(
     rank: NameRank,
     share_as: Option<&str>,
     created_at: Option<i64>,
-) -> (NameRank, i64, Option<&str>) {
-    (rank, age_key(created_at), share_as)
+) -> (NameRank, bool, i64, Option<&str>) {
+    // `false` orders first, so `is_none()` puts the entry that names the bucket
+    // ahead of the one that does not.
+    (rank, share_as.is_none(), age_key(created_at), share_as)
 }
 
 /// `None` is older than any `Some`.
@@ -640,6 +663,117 @@ mod tests {
                 .unwrap();
         assert_eq!(g1.share_as, g2.share_as);
         assert_eq!(g1.share_as.as_deref(), Some("aaa"));
+    }
+
+    #[test]
+    fn a_grant_that_names_the_bucket_beats_one_that_does_not() {
+        // The recipient holds an access-key grant that proposes no name and a
+        // newer uid grant that does. The entry with an opinion supplies it:
+        // before, the silent older entry won and `--share-as` did nothing.
+        let b = bucket(
+            "b",
+            "canonical",
+            None,
+            vec![
+                entry(ak("alice"), AccessLevel::ReadWrite, Some(100)),
+                shared(uid(1000), Some(200), "nice-name"),
+            ],
+        );
+        let g = effective_grant(&b, "alice", 1000, &HashSet::new()).unwrap();
+        assert_eq!(g.share_as.as_deref(), Some("nice-name"));
+        // Both grants still count towards access, which is a separate question.
+        assert_eq!(g.access, AccessLevel::ReadWrite);
+    }
+
+    #[test]
+    fn grants_written_in_one_call_still_prefer_the_named_one() {
+        // Identical timestamps, as a single `acl-set` produces. `None` used to
+        // sort before `Some` here, so the unnamed entry won this too.
+        let b = bucket(
+            "b",
+            "canonical",
+            None,
+            vec![
+                entry(ak("alice"), AccessLevel::ReadOnly, Some(7)),
+                shared(uid(1000), Some(7), "nice-name"),
+            ],
+        );
+        let g = effective_grant(&b, "alice", 1000, &HashSet::new()).unwrap();
+        assert_eq!(g.share_as.as_deref(), Some("nice-name"));
+    }
+
+    #[test]
+    fn an_undated_unnamed_grant_does_not_suppress_a_name() {
+        // The legacy shape: an access-key entry from before `created_at`
+        // existed, which sorts as older than anything.
+        let b = bucket(
+            "b",
+            "canonical",
+            None,
+            vec![
+                entry(ak("alice"), AccessLevel::ReadOnly, None),
+                shared(uid(1000), Some(5), "n-m"),
+            ],
+        );
+        let g = effective_grant(&b, "alice", 1000, &HashSet::new()).unwrap();
+        assert_eq!(g.share_as.as_deref(), Some("n-m"));
+    }
+
+    #[test]
+    fn the_name_is_the_same_whichever_key_the_caller_used() {
+        // An access-key entry only matches the key in use, so when it could
+        // suppress the share name the bucket appeared under two different names
+        // for one person depending on which of their keys they signed with.
+        let b = bucket(
+            "b",
+            "canonical",
+            None,
+            vec![
+                entry(ak("alice-key"), AccessLevel::ReadOnly, Some(100)),
+                shared(uid(1000), Some(200), "nice-name"),
+            ],
+        );
+        let with_that_key = effective_grant(&b, "alice-key", 1000, &HashSet::new()).unwrap();
+        let with_another = effective_grant(&b, "other-key", 1000, &HashSet::new()).unwrap();
+        assert_eq!(with_that_key.share_as, with_another.share_as);
+        assert_eq!(with_that_key.share_as.as_deref(), Some("nice-name"));
+    }
+
+    #[test]
+    fn naming_by_the_newer_entry_does_not_re_date_the_grant() {
+        // The incumbency guarantee. The name now comes from the *newer* entry,
+        // but `created_at` still comes from the oldest matching one — so which
+        // bucket keeps a contested name is decided exactly as before.
+        let b = bucket(
+            "b",
+            "canonical",
+            None,
+            vec![
+                entry(ak("alice"), AccessLevel::ReadOnly, Some(100)),
+                shared(uid(1000), Some(900), "nice-name"),
+            ],
+        );
+        let g = effective_grant(&b, "alice", 1000, &HashSet::new()).unwrap();
+        assert_eq!(g.share_as.as_deref(), Some("nice-name"));
+        assert_eq!(g.created_at, Some(100), "incumbency must still date from the oldest grant");
+
+        // And that is what the contest uses: a rival whose only grant is newer
+        // than 100 loses the name, as it did before this changed.
+        let rival = bucket(
+            "r",
+            "nice-name",
+            None,
+            vec![entry(uid(1000), AccessLevel::ReadOnly, Some(500))],
+        );
+        let rg = effective_grant(&rival, "alice", 1000, &HashSet::new()).unwrap();
+        let r = resolve_visible(
+            &caller(1000),
+            vec![Candidate { bucket: rival, grant: rg }, Candidate { bucket: b, grant: g }],
+        );
+        assert_eq!(ids(&r), vec!["b"]);
+        assert_eq!(names(&r), vec!["nice-name"]);
+        assert_eq!(r.shadowed.len(), 1);
+        assert_eq!(r.shadowed[0].bucket_id, "r");
     }
 
     #[test]

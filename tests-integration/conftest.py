@@ -463,6 +463,14 @@ def proxy_harness(tmp_path_factory, request) -> ProxyHarness:
         ("group", "nm-group-canonical", None,
          (Grant("group", primary_group, "read_only", share_as="nm-contested"),)),
 
+        # Two grants for us on one bucket: an access-key grant proposing no name
+        # beside a uid grant that proposes one. Written by one `bucket add`, so
+        # their timestamps tie — the shape in which an unnamed entry used to win
+        # and the share name silently did not apply.
+        ("both-grants", "nm-both-canonical", name_other_uid,
+         (Grant("ak", TEST_ACCESS_KEY, "read_only"),
+          Grant("uid", str(name_owner_uid), "read_only", share_as="nm-named-share"))),
+
         # A uid grant with no access-key grant at all: reachable only through
         # the uid index, and the name falls back to the canonical one.
         ("uid-only", "nm-uid-only", name_other_uid,

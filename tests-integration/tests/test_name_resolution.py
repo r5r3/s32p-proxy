@@ -82,6 +82,21 @@ def test_a_direct_share_outranks_a_group_share(client):
     assert "nm-direct-canonical" not in listed
 
 
+def test_a_share_name_applies_beside_an_access_key_grant(client):
+    """rank 2, two matching entries. `bkt-nm-both-grants` grants us both an
+    access-key grant with no name and a uid grant naming it `nm-named-share`.
+
+    The entry that proposes a name supplies it. An unnamed entry expresses no
+    opinion, and letting it win made `--share-as` silently inert on any bucket
+    that also carried an access-key grant — and made the name depend on which of
+    our keys we signed with, since an access-key entry only matches the key in
+    use.
+    """
+    listed = _listed(client)
+    assert "nm-named-share" in listed
+    assert "nm-both-canonical" not in listed
+
+
 def test_share_without_a_name_falls_back_to_the_canonical_name(client):
     """A grant carrying no `share_as` shows the bucket's own name — the
     behaviour every pre-migration grant has."""
@@ -131,9 +146,10 @@ def test_every_name_is_unique_and_no_shadowed_bucket_leaks(client):
 
     # Exactly the winners, nothing else.
     assert set(nm) == {
-        "nm-owned",      # rank 0
-        "nm-aliased",    # rank 1
-        "nm-contested",  # rank 2 over rank 3
-        "nm-uid-only",   # rank 2, no share_as
-        "nm-unowned",    # unowned, canonical name
+        "nm-owned",        # rank 0
+        "nm-aliased",      # rank 1
+        "nm-contested",    # rank 2 over rank 3
+        "nm-named-share",  # rank 2, the entry that proposes a name
+        "nm-uid-only",     # rank 2, no share_as
+        "nm-unowned",      # unowned, canonical name
     }

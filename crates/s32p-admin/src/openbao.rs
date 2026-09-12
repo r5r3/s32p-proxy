@@ -33,9 +33,9 @@ enum NameClaim {
 /// Why a claim has nothing behind it any more.
 ///
 /// Both cases are the residue of a failure between the two writes that make
-/// a rename: [`Self::upsert_bucket`] claims the new name *before* it writes
-/// the document and releases the old claim *after*, so an interruption in
-/// either gap leaves a claim the document does not corroborate.
+/// a rename: [`OpenBaoAdmin::upsert_bucket`] claims the new name *before* it
+/// writes the document and releases the old claim *after*, so an interruption
+/// in either gap leaves a claim the document does not corroborate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StaleReason {
     /// No bucket with that id exists any more.
@@ -1052,7 +1052,7 @@ path "{kv_mount}/metadata/{prefix}/*" {{
     /// # Why the name check happens here and not in `upsert_bucket`
     ///
     /// Per-owner name uniqueness is enforced one bucket at a time, by a
-    /// check-and-set claim ([`Self::reserve_name`]). That is the right mechanism
+    /// check-and-set claim (`reserve_name`). That is the right mechanism
     /// for concurrent single writers and the wrong one for a bulk write: the
     /// refusal would arrive from the middle of the loop below, with some
     /// buckets already written and — in `replace` mode — the *previous*
