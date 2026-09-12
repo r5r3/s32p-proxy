@@ -11,6 +11,9 @@ async-trait = { workspace = true }
 serde = { workspace = true }
 serde_yaml = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt-multi-thread", "macros"] }
+# Bounded concurrent fan-out on the directory read path (`buffer_unordered`).
+# Already in the tree for s32p-gateway, so this adds no new build or audit cost.
+futures-util = "0.3"
 libc = { workspace = true }
 s32p-support = { path = "../s32p-support" }
 
