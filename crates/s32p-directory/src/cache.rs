@@ -9,6 +9,13 @@
 //! Backend errors are never cached — transient failures must propagate
 //! so callers see the next attempt's outcome.
 //!
+//! The cached bucket value is the whole [`Resolved`] — views *and* the
+//! entries a name collision shadowed — so a consumer that needs the
+//! conflicts (the admin API reporting them to a user) is served by the
+//! same fill as the data path, not by a second resolution. Splitting
+//! them into two cache maps would reintroduce a backend round trip on a
+//! path that currently has none.
+//!
 //! ACL state is also snapshotted into spawned workers via
 //! `S32P_BUCKET_ACL` (see `s32p-proxy::worker_manager::format_bucket_acl`).
 //! That snapshot is independent of this cache and stays frozen for a
@@ -39,7 +46,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use tokio::sync::{Mutex, RwLock};
 
-use crate::{BucketView, Directory, UserDoc};
+use crate::{Directory, Resolved, UserDoc};
 
 /// Cache parameters. Positive entries (user found, buckets list ready)
 /// live for `user_ttl` / `buckets_ttl`; negative `user_by_access_key`
@@ -80,7 +87,7 @@ pub struct CachingDirectory<D: ?Sized> {
     inner:            Arc<D>,
     cfg:              CacheConfig,
     users:            RwLock<HashMap<String, Entry<Option<UserDoc>>>>,
-    buckets:          RwLock<HashMap<String, Entry<Vec<BucketView>>>>,
+    buckets:          RwLock<HashMap<String, Entry<Resolved>>>,
     users_inflight:   FlightSlots,
     buckets_inflight: FlightSlots,
 }
@@ -169,13 +176,14 @@ impl<D: Directory + ?Sized> Directory for CachingDirectory<D> {
         result
     }
 
-    async fn buckets_for_access_key(&self, access_key: &str) -> Result<Vec<BucketView>> {
+    async fn buckets_for_access_key(&self, access_key: &str) -> Result<Resolved> {
         if let Some(hit) = read_fresh(&self.buckets, access_key).await {
             tracing::trace!(
                 target: "s32p_directory::cache",
                 access_key,
                 map = "buckets",
-                entries = hit.len(),
+                entries = hit.views.len(),
+                shadowed = hit.shadowed.len(),
                 "cache hit",
             );
             return Ok(hit);
@@ -189,7 +197,8 @@ impl<D: Directory + ?Sized> Directory for CachingDirectory<D> {
                 target: "s32p_directory::cache",
                 access_key,
                 map = "buckets",
-                entries = hit.len(),
+                entries = hit.views.len(),
+                shadowed = hit.shadowed.len(),
                 role = "follower",
                 "single-flight cache hit",
             );
@@ -201,15 +210,16 @@ impl<D: Directory + ?Sized> Directory for CachingDirectory<D> {
 
         let result = self.inner.buckets_for_access_key(access_key).await;
         if let Ok(value) = &result {
-            // No distinct negative TTL: an empty Vec is a valid positive
-            // answer (e.g. a user with no granted buckets), and an
-            // unknown access key already returns Ok(vec![]) in both
-            // backends today.
+            // No distinct negative TTL: an empty view set is a valid positive
+            // answer (e.g. a user with no granted buckets), and an unknown
+            // access key already returns an empty `Resolved` in both backends
+            // today.
             tracing::debug!(
                 target: "s32p_directory::cache",
                 access_key,
                 map = "buckets",
-                entries = value.len(),
+                entries = value.views.len(),
+                shadowed = value.shadowed.len(),
                 ttl_secs = self.cfg.buckets_ttl.as_secs(),
                 "cache miss; populated from backend",
             );
@@ -311,7 +321,7 @@ mod tests {
     use anyhow::anyhow;
 
     use super::*;
-    use crate::types::AccessLevel;
+    use crate::{BucketView, types::AccessLevel};
 
     /// Counts calls and serves canned responses keyed by access key.
     /// `users[key]` is the response shape for that lookup; missing keys
@@ -370,9 +380,10 @@ mod tests {
             Ok(self.users.get(k).cloned().unwrap_or(None))
         }
 
-        async fn buckets_for_access_key(&self, k: &str) -> Result<Vec<BucketView>> {
+        async fn buckets_for_access_key(&self, k: &str) -> Result<Resolved> {
             self.buckets_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(self.buckets.get(k).cloned().unwrap_or_default())
+            let views = self.buckets.get(k).cloned().unwrap_or_default();
+            Ok(Resolved { views, shadowed: vec![] })
         }
     }
 
@@ -538,10 +549,10 @@ mod tests {
             Ok(self.user.clone())
         }
 
-        async fn buckets_for_access_key(&self, _k: &str) -> Result<Vec<BucketView>> {
+        async fn buckets_for_access_key(&self, _k: &str) -> Result<Resolved> {
             self.buckets_calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.delay).await;
-            Ok(self.buckets.clone())
+            Ok(Resolved { views: self.buckets.clone(), shadowed: vec![] })
         }
     }
 
@@ -653,6 +664,7 @@ buckets: []
         assert_eq!(u.as_ref().unwrap().username, "alice");
 
         let bs = cache.buckets_for_access_key("akey").await.unwrap();
-        assert!(bs.is_empty());
+        assert!(bs.views.is_empty());
+        assert!(bs.shadowed.is_empty());
     }
 }

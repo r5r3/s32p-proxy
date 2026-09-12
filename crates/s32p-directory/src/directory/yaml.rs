@@ -7,11 +7,11 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 
 use crate::directory::{
-    BucketDoc, BucketView, Directory, Principal, UserDoc,
+    BucketDoc, Directory, Principal, UserDoc,
     file::{DirectoryFileV1, parse_directory_yaml_str},
     layout::normalize_acl,
     posix_groups::groups_for_user,
-    resolve::{Caller, Candidate, effective_grant, resolve_visible},
+    resolve::{Caller, Candidate, Resolved, effective_grant, resolve_visible},
 };
 
 #[derive(Clone)]
@@ -114,9 +114,9 @@ impl Directory for YamlDirectory {
         Ok(self.users.get(access_key).cloned())
     }
 
-    async fn buckets_for_access_key(&self, access_key: &str) -> Result<Vec<BucketView>> {
+    async fn buckets_for_access_key(&self, access_key: &str) -> Result<Resolved> {
         let Some(user) = self.users.get(access_key) else {
-            return Ok(vec![]);
+            return Ok(Resolved::default());
         };
 
         let groups = groups_for_user(&user.username, user.gid)?;
@@ -151,7 +151,7 @@ impl Directory for YamlDirectory {
 
         // Name collisions hide the lower-priority claim instead of failing the
         // lookup; see `resolve` for the rules and the reasons.
-        Ok(resolve_visible(&caller, candidates).views)
+        Ok(resolve_visible(&caller, candidates))
     }
 }
 
@@ -179,13 +179,17 @@ mod tests {
              \x20 - id: older\n    name: data\n    data_path: /o\n    created_at: 100\n    acl: [{principal: {type: access_key, access_key: me}, access: read_write, created_at: 100}]\n\
              \x20 - id: other\n    name: other\n    data_path: /x\n    acl: [{principal: {type: access_key, access_key: me}, access: read_only}]\n",
         );
-        let views = d.buckets_for_access_key("me").await.expect("must not be an Err");
-        let ids: Vec<&str> = views.iter().map(|v| v.bucket_id.as_str()).collect();
+        let r = d.buckets_for_access_key("me").await.expect("must not be an Err");
+        let ids: Vec<&str> = r.views.iter().map(|v| v.bucket_id.as_str()).collect();
         assert_eq!(
             ids,
             vec!["older", "other"],
             "incumbent keeps the name, unrelated bucket untouched"
         );
+        // The loser is reported rather than silently dropped: this is the
+        // value the admin API surfaces, out of the same lookup.
+        let shadowed: Vec<&str> = r.shadowed.iter().map(|s| s.bucket_id.as_str()).collect();
+        assert_eq!(shadowed, vec!["newer"]);
     }
 
     #[tokio::test]
@@ -194,9 +198,9 @@ mod tests {
             "  - id: legacy\n    name: data\n    data_path: /l\n    acl: [{principal: {type: access_key, access_key: me}, access: read_only}]\n\
              \x20 - id: dated\n    name: data\n    data_path: /d\n    created_at: 1\n    acl: [{principal: {type: access_key, access_key: me}, access: read_only, created_at: 1}]\n",
         );
-        let views = d.buckets_for_access_key("me").await.unwrap();
-        assert_eq!(views.len(), 1);
-        assert_eq!(views[0].bucket_id, "legacy");
+        let r = d.buckets_for_access_key("me").await.unwrap();
+        assert_eq!(r.views.len(), 1);
+        assert_eq!(r.views[0].bucket_id, "legacy");
     }
 
     #[test]

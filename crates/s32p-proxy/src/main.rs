@@ -681,10 +681,14 @@ impl ProxyHttp for S3ProxyApp {
         // For session-validated requests, `access_key` is the ephemeral key
         // (not in the Directory). Look up buckets via `user.access_key`,
         // which we resolved to the real long-term identity earlier.
-        let buckets =
-            self.directory.buckets_for_access_key(&user.access_key).await.map_err(|e| {
+        let buckets = self
+            .directory
+            .buckets_for_access_key(&user.access_key)
+            .await
+            .map_err(|e| {
                 Error::explain(ErrorType::InternalError, format!("directory buckets error: {e:#}"))
-            })?;
+            })?
+            .views;
 
         // Start worker with staged root
         let h = match self.workers.ensure_running(&user, &buckets, profile).await {

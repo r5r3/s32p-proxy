@@ -6,10 +6,10 @@ use s32p_support::utils::trim_slashes;
 
 use crate::{
     directory::{
-        BucketDoc, BucketView, Directory, UserDoc,
+        BucketDoc, Directory, UserDoc,
         layout::{DirectoryLayout, IndexDoc},
         posix_groups::groups_for_user,
-        resolve::{Caller, Candidate, effective_grant, resolve_visible},
+        resolve::{Caller, Candidate, Resolved, effective_grant, resolve_visible},
     },
     openbao_client::{OpenBaoClient, build_openbao_http_client},
 };
@@ -47,9 +47,9 @@ impl Directory for OpenBaoDirectory {
             .await
     }
 
-    async fn buckets_for_access_key(&self, access_key: &str) -> Result<Vec<BucketView>> {
+    async fn buckets_for_access_key(&self, access_key: &str) -> Result<Resolved> {
         let Some(user) = self.user_by_access_key(access_key).await? else {
-            return Ok(vec![]);
+            return Ok(Resolved::default());
         };
 
         let groups = groups_for_user(&user.username, user.gid)?;
@@ -111,6 +111,6 @@ impl Directory for OpenBaoDirectory {
 
         // Name collisions hide the lower-priority claim instead of failing the
         // lookup; see `resolve` for the rules and the reasons.
-        Ok(resolve_visible(&caller, candidates).views)
+        Ok(resolve_visible(&caller, candidates))
     }
 }

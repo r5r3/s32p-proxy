@@ -440,8 +440,12 @@ impl WorkerManager {
                 continue;
             }
 
+            // Only `.views` matters here: the data path stages what the caller
+            // can see. `.shadowed` is for the admin API to report, and is
+            // deliberately not part of the fingerprint — a bucket losing a name
+            // race is not a reason to recycle a worker.
             let buckets = match self.directory.buckets_for_access_key(&key.access_key).await {
-                Ok(b) => b,
+                Ok(r) => r.views,
                 Err(e) => {
                     tracing::debug!(
                         access_key = key.access_key.as_str(),

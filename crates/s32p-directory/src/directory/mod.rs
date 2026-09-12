@@ -28,5 +28,9 @@ pub use types::{
 #[async_trait]
 pub trait Directory: Send + Sync {
     async fn user_by_access_key(&self, access_key: &str) -> Result<Option<UserDoc>>;
-    async fn buckets_for_access_key(&self, access_key: &str) -> Result<Vec<BucketView>>;
+    /// Everything resolution decided for this caller: the buckets they see,
+    /// and the ones a name collision hid from them. Both come out of one pass,
+    /// so a caller that needs the conflicts — the admin API, reporting them to
+    /// the user — costs no extra backend read. See `resolve`.
+    async fn buckets_for_access_key(&self, access_key: &str) -> Result<Resolved>;
 }
