@@ -424,6 +424,68 @@ def proxy_harness(tmp_path_factory, request) -> ProxyHarness:
             bucket_id=f"bkt-{name}",
         ))
 
+    # Name-resolution scenarios (§4.2 ranks). Every bucket below is visible to
+    # the primary user; what is under test is the *name* each one resolves to,
+    # and which one wins when two claim the same name.
+    #
+    # Same hot-reload constraint as the ACL scenarios above — declared before
+    # `harness.start()`. Keep in sync with tests/test_name_resolution.py.
+    #
+    # These run in single-uid mode on purpose. Ownership is a uid in a document,
+    # so "owned by somebody else" needs a *number* that is not ours, not a
+    # second real account: `NAME_OTHER_UID` is the synthetic secondary uid,
+    # which has no passwd entry and needs none.
+    name_owner_uid = me.pw_uid
+    name_other_uid = secondary_uid
+
+    name_scenarios = (
+        # (bucket_id suffix, canonical name, owner_uid, grants)
+        #
+        # rank 0 — we own it, so `nm-owned` is ours and nothing can take it.
+        ("own", "nm-owned", name_owner_uid, (Grant("uid", str(name_owner_uid), "read_write"),)),
+        # rank 3 claiming the same name: a group share that proposes `nm-owned`.
+        # Older than the owned bucket by every phase-0 tie-break, and must still
+        # lose — rank is the primary sort key.
+        ("own-rival", "nm-own-rival", None,
+         (Grant("group", primary_group, "read_only", share_as="nm-owned"),)),
+
+        # rank 1 — aliased below, after the directory exists. Canonical name is
+        # deliberately unlike the alias so a pass cannot be a false positive.
+        ("alias", "nm-alias-canonical", name_other_uid,
+         (Grant("uid", str(name_owner_uid), "read_only"),)),
+        # rank 2 claiming the alias's name.
+        ("alias-rival", "nm-alias-rival", name_other_uid,
+         (Grant("uid", str(name_owner_uid), "read_only", share_as="nm-aliased"),)),
+
+        # rank 2 vs rank 3 on the same proposed name: direct share wins.
+        ("direct", "nm-direct-canonical", name_other_uid,
+         (Grant("uid", str(name_owner_uid), "read_only", share_as="nm-contested"),)),
+        ("group", "nm-group-canonical", None,
+         (Grant("group", primary_group, "read_only", share_as="nm-contested"),)),
+
+        # A uid grant with no access-key grant at all: reachable only through
+        # the uid index, and the name falls back to the canonical one.
+        ("uid-only", "nm-uid-only", name_other_uid,
+         (Grant("uid", str(name_owner_uid), "read_write"),)),
+
+        # Unowned and unnamed by the grant: resolves to `bucket.name`, which is
+        # exactly what every pre-migration bucket does. A first-class state, not
+        # a legacy one.
+        ("unowned", "nm-unowned", None, (Grant("ak", TEST_ACCESS_KEY, "read_write"),)),
+    )
+    for suffix, name, owner_uid, grants in name_scenarios:
+        harness.directory.add_bucket(Bucket(
+            name=name,
+            data_path=bucket_data_root / f"nm-{suffix}",
+            grants=grants,
+            bucket_id=f"bkt-nm-{suffix}",
+            owner_uid=owner_uid,
+        ))
+
+    # The alias has to be set after the bucket exists; it is what makes
+    # `bkt-nm-alias` resolve to `nm-aliased` instead of its canonical name.
+    harness.directory.alias_set(name_owner_uid, "bkt-nm-alias", "nm-aliased")
+
     harness.start()
     # Stash on session so pytest_runtest_makereport can attach the proxy
     # log tail to any failed test report without needing the fixture.

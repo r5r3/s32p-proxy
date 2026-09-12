@@ -27,7 +27,7 @@ from typing import Literal
 from .paths import s32p_ctl_binary
 
 AccessLevel = Literal["read_only", "read_write"]
-PrincipalType = Literal["ak", "group"]
+PrincipalType = Literal["ak", "uid", "group"]
 
 
 @dataclass(slots=True, frozen=True)
@@ -42,13 +42,16 @@ class User:
 @dataclass(slots=True, frozen=True)
 class Grant:
     """A `--grant` value for s32p-ctl. Canonical form `ak:KEY:read_write` /
-    `group:NAME:read_only`."""
+    `uid:1000:read_only` / `group:NAME:read_only`, with an optional fourth
+    field naming the bucket for the recipient (`share_as`)."""
     principal_type: PrincipalType
     principal: str
     access: AccessLevel
+    share_as: str | None = None
 
     def __str__(self) -> str:
-        return f"{self.principal_type}:{self.principal}:{self.access}"
+        base = f"{self.principal_type}:{self.principal}:{self.access}"
+        return f"{base}:{self.share_as}" if self.share_as else base
 
 
 @dataclass(slots=True, frozen=True)
@@ -57,6 +60,11 @@ class Bucket:
     data_path: Path
     grants: tuple[Grant, ...] = ()
     bucket_id: str | None = None  # auto-generated UUID if None
+    # `bucket add` always creates an unowned bucket, so `add_bucket` follows up
+    # with `bucket set-owner`. Unowned is a first-class state, not just a
+    # pre-migration one: group-managed data, service-account-owned data and
+    # browse roots all have no owner.
+    owner_uid: int | None = None
 
 
 class CtlError(RuntimeError):
@@ -136,7 +144,60 @@ class _CtlDirectory:
         for g in bucket.grants:
             args += ["--grant", str(g)]
         self._run(*args)
+        if bucket.owner_uid is not None:
+            if bucket.bucket_id is None:
+                raise ValueError(
+                    "owner_uid needs an explicit bucket_id: `bucket add` prints the "
+                    "generated id but this helper does not capture it"
+                )
+            self.set_owner(bucket.bucket_id, bucket.owner_uid)
         return bucket
+
+    def set_owner(self, bucket_id: str, owner_uid: int | None) -> None:
+        """Ownership decides naming, not access. `None` makes the bucket
+        operator-managed and moves its name into the shared `_operator`
+        namespace."""
+        args = ["bucket", "set-owner", "--bucket-id", bucket_id]
+        args += ["--none"] if owner_uid is None else ["--uid", str(owner_uid)]
+        self._run(*args)
+
+    def share(
+        self,
+        bucket_id: str,
+        uid: int,
+        access: AccessLevel = "read_only",
+        share_as: str | None = None,
+    ) -> None:
+        """Grant one person access by uid, optionally under a name of the
+        sharer's choosing. Add-or-replace on that principal only."""
+        args = [
+            "bucket", "share",
+            "--bucket-id", bucket_id,
+            "--to-uid", str(uid),
+            "--access", access,
+        ]
+        if share_as is not None:
+            args += ["--share-as", share_as]
+        self._run(*args)
+
+    def unshare(self, bucket_id: str, uid: int) -> None:
+        self._run("bucket", "unshare", "--bucket-id", bucket_id, "--to-uid", str(uid))
+
+    def alias_set(self, uid: int, bucket_id: str, name: str) -> None:
+        """A recipient's own name for a bucket. Outranks anything the sharer
+        chose; refused on a bucket the user owns."""
+        self._run(
+            "alias", "set",
+            "--uid", str(uid),
+            "--bucket-id", bucket_id,
+            "--name", name,
+        )
+
+    def alias_rm(self, uid: int, bucket_id: str) -> None:
+        self._run("alias", "rm", "--uid", str(uid), "--bucket-id", bucket_id)
+
+    def alias_ls(self, uid: int) -> str:
+        return self._run("alias", "ls", "--uid", str(uid)).stdout
 
     def rm_bucket(self, bucket_id: str) -> None:
         self._run("bucket", "rm", "--bucket-id", bucket_id)
