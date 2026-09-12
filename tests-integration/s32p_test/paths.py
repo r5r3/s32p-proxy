@@ -55,3 +55,7 @@ def restricted_exec_binary() -> Path:
 
 def s32p_ctl_binary() -> Path:
     return _required_binary("s32p-ctl")
+
+
+def admind_binary() -> Path:
+    return _required_binary("s32p-admind")

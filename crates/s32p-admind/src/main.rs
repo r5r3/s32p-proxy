@@ -1,0 +1,109 @@
+//! `s32p-admind` — the admin HTTP service.
+//!
+//! A separate process from the proxy, unprivileged, holding the OpenBao **write**
+//! role that the proxy deliberately does not have (companion §10.8). It listens
+//! on its own TLS socket (§8.1); it has no plaintext listener and no option to
+//! ask for one.
+
+mod config;
+mod server;
+mod tls;
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use config::AdmindConfig;
+
+#[derive(Parser, Debug)]
+#[command(name = "s32p-admind", about = "s32p admin HTTP service")]
+struct Args {
+    #[arg(long, default_value = "/etc/s32p/admind.yaml")]
+    config: std::path::PathBuf,
+}
+
+/// Install the process-level rustls crypto provider.
+///
+/// **Must happen before any rustls use.** Both `ring` and `aws-lc-rs` end up
+/// linked into a workspace build — pingora brings one, this workspace's `rustls`
+/// feature the other — so rustls finds no unambiguous default and *panics* when
+/// a `ServerConfig` is built. At runtime, on the first TLS setup, not at compile
+/// time. The proxy installs a provider in its own `main` for the same reason.
+///
+/// This is also why `cargo build -p s32p-admind` and `cargo build --workspace`
+/// produce behaviourally different binaries: built alone, this crate links only
+/// `aws-lc-rs` and rustls picks it without help. The shipped binary is the
+/// workspace one, so it is the one that has to be right.
+///
+/// rustls's default suite order is used as-is, and that is a deliberate
+/// difference from the proxy. The proxy reorders suites to put AES-128 first,
+/// which is a **throughput** choice for a process moving bulk object data. This
+/// service moves small JSON documents at human request rates, so it has nothing
+/// to gain from the weaker-but-faster preference and keeps the stronger default.
+fn install_crypto_provider() -> bool {
+    rustls::crypto::aws_lc_rs::default_provider().install_default().is_ok()
+}
+
+fn main() -> Result<()> {
+    // Stays first: everything else here that speaks TLS reads the process-level
+    // provider rather than installing its own.
+    let provider_installed = install_crypto_provider();
+
+    // Capture the local UTC offset before tokio starts its worker threads —
+    // `time` refuses to determine it once other threads exist.
+    let timer = tracing_subscriber::fmt::time::OffsetTime::local_rfc_3339().unwrap_or_else(|_| {
+        tracing_subscriber::fmt::time::OffsetTime::new(
+            time::UtcOffset::UTC,
+            time::format_description::well_known::Rfc3339,
+        )
+    });
+    tracing_subscriber::fmt()
+        .with_timer(timer)
+        // The systemd unit appends stderr to a file, where colour codes are
+        // noise that every grep and log shipper then has to strip.
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+
+    if !provider_installed {
+        // Only reachable if something in-process got there first. Reported after
+        // the subscriber exists, since a warning before that goes nowhere.
+        tracing::warn!("a rustls CryptoProvider was already installed; using that one");
+    }
+
+    let args = Args::parse();
+    let cfg = AdmindConfig::load(&args.config)?;
+
+    // Everything that can be refused before the socket opens, is. An operator
+    // finding out about an unreadable secret id on the first request has an
+    // outage with no obvious cause.
+    cfg.check_secret_files()?;
+    let tls = tls::server_config(&cfg.tls)?;
+
+    if cfg.allowed_source_cidrs.is_empty() {
+        tracing::warn!(
+            "allowed_source_cidrs is empty: every source that can reach {} may attempt a \
+             request. This is defence in depth, not authentication — every request is still \
+             authenticated per user — but it is worth setting.",
+            cfg.bind
+        );
+    }
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("build tokio runtime")?
+        .block_on(async move {
+            let listener = tokio::net::TcpListener::bind(cfg.bind)
+                .await
+                .with_context(|| format!("bind {}", cfg.bind))?;
+
+            tracing::info!(
+                bind = %cfg.bind,
+                source_filter = cfg.allowed_source_cidrs.len(),
+                "s32p-admind listening (TLS only)"
+            );
+
+            server::serve(listener, tls, server::router(), server::shutdown_signal()).await
+        })
+}

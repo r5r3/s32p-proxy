@@ -1,0 +1,47 @@
+[Unit]
+Description=S3 Proxy Admin API (s32p-admind)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+# Unlike the proxy, admind never switches uid and never touches user data, so it
+# runs unprivileged. It holds the OpenBao *write* role that the proxy
+# deliberately does not have, which is the whole point of it being a separate
+# process (design: companion §8.4, §10.8) — do not merge the two units.
+User=s32p-admin
+Group=s32p-admin
+
+WorkingDirectory=/etc/s32p
+ExecStart=/usr/local/bin/s32p-admind --config /etc/s32p/admind.yaml
+
+StandardOutput=append:/var/log/s32p/admind.log
+StandardError=append:/var/log/s32p/admind.log
+
+# The TLS key and the AppRole secret-id must be readable by this user and by
+# nobody else; admind refuses to start if either has group or other bits:
+#
+#   install -d -o root -g s32p-admin -m 0750 /etc/s32p
+#   install -o s32p-admin -g s32p-admin -m 0600 admind.key admind.secret-id admind.role-id
+#   install -d -o s32p-admin -g s32p-admin -m 0750 /var/log/s32p
+
+# Nothing here needs to write outside its log, bind privileged ports, or keep
+# any capability. If `bind` is below 1024, add
+# AmbientCapabilities=CAP_NET_BIND_SERVICE rather than running as root.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/log/s32p
+CapabilityBoundingSet=
+LimitCORE=0
+
+Restart=on-failure
+RestartSec=5s
+
+# SIGTERM stops the accept loop; in-flight requests finish on their own.
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=multi-user.target

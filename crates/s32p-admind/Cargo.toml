@@ -1,0 +1,34 @@
+[package]
+name = "s32p-admind"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Admin HTTP service: bucket registration, sharing and credentials"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_yaml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+time = { workspace = true }
+
+axum = { workspace = true }
+http = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+ipnet = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
+tokio-rustls = { workspace = true }
+# For the `Service` trait: the accept loop drives the router per connection.
+tower = { workspace = true }
+
+s32p-api = { path = "../s32p-api" }
+s32p-support = { path = "../s32p-support" }
+
+[dev-dependencies]
+tempfile = "3"
