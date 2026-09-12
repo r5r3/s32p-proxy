@@ -713,8 +713,39 @@ struct RecipientRef {
 struct BucketSetOwnerArgs {
     #[arg(long)]
     bucket_id: String,
-    #[command(flatten)]
-    owner:     OwnerRef,
+
+    #[arg(
+        long,
+        conflicts_with_all = ["user", "none"],
+        required_unless_present_any = ["user", "none"],
+    )]
+    uid: Option<u32>,
+
+    #[arg(
+        long,
+        conflicts_with_all = ["uid", "none"],
+        required_unless_present_any = ["uid", "none"],
+    )]
+    user: Option<String>,
+
+    /// Make the bucket operator-managed: no owner, and its name lives in the
+    /// shared `_operator` namespace.
+    ///
+    /// This is a real destination, not only an undo. Group-owned project data
+    /// (§15 Q2 is still open), data whose POSIX owner is a service account, and
+    /// browse roots all belong to nobody. It is also the "hand back to the
+    /// operator" half of taking over a departed user's buckets, the other half
+    /// being `--uid`/`--user` to hand them to a person.
+    ///
+    /// Note what it withdraws: sharing requires ownership, so an
+    /// operator-managed bucket can only be shared with `s32p-ctl`, never by a
+    /// user through the portal.
+    #[arg(
+        long,
+        conflicts_with_all = ["uid", "user"],
+        required_unless_present_any = ["uid", "user"],
+    )]
+    none: bool,
 }
 
 #[derive(Args, Debug)]
@@ -986,13 +1017,17 @@ impl RecipientRef {
     }
 }
 
-fn yaml_bucket_set_owner(doc: &mut DirectoryFileV1, bucket_id: &str, uid: u32) -> Result<()> {
+fn yaml_bucket_set_owner(
+    doc: &mut DirectoryFileV1,
+    bucket_id: &str,
+    owner_uid: Option<u32>,
+) -> Result<()> {
     let b = doc
         .buckets
         .iter_mut()
         .find(|b| b.id == bucket_id)
         .ok_or_else(|| anyhow!("bucket not found: {bucket_id}"))?;
-    b.owner_uid = Some(uid);
+    b.owner_uid = owner_uid;
     Ok(())
 }
 
@@ -1418,7 +1453,13 @@ async fn async_main() -> Result<()> {
             },
 
             BucketCmd::SetOwner(args) => {
-                let uid = args.owner.resolve()?;
+                // `--none` is a value, not the absence of one: clap already
+                // guarantees exactly one of the three was given.
+                let owner: Option<u32> = if args.none {
+                    None
+                } else {
+                    Some(resolve_uid(args.uid, args.user.as_deref())?)
+                };
                 match backend {
                     Backend::Openbao => {
                         let admin = openbao_admin(&openbao).await?;
@@ -1426,17 +1467,20 @@ async fn async_main() -> Result<()> {
                         let Some(mut b) = admin.get_bucket(bid).await? else {
                             return Err(anyhow!("bucket not found: {bid}"));
                         };
-                        b.owner_uid = Some(uid);
+                        b.owner_uid = owner;
                         // Goes through upsert_bucket, which moves the name claim
-                        // into the new owner's namespace and refuses if that
-                        // owner already uses the name.
+                        // into the new namespace and refuses if that owner
+                        // already uses the name. Moving *to* `_operator` cannot
+                        // be refused — that namespace warns on a duplicate
+                        // rather than rejecting, since operator-created buckets
+                        // have always been allowed to share a name.
                         admin.upsert_bucket(b).await?;
                         println!("ok");
                     }
                     Backend::Yaml => {
                         let path = require_yaml_path(&yaml_path)?;
                         let mut doc = load_yaml_or_default(&path)?;
-                        yaml_bucket_set_owner(&mut doc, args.bucket_id.trim(), uid)?;
+                        yaml_bucket_set_owner(&mut doc, args.bucket_id.trim(), owner)?;
                         save_directory_yaml_file(path.to_str().unwrap(), &doc)?;
                         println!("ok");
                     }
