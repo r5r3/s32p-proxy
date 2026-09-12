@@ -29,10 +29,18 @@ import uuid
 
 import boto3
 import pytest
+import requests
 from botocore.client import Config
 from botocore.exceptions import ClientError
 
-from s32p_test.directory import Bucket, Grant, OpenBaoDirectory, User, openbao_setup
+from s32p_test.directory import (
+    Bucket,
+    CtlError,
+    Grant,
+    OpenBaoDirectory,
+    User,
+    openbao_setup,
+)
 from s32p_test.openbao import OpenBaoServer
 from s32p_test.proxy import ProxyHarness
 
@@ -193,3 +201,182 @@ def test_unknown_access_key_rejected(openbao_harness):
     with pytest.raises(ClientError) as ei:
         s3.list_buckets()
     assert ei.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+
+
+# --------------------------------------------------------- canonical names
+#
+# The name index (`index/name/<owner>/<name>`) exists only in the OpenBao
+# backend: it is a check-and-set claim, and a YAML directory is one file with no
+# concurrent writers to serialise. So these live here rather than in the main
+# suite, and they need no proxy — the whole mechanism is `s32p-ctl` plus KV.
+#
+# Design: companion §5 (per-owner uniqueness), §12 (`_operator` duplicates are
+# reported, not fatal), `s32p-admin::reserve_name`.
+
+
+@pytest.fixture
+def claim_dir(openbao_server, tmp_path_factory, request):
+    """An admin-AppRole directory with a prefix of its own per test.
+
+    A fresh prefix keeps each test's namespace isolated, and going through the
+    *admin AppRole* rather than the root token means the policy is exercised on
+    the new `index/name/*` paths too — if it did not cover them, claims would
+    fail in production and pass under root.
+    """
+    session_dir = tmp_path_factory.mktemp("s32p-claims")
+    creds = session_dir / "creds"
+    admin_role_id = creds / "admin-role-id"
+    admin_secret_id = creds / "admin-secret-id"
+    # The policy is scoped to `<prefix>/*`, so setup has to be told the same
+    # prefix the directory will use — otherwise every write is denied.
+    prefix = f"claims-{uuid.uuid4().hex[:8]}"
+    openbao_setup(
+        address=openbao_server.address,
+        token=openbao_server.root_token,
+        proxy_role_id_file=creds / "proxy-role-id",
+        proxy_secret_id_file=creds / "proxy-secret-id",
+        admin_role_id_file=admin_role_id,
+        admin_secret_id_file=admin_secret_id,
+        prefix=prefix,
+    )
+    d = OpenBaoDirectory(
+        address=openbao_server.address,
+        role_id_file=admin_role_id,
+        secret_id_file=admin_secret_id,
+        prefix=prefix,
+    )
+    d.test_root = session_dir  # type: ignore[attr-defined]
+    d.test_prefix = prefix  # type: ignore[attr-defined]
+    return d
+
+
+def _bucket(d, bucket_id: str, name: str, *, owner_uid=None, grants=()) -> Bucket:
+    return d.add_bucket(Bucket(
+        name=name,
+        data_path=d.test_root / "buckets" / bucket_id,
+        grants=grants or (Grant("uid", "424242", "read_only"),),
+        bucket_id=bucket_id,
+        owner_uid=owner_uid,
+    ))
+
+
+OWNER = 424242
+OTHER_OWNER = 525252
+
+
+def test_an_owned_name_is_claimed_exclusively(claim_dir):
+    """Per-owner uniqueness is enforced: the second bucket cannot take a name
+    the same owner already uses."""
+    _bucket(claim_dir, "c-first", "shared-name", owner_uid=OWNER)
+    _bucket(claim_dir, "c-second", "shared-name")  # unowned, so allowed
+
+    with pytest.raises(CtlError) as exc:
+        claim_dir.set_owner("c-second", OWNER)
+    # The message has to name the holder, or the user cannot act on it.
+    assert "already used by bucket c-first" in exc.value.stderr
+
+
+def test_a_refused_claim_leaves_the_bucket_untouched(claim_dir):
+    """The claim is written *before* the document, so a refusal cannot leave a
+    half-applied change behind. Proven by the bucket still being claimable for
+    a different owner afterwards — which only holds if its owner_uid never
+    moved."""
+    _bucket(claim_dir, "c-held", "contested", owner_uid=OWNER)
+    _bucket(claim_dir, "c-loser", "contested")  # unowned, so allowed
+
+    with pytest.raises(CtlError):
+        claim_dir.set_owner("c-loser", OWNER)
+
+    # Still unowned, so a *different* owner can take it.
+    claim_dir.set_owner("c-loser", OTHER_OWNER)
+
+
+def test_the_same_name_is_free_under_a_different_owner(claim_dir):
+    """Names are unique per owner, never globally — which is also why a
+    registration attempt cannot be used to probe for other people's buckets."""
+    _bucket(claim_dir, "c-mine", "project", owner_uid=OWNER)
+    _bucket(claim_dir, "c-theirs", "project")
+    claim_dir.set_owner("c-theirs", OTHER_OWNER)  # same name, different owner: fine
+
+
+def test_the_operator_namespace_tolerates_duplicates(claim_dir):
+    """Unowned buckets have always been allowed to share a name; resolution
+    shadows the loser deterministically. Enforcing uniqueness there would break
+    existing operator workflows to police a namespace nobody registers into."""
+    _bucket(claim_dir, "c-op-one", "duplicate-name")
+    _bucket(claim_dir, "c-op-two", "duplicate-name")  # must not raise
+
+
+def test_clearing_an_owner_releases_the_claim(claim_dir):
+    """`set-owner --none` moves the name into `_operator` and frees the owner's
+    namespace, so the name becomes available there again."""
+    _bucket(claim_dir, "c-a", "reusable", owner_uid=OWNER)
+    _bucket(claim_dir, "c-b", "reusable")
+
+    with pytest.raises(CtlError):
+        claim_dir.set_owner("c-b", OWNER)
+
+    claim_dir.set_owner("c-a", None)  # release
+    claim_dir.set_owner("c-b", OWNER)  # now free
+
+
+def test_deleting_a_bucket_frees_its_name(claim_dir):
+    """A claim outliving its bucket would make the name permanently
+    unusable."""
+    _bucket(claim_dir, "c-gone", "recycled", owner_uid=OWNER)
+    _bucket(claim_dir, "c-next", "recycled")
+
+    with pytest.raises(CtlError):
+        claim_dir.set_owner("c-next", OWNER)
+
+    claim_dir.rm_bucket("c-gone")
+    claim_dir.set_owner("c-next", OWNER)
+
+
+def test_reindex_names_reports_duplicates_and_exits_2(claim_dir):
+    """Read-only by default, with a non-zero exit as the monitoring hook — the
+    same convention as `user verify`."""
+    _bucket(claim_dir, "c-dup-a", "twice")
+    _bucket(claim_dir, "c-dup-b", "twice")
+    _bucket(claim_dir, "c-unique", "once")
+
+    rc, out = claim_dir.reindex_names()
+    assert rc == 2, out
+    assert "twice" in out
+    assert "_operator" in out
+    # Names which claim of the pair keeps the name, in incumbency order.
+    assert "c-dup-a keeps the name" in out
+    assert "once" not in out.replace("twice", "")
+
+
+def test_reindex_names_write_claims_a_pre_index_directory(claim_dir, openbao_server):
+    """The migration path: a directory whose buckets predate the name index.
+
+    Deliberate bypass — the index is wiped with raw KV calls, because no CLI
+    path produces a pre-index directory (every write claims as it goes). This is
+    the state a real deployment upgrades *from*.
+    """
+    _bucket(claim_dir, "c-m-one", "migrate-one", owner_uid=OWNER)
+    _bucket(claim_dir, "c-m-two", "migrate-two")
+
+    base = f"{openbao_server.address}/v1/secret/metadata/{claim_dir.test_prefix}/index/name"
+    headers = {"X-Vault-Token": openbao_server.root_token}
+    for path in (f"{OWNER}/migrate-one", "_operator/migrate-two"):
+        requests.delete(f"{base}/{path}", headers=headers, timeout=5).raise_for_status()
+
+    rc, out = claim_dir.reindex_names(write=True)
+    assert rc == 0, out
+    assert "claims written: 2" in out
+
+    # Idempotent: nothing left to claim, and the claims really landed.
+    rc, out = claim_dir.reindex_names(write=True)
+    assert rc == 0, out
+    assert "claims written: 0" in out
+
+    # And the restored claim is enforced again: a second bucket named
+    # "migrate-one" is fine while unowned (that is `_operator`), but cannot be
+    # moved into OWNER's namespace, because the reindexed claim is there.
+    _bucket(claim_dir, "c-m-three", "migrate-one")
+    with pytest.raises(CtlError) as exc:
+        claim_dir.set_owner("c-m-three", OWNER)
+    assert "already used by bucket c-m-one" in exc.value.stderr

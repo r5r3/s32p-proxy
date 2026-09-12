@@ -199,6 +199,17 @@ class _CtlDirectory:
     def alias_ls(self, uid: int) -> str:
         return self._run("alias", "ls", "--uid", str(uid)).stdout
 
+    def reindex_names(self, *, write: bool = False) -> tuple[int, str]:
+        """`(exit_code, stdout)`. Exit 2 means "duplicates found", which is a
+        finding rather than a failure — the same convention `user verify` uses —
+        so this does not raise on it."""
+        args = ["reindex-names"] + (["--write"] if write else [])
+        cmd = [str(s32p_ctl_binary()), *self._backend_args(), *args]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode not in (0, 2):
+            raise CtlError(args, result.returncode, result.stderr)
+        return result.returncode, result.stdout
+
     def rm_bucket(self, bucket_id: str) -> None:
         self._run("bucket", "rm", "--bucket-id", bucket_id)
 
