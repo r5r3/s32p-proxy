@@ -199,11 +199,19 @@ class _CtlDirectory:
     def alias_ls(self, uid: int) -> str:
         return self._run("alias", "ls", "--uid", str(uid)).stdout
 
-    def reindex_names(self, *, write: bool = False) -> tuple[int, str]:
-        """`(exit_code, stdout)`. Exit 2 means "duplicates found", which is a
+    def reindex_names(
+        self, *, write: bool = False, min_age_secs: int | None = None
+    ) -> tuple[int, str]:
+        """`(exit_code, stdout)`. Exit 2 means "unrepaired findings", which is a
         finding rather than a failure — the same convention `user verify` uses —
-        so this does not raise on it."""
+        so this does not raise on it.
+
+        `min_age_secs=0` switches off the grace period that keeps a claim made
+        seconds ago from being mistaken for a leaked one.
+        """
         args = ["reindex-names"] + (["--write"] if write else [])
+        if min_age_secs is not None:
+            args += ["--min-age-secs", str(min_age_secs)]
         cmd = [str(s32p_ctl_binary()), *self._backend_args(), *args]
         result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode not in (0, 2):
@@ -221,6 +229,18 @@ class _CtlDirectory:
 
     def list_buckets(self) -> str:
         return self._run("bucket", "ls").stdout
+
+    # ----- import / export -----
+
+    def import_yaml(self, path: Path, *, replace: bool = True) -> None:
+        """`--replace` is the default and cannot be switched off, so the merge
+        mode is selected with `--merge`."""
+        args = ["import-yaml", "--yaml", str(path)]
+        args.append("--replace" if replace else "--merge")
+        self._run(*args)
+
+    def export_yaml(self, path: Path) -> None:
+        self._run("export-yaml", "--yaml", str(path))
 
 
 class YamlDirectory(_CtlDirectory):

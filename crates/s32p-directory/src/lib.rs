@@ -15,8 +15,9 @@ pub use directory::{
     },
     layout,
     layout::{
-        DirectoryLayout, IndexDoc, inherit_acl_created_at, normalize_acl, principal_key,
-        validate_access_key, validate_acl, validate_bucket_name, validate_principal,
+        DirectoryLayout, IndexDoc, check_owned_names_unique, inherit_acl_created_at, normalize_acl,
+        owned_name_conflicts, principal_key, validate_access_key, validate_acl,
+        validate_bucket_name, validate_principal,
     },
     openbao, posix_groups, posix_users, resolve,
     resolve::{

@@ -1,10 +1,13 @@
-use std::{collections::HashMap, sync::LazyLock};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::LazyLock,
+};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::directory::types::{AclEntry, Principal};
+use crate::directory::types::{AclEntry, BucketDoc, Principal};
 
 /// Allowed access-key principal: must start with `[A-Za-z0-9_]`, then up to 127
 /// more of `[A-Za-z0-9_.-]`. Same shape as [`GROUP_NAME_RE`], because access
@@ -32,6 +35,11 @@ static GROUP_NAME_RE: LazyLock<Regex> =
 static BUCKET_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$").expect("valid bucket regex")
 });
+
+/// Namespace segment holding the claims of buckets with no owner. `_` is
+/// outside the bucket-name charset and a uid is a number, so neither a real
+/// owner nor a bucket name can collide with it.
+pub const OPERATOR_NAMESPACE: &str = "_operator";
 
 /// Validate a bucket name against the S3 general-purpose naming rule, enforced
 /// at *creation* (not only when the name is later interpolated into a worker's
@@ -97,10 +105,26 @@ pub fn validate_principal(p: &Principal) -> Result<()> {
     Ok(())
 }
 
-/// Validate every principal in an ACL. See [`validate_principal`].
+/// Validate every entry in an ACL: its principal (see [`validate_principal`])
+/// and the name it proposes for the recipient.
+///
+/// `share_as` is held to the bucket-name rules for exactly the reason an alias
+/// is (`DirectoryFileV1::validate`): it becomes the recipient's
+/// `BucketView::bucket_name`, which is staged as a directory name in their
+/// worker's root and served to S3 clients. The staging step has its own
+/// path-safety backstop, but that backstop fails the *whole* staging — so a
+/// name it rejects does not cost the recipient this one bucket, it costs them
+/// every bucket they have, on every request, until an operator edits the ACL.
+/// One grant from anyone allowed to set an ACL must not be able to do that, so
+/// the name is checked here, at every ingestion point, rather than only where
+/// the two paths that happen to construct it today already check it.
 pub fn validate_acl(acl: &[AclEntry]) -> Result<()> {
     for e in acl {
         validate_principal(&e.principal)?;
+        if let Some(name) = &e.share_as {
+            validate_bucket_name(name)
+                .with_context(|| format!("share_as for {}", principal_key(&e.principal)))?;
+        }
     }
     Ok(())
 }
@@ -176,6 +200,14 @@ impl DirectoryLayout {
         self.join(&format!("aliases/{}", uid))
     }
 
+    /// Root of every per-owner name namespace, for a repair pass that has to
+    /// enumerate claims rather than look one up. Its children are uid segments
+    /// plus [`OPERATOR_NAMESPACE`], and each child's children are the claims —
+    /// a bucket name cannot contain `/`, so the tree is exactly this deep.
+    pub fn idx_names_root(&self) -> String {
+        self.join("index/name")
+    }
+
     /// Claim on one canonical name inside one owner's namespace.
     ///
     /// **Names are unique per owner, never globally.** Resolution is per user
@@ -190,7 +222,7 @@ impl DirectoryLayout {
     pub fn idx_name(&self, owner_uid: Option<u32>, name: &str) -> String {
         match owner_uid {
             Some(uid) => self.join(&format!("index/name/{}/{}", uid, name)),
-            None => self.join(&format!("index/name/_operator/{}", name)),
+            None => self.join(&format!("index/name/{OPERATOR_NAMESPACE}/{}", name)),
         }
     }
 
@@ -198,7 +230,7 @@ impl DirectoryLayout {
     pub fn idx_name_root(&self, owner_uid: Option<u32>) -> String {
         match owner_uid {
             Some(uid) => self.join(&format!("index/name/{}", uid)),
-            None => self.join("index/name/_operator"),
+            None => self.join(&format!("index/name/{OPERATOR_NAMESPACE}")),
         }
     }
 }
@@ -216,6 +248,61 @@ pub struct IndexDoc {
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct NameClaimDoc {
     pub bucket_id: String,
+}
+
+/// Buckets that would contend for one name inside one **owner's** namespace,
+/// as `(owner_uid, name, bucket_ids)` with the ids sorted. Empty when the set
+/// satisfies the invariant [`NameClaimDoc`] exists to enforce.
+///
+/// Owner-less buckets are deliberately not reported: the `_operator` namespace
+/// has always tolerated duplicates, and resolution shadows the loser
+/// deterministically (`resolve`). Buckets are keyed by id first, so the same id
+/// appearing twice is an overwrite of one bucket, never a conflict between two.
+pub fn owned_name_conflicts<'a, I>(buckets: I) -> Vec<(u32, String, Vec<String>)>
+where
+    I: IntoIterator<Item = &'a BucketDoc>,
+{
+    let mut by_name: BTreeMap<(u32, &str), BTreeSet<&str>> = BTreeMap::new();
+    for b in buckets {
+        if let Some(owner) = b.owner_uid {
+            by_name.entry((owner, b.name.as_str())).or_default().insert(b.id.as_str());
+        }
+    }
+    by_name
+        .into_iter()
+        .filter(|(_, ids)| ids.len() > 1)
+        .map(|((owner, name), ids)| {
+            (owner, name.to_string(), ids.into_iter().map(str::to_string).collect())
+        })
+        .collect()
+}
+
+/// Refuse a set of buckets whose owned names are not unique.
+///
+/// The OpenBao backend enforces this one bucket at a time, with a check-and-set
+/// claim per name ([`DirectoryLayout::idx_name`]) — which is the right mechanism
+/// for concurrent writers but the wrong one for a bulk write, because the
+/// refusal arrives in the middle of the batch with part of it already applied.
+/// Checking the whole set up front turns that into a clean refusal before the
+/// first write.
+pub fn check_owned_names_unique<'a, I>(buckets: I) -> Result<()>
+where
+    I: IntoIterator<Item = &'a BucketDoc>,
+{
+    let conflicts = owned_name_conflicts(buckets);
+    if conflicts.is_empty() {
+        return Ok(());
+    }
+    let detail = conflicts
+        .iter()
+        .map(|(owner, name, ids)| format!("uid {owner} name {name:?}: {}", ids.join(", ")))
+        .collect::<Vec<_>>()
+        .join("; ");
+    bail!(
+        "names must be unique per owner, but {} would be claimed twice ({detail}). \
+         Rename one bucket in each pair, or clear an owner, and try again",
+        conflicts.len()
+    )
 }
 
 /// Stable string key for principals, useful for sorting/merging.
@@ -289,6 +376,9 @@ mod tests {
 
     fn ak(s: &str) -> Principal {
         Principal::AccessKey { access_key: s.to_string() }
+    }
+    fn uid_p(u: u32) -> Principal {
+        Principal::Uid { uid: u }
     }
     fn grp(s: &str) -> Principal {
         Principal::GroupName { name: s.to_string() }
@@ -414,6 +504,88 @@ mod tests {
         ] {
             assert!(validate_bucket_name(s).is_err(), "should reject bucket name {s:?}");
         }
+    }
+
+    fn b(id: &str, name: &str, owner_uid: Option<u32>) -> BucketDoc {
+        BucketDoc {
+            id: id.to_string(),
+            name: name.to_string(),
+            data_path: format!("/data/{id}"),
+            acl: vec![],
+            owner_uid,
+            created_at: None,
+        }
+    }
+
+    #[test]
+    fn a_share_as_is_held_to_the_bucket_name_rules() {
+        // It becomes the recipient's `BucketView::bucket_name`, and a name the
+        // worker's staging step rejects costs them *every* bucket, not this one.
+        for bad in ["x", "UPPER", "has/slash", "..", "-leading", "has space"] {
+            let acl = vec![AclEntry {
+                principal:  ak("alice"),
+                access:     AccessLevel::ReadOnly,
+                share_as:   Some(bad.to_string()),
+                created_at: None,
+            }];
+            let err = validate_acl(&acl).expect_err(&format!("share_as {bad:?} must be rejected"));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("share_as for ak:alice"),
+                "the error should say which grant is at fault: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_valid_share_as_is_accepted() {
+        let acl = vec![AclEntry {
+            principal:  uid_p(1000),
+            access:     AccessLevel::ReadOnly,
+            share_as:   Some("their-name".to_string()),
+            created_at: None,
+        }];
+        validate_acl(&acl).expect("a well-formed share_as must be accepted");
+    }
+
+    #[test]
+    fn owned_names_must_be_unique_within_one_owner() {
+        let set = [b("b1", "shared", Some(1000)), b("b2", "shared", Some(1000))];
+        let conflicts = owned_name_conflicts(&set);
+        assert_eq!(
+            conflicts,
+            vec![(1000, "shared".to_string(), vec!["b1".to_string(), "b2".to_string()])]
+        );
+
+        let err = check_owned_names_unique(&set).expect_err("a duplicate must be refused");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("uid 1000"), "the error should name the owner: {msg}");
+        assert!(msg.contains("b1, b2"), "the error should name both buckets: {msg}");
+    }
+
+    #[test]
+    fn the_same_name_under_two_owners_is_not_a_conflict() {
+        let set = [b("b1", "project", Some(1000)), b("b2", "project", Some(1001))];
+        assert!(owned_name_conflicts(&set).is_empty());
+        check_owned_names_unique(&set).expect("names are scoped to an owner");
+    }
+
+    #[test]
+    fn owner_less_duplicates_are_tolerated() {
+        // The `_operator` namespace has always allowed two buckets to share a
+        // name; resolution shadows the loser. Only owned names are enforced.
+        let set = [b("b1", "legacy", None), b("b2", "legacy", None)];
+        assert!(owned_name_conflicts(&set).is_empty());
+        check_owned_names_unique(&set).expect("operator duplicates stay allowed");
+    }
+
+    #[test]
+    fn one_bucket_listed_twice_is_an_overwrite_not_a_conflict() {
+        // How an import of a bucket that already exists arrives: the same id
+        // twice. That is one bucket being rewritten, not two contending.
+        let set = [b("b1", "same", Some(1000)), b("b1", "same", Some(1000))];
+        assert!(owned_name_conflicts(&set).is_empty());
+        check_owned_names_unique(&set).expect("an overwrite is not a conflict");
     }
 
     #[test]

@@ -30,6 +30,7 @@ import uuid
 import boto3
 import pytest
 import requests
+import yaml
 from botocore.client import Config
 from botocore.exceptions import ClientError
 
@@ -380,3 +381,182 @@ def test_reindex_names_write_claims_a_pre_index_directory(claim_dir, openbao_ser
     with pytest.raises(CtlError) as exc:
         claim_dir.set_owner("c-m-three", OWNER)
     assert "already used by bucket c-m-one" in exc.value.stderr
+
+
+def test_an_import_with_duplicate_owned_names_changes_nothing(claim_dir):
+    """`import-yaml --replace` purges before it writes, so a document it cannot
+    apply has to be refused *before* the purge.
+
+    Per-owner uniqueness is enforced one claim at a time, which is right for
+    concurrent writers and wrong for a bulk write: the refusal would otherwise
+    arrive from the middle of the loop, with the previous directory already
+    destroyed and the replacement half-written. The YAML loader only warns about
+    duplicates (failing a load would take down access to every unrelated
+    bucket), so such a document really can reach an import.
+    """
+    _bucket(claim_dir, "c-keep", "survivor", owner_uid=OWNER)
+
+    exported = claim_dir.test_root / "dup.yaml"
+    claim_dir.export_yaml(exported)
+    doc = yaml.safe_load(exported.read_text())
+    twins = [
+        {**doc["buckets"][0], "id": "c-twin-a", "name": "contested"},
+        {**doc["buckets"][0], "id": "c-twin-b", "name": "contested"},
+    ]
+    doc["buckets"] = twins
+    exported.write_text(yaml.safe_dump(doc))
+
+    with pytest.raises(CtlError) as exc:
+        claim_dir.import_yaml(exported)
+    assert "unique per owner" in exc.value.stderr
+    assert "c-twin-a, c-twin-b" in exc.value.stderr
+
+    # The point of the check: the directory it was imported over is untouched.
+    assert "c-keep" in claim_dir.list_buckets()
+    assert "c-twin" not in claim_dir.list_buckets()
+
+
+def test_an_import_may_swap_two_names(claim_dir):
+    """Merging a document that exchanges two of one owner's names.
+
+    The set is conflict-free once applied, but no order of single-bucket writes
+    gets there: whichever bucket is written first wants a name the other still
+    holds. So the import releases the claims it is moving away from before it
+    starts writing.
+    """
+    _bucket(claim_dir, "c-swap-a", "alpha", owner_uid=OWNER)
+    _bucket(claim_dir, "c-swap-b", "beta", owner_uid=OWNER)
+
+    exported = claim_dir.test_root / "swap.yaml"
+    claim_dir.export_yaml(exported)
+    doc = yaml.safe_load(exported.read_text())
+    for b in doc["buckets"]:
+        b["name"] = {"alpha": "beta", "beta": "alpha"}[b["name"]]
+    exported.write_text(yaml.safe_dump(doc))
+
+    claim_dir.import_yaml(exported, replace=False)
+
+    listed = claim_dir.list_buckets()
+    assert "c-swap-a" in listed and "c-swap-b" in listed
+    # The claims moved with the names: each bucket now holds the other's, so a
+    # third bucket can take neither.
+    _bucket(claim_dir, "c-swap-c", "alpha")
+    with pytest.raises(CtlError) as exc:
+        claim_dir.set_owner("c-swap-c", OWNER)
+    assert "already used by bucket c-swap-b" in exc.value.stderr
+
+
+# A claim can outlive the bucket that made it: `upsert_bucket` claims the new
+# name before it writes the document and releases the old claim after, so an
+# interruption in either gap leaves a claim the document does not corroborate.
+# Nothing else in the system ever looks at a claim it did not expect, so before
+# the prune pass such a claim blocked its name for that owner permanently.
+#
+# These fabricate the leak with raw KV calls, for the same reason the migration
+# test above does: no CLI path produces one, because every write path is careful.
+
+
+def _write_claim(server, claim_dir, owner, name: str, bucket_id: str) -> None:
+    """Plant a name claim directly, bypassing every guard."""
+    ns = str(owner) if owner is not None else "_operator"
+    url = (
+        f"{server.address}/v1/secret/data/{claim_dir.test_prefix}"
+        f"/index/name/{ns}/{name}"
+    )
+    r = requests.post(
+        url,
+        headers={"X-Vault-Token": server.root_token},
+        json={"data": {"bucket_id": bucket_id}},
+        timeout=5,
+    )
+    r.raise_for_status()
+
+
+def test_a_leaked_claim_is_reported_and_then_removed(claim_dir, openbao_server):
+    """The finding: a claim whose bucket never materialised holds its name for
+    that owner forever, and `reindex-names` could only ever add claims."""
+    _write_claim(openbao_server, claim_dir, OWNER, "recoverable", "c-ghost")
+
+    # A real bucket wants that name in that namespace, and cannot have it.
+    _bucket(claim_dir, "c-real", "recoverable")
+    with pytest.raises(CtlError) as exc:
+        claim_dir.set_owner("c-real", OWNER)
+    assert "already used by bucket c-ghost" in exc.value.stderr
+
+    # Read-only: reported, nothing touched, non-zero exit as the monitoring hook.
+    rc, out = claim_dir.reindex_names(min_age_secs=0)
+    assert rc == 2, out
+    assert "stale claim" in out
+    assert "recoverable" in out
+    assert "c-ghost" in out
+    assert "no longer exists" in out
+    with pytest.raises(CtlError):
+        claim_dir.set_owner("c-real", OWNER)
+
+    # Repaired, and the name is usable again.
+    rc, out = claim_dir.reindex_names(write=True, min_age_secs=0)
+    assert rc == 0, out
+    assert "claims removed: 1" in out
+    claim_dir.set_owner("c-real", OWNER)
+
+
+def test_a_claim_left_behind_by_a_rename_is_removed(claim_dir, openbao_server):
+    """The other leak: the bucket still exists, but is not called that any more,
+    so its real claim is under a different key and this one backs nothing."""
+    _bucket(claim_dir, "c-moved", "current-name", owner_uid=OWNER)
+    _write_claim(openbao_server, claim_dir, OWNER, "former-name", "c-moved")
+
+    rc, out = claim_dir.reindex_names(min_age_secs=0)
+    assert rc == 2, out
+    assert "former-name" in out
+    assert "called something else now" in out
+
+    rc, out = claim_dir.reindex_names(write=True, min_age_secs=0)
+    assert rc == 0, out
+    assert "claims removed: 1" in out
+
+    # The claim it does need was never in doubt.
+    _bucket(claim_dir, "c-rival", "current-name")
+    with pytest.raises(CtlError) as exc:
+        claim_dir.set_owner("c-rival", OWNER)
+    assert "already used by bucket c-moved" in exc.value.stderr
+
+
+def test_a_leak_and_the_claim_it_displaced_are_fixed_in_one_run(claim_dir, openbao_server):
+    """Stale claims are dropped before missing ones are written, so a bucket
+    whose own name a leaked claim was holding gets it back in the same run
+    instead of needing a second one."""
+    _bucket(claim_dir, "c-owned", "displaced", owner_uid=OWNER)
+    # Overwrite its legitimate claim with one naming a bucket that never existed:
+    # the shape a crash between the two writes of a rename leaves behind.
+    _write_claim(openbao_server, claim_dir, OWNER, "displaced", "c-ghost")
+
+    rc, out = claim_dir.reindex_names(write=True, min_age_secs=0)
+    assert rc == 0, out
+    assert "claims removed: 1" in out
+    assert "claims written: 1" in out
+
+    # And the claim now names the bucket that is actually called that.
+    _bucket(claim_dir, "c-other", "displaced")
+    with pytest.raises(CtlError) as exc:
+        claim_dir.set_owner("c-other", OWNER)
+    assert "already used by bucket c-owned" in exc.value.stderr
+
+
+def test_a_fresh_claim_is_never_mistaken_for_a_leaked_one(claim_dir, openbao_server):
+    """The grace period. A registration that has claimed its name but not yet
+    written its document is indistinguishable from an abandoned claim, so a
+    young claim is left alone however stale it looks — removing it would hand
+    the name to somebody else while the first registration is still running."""
+    _write_claim(openbao_server, claim_dir, OWNER, "in-flight", "c-not-yet-written")
+
+    rc, out = claim_dir.reindex_names(write=True)  # default grace period
+    assert rc == 0, out
+    assert "claims removed: 0" in out
+    assert "left alone" in out
+
+    # Still enforced, which is the whole point of not removing it.
+    _bucket(claim_dir, "c-racer", "in-flight")
+    with pytest.raises(CtlError) as exc:
+        claim_dir.set_owner("c-racer", OWNER)
+    assert "already used by bucket c-not-yet-written" in exc.value.stderr

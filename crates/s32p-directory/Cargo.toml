@@ -19,6 +19,12 @@ s32p-support = { path = "../s32p-support" }
 
 regex = { workspace = true }
 
+# Parses the RFC 3339 stamp OpenBao reports for a stored version, which is what
+# lets a repair pass tell an abandoned name claim from one that is mid-flight.
+# Already in the tree for four other crates, so this adds no new build or audit
+# cost.
+time = { workspace = true }
+
 # OpenBao/Vault HTTP API
 reqwest = { workspace = true }
 serde_json = { workspace = true }

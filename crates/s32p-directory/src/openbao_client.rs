@@ -34,6 +34,23 @@ pub enum CasOutcome {
     Conflict,
 }
 
+/// What the directory knows about a stored document besides its contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvMeta {
+    /// KV v2 version of the value that was read, for a later compare-and-set
+    /// update ([`OpenBaoClient::kv2_write_cas`]).
+    pub version:    u64,
+    /// When this version was written, in unix seconds, as reported by the
+    /// *directory's* clock. `None` if it reported no time, or one this build
+    /// could not parse.
+    ///
+    /// The directory's clock is the point. Two processes deciding whether a
+    /// document is recent enough to leave alone have no shared clock of their
+    /// own, and a name claim is written once and never updated, so this is
+    /// exactly when the claim was made.
+    pub created_at: Option<i64>,
+}
+
 #[derive(Clone, Debug)]
 pub enum OpenBaoAuth {
     Token(String),
@@ -303,20 +320,32 @@ impl OpenBaoClient {
         Err(anyhow!("kv2 cas write failed: {status} {body}"))
     }
 
-    /// Current version of a document, or `None` if it does not exist. Read
-    /// before a `cas` update; a claim uses `cas = 0` and needs no read.
-    pub async fn kv2_version(&self, kv_mount: &str, rel_path: &str) -> Result<Option<u64>> {
+    /// Read a document together with its [`KvMeta`], or `None` if it does not
+    /// exist.
+    ///
+    /// One request returns both, so a caller that needs the age or the version
+    /// of what it just read pays no extra round trip for it.
+    pub async fn kv2_read_with_meta<T>(
+        &self,
+        kv_mount: &str,
+        rel_path: &str,
+    ) -> Result<Option<(T, KvMeta)>>
+    where
+        T: DeserializeOwned + Send,
+    {
         #[derive(Debug, Deserialize)]
-        struct Resp {
-            data: Option<Data>,
+        struct Resp<T> {
+            data: Option<Data<T>>,
         }
         #[derive(Debug, Deserialize)]
-        struct Data {
+        struct Data<T> {
+            data:     T,
             metadata: Option<Metadata>,
         }
         #[derive(Debug, Deserialize)]
         struct Metadata {
-            version: Option<u64>,
+            version:      Option<u64>,
+            created_time: Option<String>,
         }
 
         let m = trim_slashes(kv_mount);
@@ -328,7 +357,7 @@ impl OpenBaoClient {
             .await?
             .send()
             .await
-            .context("kv2 version read send")?;
+            .context("kv2 read-with-meta send")?;
 
         if resp.status() == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -336,11 +365,19 @@ impl OpenBaoClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("kv2 version read failed: {status} {body}"));
+            return Err(anyhow!("kv2 read-with-meta failed: {status} {body}"));
         }
 
-        let r: Resp = resp.json().await.context("kv2 version read json parse")?;
-        Ok(r.data.and_then(|d| d.metadata).and_then(|m| m.version))
+        let r: Resp<T> = resp.json().await.context("kv2 read-with-meta json parse")?;
+        Ok(r.data.map(|d| {
+            let (version, created_at) = match d.metadata {
+                Some(m) => {
+                    (m.version.unwrap_or(0), m.created_time.as_deref().and_then(parse_rfc3339))
+                }
+                None => (0, None),
+            };
+            (d.data, KvMeta { version, created_at })
+        }))
     }
 
     pub async fn kv2_delete_metadata(&self, kv_mount: &str, rel_path: &str) -> Result<()> {
@@ -610,6 +647,16 @@ fn verify_kv_v2(mount: &str, ty: &str, ver: &str) -> Result<()> {
             "secrets engine at '{mount}/' exists but is not KV v2 (type='{ty}', options.version='{ver}'). Refusing to overwrite — fix the mount manually or pick a different --kv-mount."
         ))
     }
+}
+
+/// Parse the RFC 3339 stamp OpenBao reports for a stored version (for example
+/// `2026-09-12T13:58:05.765043834Z`) into unix seconds. `None` rather than an
+/// error: a stamp this build cannot read must not turn a working read into a
+/// failure, and every caller has to handle a missing time anyway.
+fn parse_rfc3339(s: &str) -> Option<i64> {
+    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .map(|t| t.unix_timestamp())
 }
 
 #[cfg(test)]

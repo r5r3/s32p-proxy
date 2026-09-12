@@ -5,7 +5,8 @@ pub use s32p_directory::openbao_client::OpenBaoAuth;
 use s32p_directory::{
     DirectoryFileV1,
     directory::layout::{
-        DirectoryLayout, IndexDoc, NameClaimDoc, normalize_acl, principal_key, validate_bucket_name,
+        DirectoryLayout, IndexDoc, NameClaimDoc, OPERATOR_NAMESPACE, check_owned_names_unique,
+        normalize_acl, principal_key, validate_bucket_name,
     },
     now_unix,
     openbao_client::{CasOutcome, OpenBaoClient, build_openbao_http_client},
@@ -27,6 +28,66 @@ enum NameClaim {
     HeldByOther(String),
     /// Held when we wrote, gone when we read it back.
     Vanished,
+}
+
+/// Why a claim has nothing behind it any more.
+///
+/// Both cases are the residue of a failure between the two writes that make
+/// a rename: [`Self::upsert_bucket`] claims the new name *before* it writes
+/// the document and releases the old claim *after*, so an interruption in
+/// either gap leaves a claim the document does not corroborate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StaleReason {
+    /// No bucket with that id exists any more.
+    Vanished,
+    /// The bucket exists but is not called this, or has a different owner.
+    /// Its real claim is under another key.
+    Moved,
+}
+
+/// A claim no bucket backs. Removing it is what makes the name usable
+/// again; leaving it there blocks the name for that owner forever, because
+/// nothing else in the system ever looks at a claim it did not expect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaleClaim {
+    pub owner_uid: Option<u32>,
+    pub name:      String,
+    /// The bucket id the claim names.
+    pub bucket_id: String,
+    pub reason:    StaleReason,
+}
+
+/// What one reconcile pass found, and what it did about it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NameIndexReport {
+    /// Buckets with no claim on their own name. Written on a write run.
+    pub missing:        Vec<(Option<u32>, String, String)>,
+    pub claims_written: usize,
+    /// Claims with no bucket behind them. Deleted on a write run.
+    pub stale:          Vec<StaleClaim>,
+    pub claims_removed: usize,
+    /// Claims that look stale but are younger than the grace period, so
+    /// they were left alone. A registration between its two writes looks
+    /// exactly like an abandoned claim, and deleting one would hand its name
+    /// to somebody else.
+    pub too_young:      usize,
+}
+
+impl NameIndexReport {
+    /// Whether the index and the documents disagree at all — the exit-code
+    /// condition for the CLI, and what a monitoring check watches.
+    pub fn is_clean(&self) -> bool {
+        self.missing.is_empty() && self.stale.is_empty()
+    }
+}
+
+/// One claim as the index holds it.
+struct ClaimRow {
+    owner_uid:  Option<u32>,
+    name:       String,
+    bucket_id:  String,
+    /// From the directory's clock; `None` if it reported none.
+    created_at: Option<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -632,34 +693,197 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         Ok(true)
     }
 
-    /// Create any missing name claims for existing buckets. The one-off
-    /// migration for a directory that predates the index. Returns how many
-    /// claims were written.
+    /// Every claim in the index.
     ///
-    /// Idempotent and non-destructive: a name already claimed by its own bucket
-    /// is left alone, and a name claimed by a *different* bucket is reported
-    /// rather than stolen — that is a pre-existing duplicate, which resolution
-    /// already handles by shadowing, and picking a winner here would change
-    /// which bucket a user's scripts reach.
-    pub async fn reindex_names(&self, buckets: &[BucketDoc]) -> Result<usize> {
-        let mut written = 0usize;
+    /// Two levels of listing and one read each: the namespaces under
+    /// [`DirectoryLayout::idx_names_root`], then the names in each. A name
+    /// cannot contain `/`, so nothing deeper is legitimate — anything found
+    /// there is reported and skipped rather than guessed at.
+    async fn list_name_claims(&self) -> Result<Vec<ClaimRow>> {
+        let mut out = Vec::new();
+
+        let Some(namespaces) = self.kv_list_opt(&self.layout.idx_names_root()).await? else {
+            return Ok(out);
+        };
+
+        for ns in namespaces {
+            let ns = ns.trim_end_matches('/');
+            if ns.is_empty() {
+                continue;
+            }
+            let owner_uid = if ns == OPERATOR_NAMESPACE {
+                None
+            } else {
+                match ns.parse::<u32>() {
+                    Ok(uid) => Some(uid),
+                    Err(_) => {
+                        tracing::warn!(
+                            namespace = ns,
+                            "name index namespace is neither a uid nor {OPERATOR_NAMESPACE}; \
+                                 skipping it"
+                        );
+                        continue;
+                    }
+                }
+            };
+
+            let Some(names) = self.kv_list_opt(&self.layout.idx_name_root(owner_uid)).await? else {
+                continue;
+            };
+
+            for name in names {
+                if name.ends_with('/') {
+                    tracing::warn!(
+                        namespace = ns,
+                        key = name.as_str(),
+                        "name index holds a directory where a claim should be; skipping it"
+                    );
+                    continue;
+                }
+                let path = self.layout.idx_name(owner_uid, &name);
+                let read =
+                    self.client.kv2_read_with_meta::<NameClaimDoc>(&self.kv_mount, &path).await?;
+                // Listed but unreadable: deleted between the list and the
+                // read. Nothing to reconcile.
+                if let Some((doc, meta)) = read {
+                    out.push(ClaimRow {
+                        owner_uid,
+                        name,
+                        bucket_id: doc.bucket_id,
+                        created_at: meta.created_at,
+                    });
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Make the name index agree with the bucket documents, in both
+    /// directions.
+    ///
+    /// # Why both directions
+    ///
+    /// Claims are written before the document they describe and released
+    /// after it, so an interruption can leave a claim with nothing behind it
+    /// (`stale`) or a bucket with no claim on its own name (`missing`).
+    /// Only the second was repairable before, which meant a leaked claim
+    /// blocked its name for that owner permanently: no bucket is called
+    /// that, so no bucket-driven pass ever looks at the key, and the owner
+    /// gets "already used by bucket X" naming a bucket that is not using it.
+    ///
+    /// # Order, and the grace period
+    ///
+    /// Stale claims go first, so a bucket whose name a leaked claim was
+    /// holding gets it back in the same run rather than the next one.
+    ///
+    /// A claim is only removed once it is older than `min_age_secs`, and a
+    /// claim whose age is unknown is never removed. This is the one subtle
+    /// part: a registration that has claimed its name but not yet written
+    /// its document is indistinguishable from an abandoned claim, and
+    /// deleting it would let a second registration take a name the first
+    /// already owns. The age comes from the directory's own clock, in the
+    /// same read that fetches the claim, so it costs nothing — and it is the
+    /// only clock both processes share.
+    ///
+    /// Idempotent, and safe to run against a live directory.
+    pub async fn reindex_names(
+        &self,
+        buckets: &[BucketDoc],
+        write: bool,
+        min_age_secs: i64,
+    ) -> Result<NameIndexReport> {
+        let mut report = NameIndexReport::default();
+
+        let by_id: HashMap<&str, &BucketDoc> = buckets.iter().map(|b| (b.id.as_str(), b)).collect();
+        let claims = self.list_name_claims().await?;
+        let now = now_unix();
+
+        // Pass 1: claims nothing backs.
+        let mut held: HashMap<(Option<u32>, String), String> = HashMap::new();
+        for row in claims {
+            let reason = match by_id.get(row.bucket_id.as_str()) {
+                None => Some(StaleReason::Vanished),
+                Some(b) if b.owner_uid != row.owner_uid || b.name != row.name => {
+                    Some(StaleReason::Moved)
+                }
+                Some(_) => None,
+            };
+
+            let Some(reason) = reason else {
+                held.insert((row.owner_uid, row.name), row.bucket_id);
+                continue;
+            };
+
+            // Unknown age counts as too young: we cannot prove the claim is
+            // not a registration in flight, and the cost of being wrong is
+            // handing somebody else's name away.
+            let old_enough =
+                row.created_at.is_some_and(|at| now.saturating_sub(at) >= min_age_secs);
+            if !old_enough {
+                report.too_young += 1;
+                held.insert((row.owner_uid, row.name), row.bucket_id);
+                continue;
+            }
+
+            if write {
+                self.release_name(row.owner_uid, &row.name, &row.bucket_id).await?;
+                report.claims_removed += 1;
+            }
+            report.stale.push(StaleClaim {
+                owner_uid: row.owner_uid,
+                name: row.name,
+                bucket_id: row.bucket_id,
+                reason,
+            });
+        }
+
+        // Pass 2: buckets with no claim on their own name.
         for b in buckets {
+            let key = (b.owner_uid, b.name.clone());
+            match held.get(&key) {
+                // Already ours: nothing to do.
+                Some(holder) if holder == &b.id => continue,
+                // Held by a live bucket: a pre-existing duplicate, which
+                // resolution shadows deterministically and which the
+                // duplicate report already names. Claiming here would only
+                // fail, so it is not attempted and not called missing.
+                Some(_) => continue,
+                None => {}
+            }
+
+            report.missing.push((b.owner_uid, b.name.clone(), b.id.clone()));
+            if !write {
+                continue;
+            }
             match self.claim_name(b.owner_uid, &b.name, &b.id).await? {
-                NameClaim::Claimed => written += 1,
-                NameClaim::AlreadyOurs | NameClaim::Vanished => {}
+                NameClaim::Claimed => {
+                    report.claims_written += 1;
+                    held.insert(key, b.id.clone());
+                }
+                NameClaim::AlreadyOurs | NameClaim::Vanished => {
+                    held.insert(key, b.id.clone());
+                }
+                // Somebody claimed it between the listing and now.
                 NameClaim::HeldByOther(holder) => {
                     tracing::warn!(
                         name = b.name.as_str(),
                         bucket_id = b.id.as_str(),
                         owner_uid = ?b.owner_uid,
                         holder = holder.as_str(),
-                        "name already claimed by another bucket; leaving the existing claim in \
-                         place. Rename one of them to resolve it."
+                        "name was claimed by another bucket while reindexing; leaving the \
+                         existing claim in place"
                     );
+                    held.insert(key, holder);
                 }
             }
         }
-        Ok(written)
+
+        report.missing.sort();
+        report
+            .stale
+            .sort_by(|a, b| a.owner_uid.cmp(&b.owner_uid).then_with(|| a.name.cmp(&b.name)));
+        Ok(report)
     }
 
     /* ----------------------------- Aliases ----------------------------- */
@@ -823,14 +1047,63 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         Ok(())
     }
 
+    /// Write a whole directory document, replacing or merging.
+    ///
+    /// # Why the name check happens here and not in `upsert_bucket`
+    ///
+    /// Per-owner name uniqueness is enforced one bucket at a time, by a
+    /// check-and-set claim ([`Self::reserve_name`]). That is the right mechanism
+    /// for concurrent single writers and the wrong one for a bulk write: the
+    /// refusal would arrive from the middle of the loop below, with some
+    /// buckets already written and — in `replace` mode — the *previous*
+    /// directory already purged. A document the YAML loader accepts (it only
+    /// warns about duplicates, because failing a load would take down access to
+    /// every unrelated bucket) could therefore destroy the directory it was
+    /// imported over.
+    ///
+    /// So the whole resulting bucket set is checked before the first write, and
+    /// a conflict is a clean refusal that changes nothing.
     pub async fn import_yaml_string(&self, yaml: &str, replace: bool) -> Result<()> {
         let root = parse_directory_yaml_str(yaml)?;
+
+        // What the directory holds now — nothing, as far as this import is
+        // concerned, when it is about to be purged.
+        let existing: BTreeMap<String, BucketDoc> = if replace {
+            BTreeMap::new()
+        } else {
+            self.list_buckets().await?.into_iter().map(|b| (b.id.clone(), b)).collect()
+        };
+
+        // And what it will hold once the import is applied: the document
+        // written over that, keyed by id, so re-importing a bucket that already
+        // exists is an overwrite rather than a collision with itself.
+        let mut effective = existing.clone();
+        for b in &root.buckets {
+            effective.insert(b.id.clone(), b.clone());
+        }
+        check_owned_names_unique(effective.values())
+            .context("the imported directory would not be resolvable")?;
 
         if replace {
             self.purge_tree("users").await?;
             self.purge_tree("buckets").await?;
             self.purge_tree("index").await?;
             self.purge_tree("aliases").await?;
+        }
+
+        // Merging into a live directory, a rename can only be applied if the
+        // name it vacates is free by the time some *other* bucket in the same
+        // import claims it. Nothing orders the loop below to guarantee that —
+        // two buckets swapping names is enough to break any order — so the
+        // claims this import moves away from are released up front. The set as a
+        // whole is already known to be conflict-free, and every claim released
+        // here is re-made by the bucket that now owns the name.
+        for b in &root.buckets {
+            if let Some(old) = existing.get(&b.id)
+                && (old.name != b.name || old.owner_uid != b.owner_uid)
+            {
+                self.release_name(old.owner_uid, &old.name, &old.id).await?;
+            }
         }
 
         for u in root.users {

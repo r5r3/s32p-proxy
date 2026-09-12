@@ -139,6 +139,29 @@ mod tests {
     }
 
     #[test]
+    fn a_share_as_in_a_hand_edited_document_is_rejected() {
+        // The loader is the trust boundary for a hand-editable backend: a
+        // `share_as` reaches the recipient as their `BucketView::bucket_name`,
+        // and one the worker's staging step refuses costs them every bucket they
+        // have. `validate_acl` enforces it; this pins the YAML path to it.
+        const SRC: &str = r#"
+version: 1
+users: []
+buckets:
+  - id: b1
+    name: real-name
+    data_path: /d
+    acl: [{principal: {type: uid, uid: 1000}, access: read_only, share_as: "../../UP PER"}]
+"#;
+        let err = parse_directory_yaml_str(SRC).expect_err("a bad share_as must be rejected");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("share_as for uid:1000"),
+            "the error should name the offending grant: {msg}"
+        );
+    }
+
+    #[test]
     fn an_alias_name_is_held_to_the_bucket_name_rules() {
         // An alias becomes a staged directory name and an S3 bucket name, so
         // anything a canonical name may not be, an alias may not be either.

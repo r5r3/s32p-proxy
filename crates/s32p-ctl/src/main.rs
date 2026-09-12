@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use s32p_admin::{
-    OpenBaoAdmin,
+    OpenBaoAdmin, StaleReason,
     yaml::{
         DirectoryFileV1, load_directory_yaml_file, parse_directory_yaml_str,
         render_directory_yaml_string, save_directory_yaml_file,
@@ -171,10 +171,17 @@ enum Cmd {
     /// Manage one user's local bucket names.
     Alias(AliasCmd),
 
-    /// Check that every canonical name is claimed in its owner's namespace.
+    /// Check that the name index and the bucket documents agree.
     ///
-    /// Reports by default. Pass `--write` to create the missing claims — the
-    /// one-off migration for a directory that predates the name index.
+    /// Reports three kinds of disagreement: buckets with no claim on their own
+    /// name, claims with no bucket behind them, and two buckets contending for
+    /// one name in the same namespace. The first two are what an interrupted
+    /// write leaves behind — a claim is made before the document it describes
+    /// and released after it — and `--write` repairs both. The third cannot be
+    /// repaired without picking a winner, so it is only ever reported.
+    ///
+    /// Reports by default, exits 2 when anything it did not repair remains, and
+    /// is safe to run against a live directory.
     ReindexNames(ReindexNamesArgs),
 
     /// Export backend state to a directory.yaml.
@@ -217,9 +224,20 @@ struct AliasLsArgs {
 
 #[derive(Args, Debug)]
 struct ReindexNamesArgs {
-    /// Create the missing claims instead of only reporting them.
+    /// Repair the index instead of only reporting: write the missing claims and
+    /// remove the ones no bucket backs.
     #[arg(long)]
     write: bool,
+
+    /// How old a claim with no bucket behind it must be before `--write`
+    /// removes it, in seconds.
+    ///
+    /// A registration that has claimed its name but not yet written its
+    /// document looks exactly like an abandoned claim, so removing a fresh one
+    /// could hand its name to somebody else. An hour is far longer than the two
+    /// writes take and far shorter than anyone waits to reuse a name.
+    #[arg(long, default_value_t = 3600)]
+    min_age_secs: i64,
 }
 
 /* ------------------- OpenBao connection args (validated only if backend=openbao) ------------------- */
@@ -814,9 +832,19 @@ struct ImportYamlArgs {
     #[arg(long)]
     yaml: PathBuf,
 
-    /// Replace existing data (yaml: overwrite file; openbao: purge prefix subtrees)
+    /// Replace existing data (yaml: overwrite the file; openbao: purge the
+    /// prefix subtrees first). The default.
     #[arg(long, default_value_t = true)]
     replace: bool,
+
+    /// Merge into the existing directory instead of replacing it: users by
+    /// access key and buckets by id are overwritten, everything else is left
+    /// alone.
+    ///
+    /// `--replace` is a switch whose default is already `true`, so the other
+    /// mode needs a flag of its own.
+    #[arg(long, conflicts_with = "replace")]
+    merge: bool,
 }
 
 #[derive(Args, Debug)]
@@ -1086,6 +1114,15 @@ fn yaml_bucket_unshare(doc: &mut DirectoryFileV1, bucket_id: &str, uid: u32) -> 
 /// Duplicate canonical names, grouped by namespace. The order within a group is
 /// the incumbency order `resolve` uses, so the first entry is the one that will
 /// keep the name.
+/// How a name namespace is written in operator-facing output: the owner's uid,
+/// or the reserved segment that holds owner-less buckets.
+fn namespace_label(owner_uid: Option<u32>) -> String {
+    match owner_uid {
+        Some(uid) => format!("uid {uid}"),
+        None => s32p_directory::directory::layout::OPERATOR_NAMESPACE.to_string(),
+    }
+}
+
 fn duplicate_names(buckets: &[BucketDoc]) -> Vec<(Option<u32>, String, Vec<String>)> {
     let mut by_ns: std::collections::BTreeMap<(Option<u32>, String), Vec<&BucketDoc>> =
         std::collections::BTreeMap::new();
@@ -1635,35 +1672,67 @@ async fn async_main() -> Result<()> {
 
             let dupes = duplicate_names(&buckets);
             for (owner, name, ids) in &dupes {
-                let ns = match owner {
-                    Some(uid) => format!("uid {uid}"),
-                    None => "_operator".to_string(),
-                };
+                let ns = namespace_label(*owner);
                 let keeps = &ids[0];
                 let losers = ids[1..].join(", ");
                 println!("duplicate {name:?} in {ns}: {keeps} keeps the name, shadowed: {losers}");
             }
 
-            if args.write {
-                match backend {
-                    Backend::Openbao => {
-                        let admin = openbao_admin(&openbao).await?;
-                        let claimed = admin.reindex_names(&buckets).await?;
-                        println!("claims written: {claimed}");
+            // The claim index only exists in OpenBao. A YAML directory is one
+            // file, read whole at startup, and `resolve` derives the same answer
+            // from the documents themselves — the duplicate report above is the
+            // whole check, and there is nothing to repair.
+            let mut unrepaired = false;
+            match backend {
+                Backend::Openbao => {
+                    let admin = openbao_admin(&openbao).await?;
+                    let report =
+                        admin.reindex_names(&buckets, args.write, args.min_age_secs).await?;
+
+                    for c in &report.stale {
+                        let ns = namespace_label(c.owner_uid);
+                        let why = match c.reason {
+                            StaleReason::Vanished => "its bucket no longer exists",
+                            StaleReason::Moved => "its bucket is called something else now",
+                        };
+                        let verb = if args.write { "removed" } else { "stale" };
+                        println!(
+                            "{verb} claim {:?} in {ns}: pointed at {} ({why})",
+                            c.name, c.bucket_id,
+                        );
                     }
-                    // A YAML directory has no name index: it is one file, read
-                    // whole on startup, and `resolve` derives the same answer
-                    // from the documents themselves. Nothing to write.
-                    Backend::Yaml => {
-                        return Err(anyhow!(
-                            "--write is meaningless for the yaml backend: it has no name index. \
-                             The report above is the whole check."
-                        ));
+                    for (owner, name, bucket_id) in &report.missing {
+                        let ns = namespace_label(*owner);
+                        let verb = if args.write { "claimed" } else { "missing claim for" };
+                        println!("{verb} {name:?} in {ns}: {bucket_id}");
                     }
+                    if report.too_young > 0 {
+                        println!(
+                            "{} claim(s) look stale but are newer than {}s, so they were left \
+                             alone: a registration between its two writes looks the same. \
+                             Re-run later.",
+                            report.too_young, args.min_age_secs
+                        );
+                    }
+                    if args.write {
+                        println!("claims written: {}", report.claims_written);
+                        println!("claims removed: {}", report.claims_removed);
+                    }
+
+                    // On a write run the findings above were repaired, so only
+                    // the duplicates — which no repair can resolve — remain.
+                    unrepaired = !args.write && !report.is_clean();
                 }
+                Backend::Yaml if args.write => {
+                    return Err(anyhow!(
+                        "--write is meaningless for the yaml backend: it has no name index. \
+                         The report above is the whole check."
+                    ));
+                }
+                Backend::Yaml => {}
             }
 
-            if !dupes.is_empty() {
+            if !dupes.is_empty() || unrepaired {
                 // Same convention as `user verify`: a non-zero exit is the
                 // monitoring hook.
                 std::process::exit(2);
@@ -1673,7 +1742,7 @@ async fn async_main() -> Result<()> {
         Cmd::ImportYaml(args) => match backend {
             Backend::Openbao => {
                 let admin = openbao_admin(&openbao).await?;
-                admin.import_yaml_file(args.yaml.to_str().unwrap(), args.replace).await?;
+                admin.import_yaml_file(args.yaml.to_str().unwrap(), !args.merge).await?;
                 println!("ok");
             }
             Backend::Yaml => {
@@ -1682,7 +1751,7 @@ async fn async_main() -> Result<()> {
                     .with_context(|| format!("read {}", args.yaml.display()))?;
                 let imported = parse_directory_yaml_str(&src_text)?;
 
-                if args.replace {
+                if !args.merge {
                     save_directory_yaml_file(dst.to_str().unwrap(), &imported)?;
                 } else {
                     // merge: users by access_key, buckets by id
