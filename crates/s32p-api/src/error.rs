@@ -1,0 +1,227 @@
+//! The error contract: a closed set of codes, and the body that carries one.
+
+use std::fmt;
+
+use http::StatusCode;
+use serde::{Deserialize, Serialize};
+
+/// Every error the admin API can answer with.
+///
+/// **Closed on purpose.** The alternative — `#[non_exhaustive]`, so the service
+/// can add a code without breaking a client's `match` — buys nothing here: all
+/// the clients are in this workspace, so there is no version to negotiate, and
+/// exhaustiveness is what makes the compiler point at every site that has to
+/// decide what a new code means. It is also what lets the SPA's translation
+/// catalogue be checked against [`ErrorCode::ALL`] rather than against a grep.
+///
+/// The wire form is `snake_case`, and it is the form the SPA keys its
+/// translations on, so a variant is renamed only with the catalogue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// SigV4 verification failed, or the access key is unknown.
+    ///
+    /// **One code for both, deliberately.** Distinguishing "no such key" from
+    /// "wrong signature" would make the endpoint an oracle for which access keys
+    /// exist, to anyone who can reach it — and once the CLI runs on login nodes,
+    /// that is every user on the cluster (companion §8.1).
+    InvalidCredentials,
+    /// The request could not be understood: malformed JSON, a missing field, a
+    /// path parameter that is not of the expected shape.
+    MalformedRequest,
+    /// The request was signed with `UNSIGNED-PAYLOAD`.
+    ///
+    /// Separate from [`Self::MalformedRequest`] because it is a *client
+    /// configuration* error with one specific fix, and the S3 data path accepts
+    /// what this endpoint must refuse: here the body is part of the signature,
+    /// so an unsigned body means an unauthenticated body (companion §8.1).
+    UnsignedPayload,
+    /// The body did not hash to the value the signature covered.
+    BodyHashMismatch,
+    /// No such bucket, key, or other addressed object — or the caller may not
+    /// see it. The two are not distinguished, for the same reason
+    /// [`Self::InvalidCredentials`] does not distinguish its two causes.
+    NotFound,
+    /// Something failed on the server. The response says nothing more; the
+    /// details are in the service's log and audit event.
+    Internal,
+}
+
+impl ErrorCode {
+    /// Every variant, for the translation-catalogue check and for tests.
+    ///
+    /// Kept in sync by `all_is_complete` below, which stops compiling when a
+    /// variant is added.
+    pub const ALL: &'static [ErrorCode] = &[
+        ErrorCode::InvalidCredentials,
+        ErrorCode::MalformedRequest,
+        ErrorCode::UnsignedPayload,
+        ErrorCode::BodyHashMismatch,
+        ErrorCode::NotFound,
+        ErrorCode::Internal,
+    ];
+
+    /// The wire form — the same string serde produces, and the key the SPA's
+    /// translation catalogue uses. Available without serialising, for logs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ErrorCode::InvalidCredentials => "invalid_credentials",
+            ErrorCode::MalformedRequest => "malformed_request",
+            ErrorCode::UnsignedPayload => "unsigned_payload",
+            ErrorCode::BodyHashMismatch => "body_hash_mismatch",
+            ErrorCode::NotFound => "not_found",
+            ErrorCode::Internal => "internal",
+        }
+    }
+
+    /// The status the service answers with, and the status a client may assume
+    /// goes with this code.
+    ///
+    /// In the contract rather than in the service because a server that answers
+    /// 404 and a client that reads it as a transport failure is precisely the
+    /// drift this crate exists to prevent. The mapping is many-to-one: several
+    /// codes share a status, and the code is the part clients branch on.
+    pub const fn http_status(self) -> StatusCode {
+        match self {
+            ErrorCode::InvalidCredentials => StatusCode::UNAUTHORIZED,
+            ErrorCode::MalformedRequest
+            | ErrorCode::UnsignedPayload
+            | ErrorCode::BodyHashMismatch => StatusCode::BAD_REQUEST,
+            ErrorCode::NotFound => StatusCode::NOT_FOUND,
+            ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+}
+
+impl fmt::Display for ErrorCode {
+    /// The code itself. Not a sentence — see the crate docs.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The body of every error response.
+///
+/// `{"error": "not_found"}`, and nothing that needs translating. A variable part
+/// of a message belongs in a structured field on a response type, not in this
+/// envelope: the moment the envelope can carry a sentence, one appears.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiError {
+    pub error:      ErrorCode,
+    /// Correlation handle for the service's audit event and log lines, echoed so
+    /// a user reporting a failure can be tied to the record of it.
+    ///
+    /// Optional and omitted from the wire when absent, so it costs nothing where
+    /// it is not set. **Beyond what the design specifies** — companion §8.3
+    /// requires a structured audit event per mutation with its outcome, but says
+    /// nothing about how a user's report reaches it, and without a handle it
+    /// does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+impl ApiError {
+    pub fn new(error: ErrorCode) -> Self {
+        Self { error, request_id: None }
+    }
+
+    pub fn with_request_id(error: ErrorCode, request_id: impl Into<String>) -> Self {
+        Self { error, request_id: Some(request_id.into()) }
+    }
+
+    pub fn http_status(&self) -> StatusCode {
+        self.error.http_status()
+    }
+}
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.request_id {
+            Some(id) => write!(f, "{} (request {id})", self.error),
+            None => write!(f, "{}", self.error),
+        }
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wire_form_is_the_documented_one() {
+        // Pinned because the SPA keys its translations on these strings and the
+        // design quotes this exact body (web UI design §4.1).
+        let body = serde_json::to_string(&ApiError::new(ErrorCode::InvalidCredentials)).unwrap();
+        assert_eq!(body, r#"{"error":"invalid_credentials"}"#);
+    }
+
+    #[test]
+    fn a_request_id_rides_along_when_set_and_is_absent_otherwise() {
+        let with = ApiError::with_request_id(ErrorCode::Internal, "r-1");
+        assert_eq!(
+            serde_json::to_string(&with).unwrap(),
+            r#"{"error":"internal","request_id":"r-1"}"#
+        );
+
+        let without = serde_json::to_string(&ApiError::new(ErrorCode::Internal)).unwrap();
+        assert!(!without.contains("request_id"), "an unset id must not appear: {without}");
+
+        // And a body written without the field still parses.
+        let back: ApiError = serde_json::from_str(&without).unwrap();
+        assert_eq!(back, ApiError::new(ErrorCode::Internal));
+    }
+
+    #[test]
+    fn every_code_round_trips_through_its_wire_form() {
+        for &code in ErrorCode::ALL {
+            let json = serde_json::to_string(&code).unwrap();
+            assert_eq!(json, format!("\"{}\"", code.as_str()), "as_str must match serde");
+            let back: ErrorCode = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, code);
+        }
+    }
+
+    #[test]
+    fn an_unknown_code_is_refused() {
+        // The set is closed: a client that silently accepted a code it has no
+        // translation for would render a blank space instead of failing.
+        assert!(serde_json::from_str::<ErrorCode>(r#""teapot""#).is_err());
+    }
+
+    #[test]
+    fn all_is_complete() {
+        // The match below stops compiling when a variant is added, which is what
+        // keeps `ALL` honest; the count then forces a look at the list itself.
+        for &code in ErrorCode::ALL {
+            match code {
+                ErrorCode::InvalidCredentials
+                | ErrorCode::MalformedRequest
+                | ErrorCode::UnsignedPayload
+                | ErrorCode::BodyHashMismatch
+                | ErrorCode::NotFound
+                | ErrorCode::Internal => {}
+            }
+        }
+        assert_eq!(ErrorCode::ALL.len(), 6, "a new variant belongs in ALL too");
+
+        // No duplicates, and no two variants sharing a wire form.
+        let mut seen: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();
+        seen.sort_unstable();
+        let before = seen.len();
+        seen.dedup();
+        assert_eq!(seen.len(), before, "two codes share a wire form");
+    }
+
+    #[test]
+    fn no_error_code_maps_to_a_success_status() {
+        for &code in ErrorCode::ALL {
+            let status = code.http_status();
+            assert!(
+                status.is_client_error() || status.is_server_error(),
+                "{code} maps to {status}, which is not an error"
+            );
+        }
+    }
+}

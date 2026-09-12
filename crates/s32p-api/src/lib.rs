@@ -1,0 +1,45 @@
+//! The contract for the `s32p-admind` admin API: the request and response
+//! types, the error codes, and (later) a thin signing client.
+//!
+//! # Why this is a crate of its own
+//!
+//! There are at least three compile-time consumers of this API — the service
+//! (`s32p-admind`), the CLI (`s32p-ctl`) and the web UI backend
+//! (`s32p-webui`) — and the whole reason the backend is written in Rust is that
+//! a breaking change to the API should be a **compile error in the same
+//! commit**, not a runtime surprise found in staging. That property needs the
+//! types to live somewhere all three can depend on, which means somewhere that
+//! is *not* the service: a client must never depend on the service
+//! implementation.
+//!
+//! The crate may depend on `s32p-directory` for the shared domain types
+//! (`AccessLevel`, `Principal`, `BucketView`, …). Re-declaring them here to keep
+//! the dependency list short would reintroduce exactly the drift this crate
+//! exists to prevent.
+//!
+//! # Two rules every type here follows
+//!
+//! **No user-visible sentence is ever composed server-side.** The API answers
+//! `{"error": "not_found"}`, never prose. Localisation is the SPA's job, and it
+//! cannot do it if the server has already chosen a language — so an error is a
+//! code from a closed set ([`ErrorCode`]) and any variable part of a message is
+//! a *structured field*, never interpolated text. See the web UI design §6.3;
+//! the practical consequence is that [`ErrorCode::ALL`] is the list the
+//! translation catalogue is checked against, so a code with no translation fails
+//! the build instead of rendering as a blank space.
+//!
+//! **One call per page, and never a call per row.** Response types are shaped by
+//! what a page needs, not by what is convenient to serialise: a page that shows
+//! buckets and the conflicts among them gets both in one response. See the web
+//! UI design §7.0.
+//!
+//! # Scope
+//!
+//! This crate grows one phase at a time. It carries the types for endpoints that
+//! exist, not the whole surface sketched in the companion design's §8.2 —
+//! request types for endpoints whose semantics are still undecided would be
+//! guesses with no server, no client and no test to keep them honest.
+
+mod error;
+
+pub use error::{ApiError, ErrorCode};
