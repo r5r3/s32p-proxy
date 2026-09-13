@@ -12,6 +12,9 @@ mod server;
 mod source_filter;
 mod tls;
 
+#[cfg(test)]
+mod client_tests;
+
 use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result, bail};

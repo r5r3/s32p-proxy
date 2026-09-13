@@ -51,6 +51,11 @@ pub mod nss_lookup;
 /// Startup-time permission check for secret-bearing config files.
 pub mod secret_file;
 
+/// Signing a request the way `s32p-admind` verifies one: the client half of its
+/// authentication, next to the verifier below.
+pub mod signing;
+pub use signing::sign_request;
+
 #[derive(Debug, Clone)]
 pub struct SigV4Auth {
     pub access_key:     String,

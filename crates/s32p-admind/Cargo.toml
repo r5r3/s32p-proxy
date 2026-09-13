@@ -34,6 +34,8 @@ s32p-directory = { path = "../s32p-directory" }
 s32p-support = { path = "../s32p-support" }
 
 [dev-dependencies]
+# The client the CLI and the web UI backend use, against this service over TLS.
+s32p-api = { path = "../s32p-api", features = ["client"] }
 tempfile = "3"
 # A request body that never arrives, and a paused clock to time it out against
 # without waiting the timeout out.

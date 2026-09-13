@@ -1,0 +1,181 @@
+//! `s32p_api::Client` against this service over real TLS: the signer, the client
+//! and the verifier in one round trip, with nothing in between that a test of one
+//! half could stand in for.
+
+use std::{
+    fs::Permissions,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+};
+
+use s32p_api::{Client, ClientError, Credentials, ErrorCode, Trust};
+use s32p_directory::{posix_users::username_for_uid, yaml::YamlDirectory};
+use tempfile::TempDir;
+
+use crate::{
+    api::ApiState, auth::AuthState, config::TlsConfig, server, source_filter::SourceFilter, tls,
+};
+
+const ACCESS_KEY: &str = "ALICEKEY";
+const SECRET_KEY: &str = "alice-secret"; // a test fixture, not a real secret
+
+/// A CA, and a server certificate it signed for 127.0.0.1.
+struct Pki {
+    ca:   PathBuf,
+    cert: PathBuf,
+    key:  PathBuf,
+    _dir: TempDir,
+}
+
+/// Made with the `openssl` command, as the integration suite makes its TLS
+/// material — but two certificates rather than one self-signed, because rustls,
+/// like any webpki verifier, refuses a CA certificate presented as the server's
+/// own. `None` if there is no `openssl`.
+fn pki() -> Option<Pki> {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path();
+    std::fs::write(
+        path.join("leaf.ext"),
+        "basicConstraints=critical,CA:FALSE\nsubjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n",
+    )
+    .unwrap();
+
+    let steps: [&[&str]; 3] = [
+        &[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            "ca.key",
+            "-out",
+            "ca.pem",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=s32p-test-ca",
+        ],
+        &[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            "leaf.key",
+            "-out",
+            "leaf.csr",
+            "-subj",
+            "/CN=127.0.0.1",
+        ],
+        &[
+            "x509",
+            "-req",
+            "-in",
+            "leaf.csr",
+            "-CA",
+            "ca.pem",
+            "-CAkey",
+            "ca.key",
+            "-CAcreateserial",
+            "-out",
+            "leaf.pem",
+            "-days",
+            "1",
+            "-extfile",
+            "leaf.ext",
+        ],
+    ];
+    for args in steps {
+        match Command::new("openssl").args(args).current_dir(path).output() {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => panic!("openssl {args:?}: {}", String::from_utf8_lossy(&out.stderr)),
+            Err(_) => {
+                eprintln!("no openssl on PATH; skipping");
+                return None;
+            }
+        }
+    }
+    // The service holds its key to the secret-file mode rule.
+    std::fs::set_permissions(path.join("leaf.key"), Permissions::from_mode(0o600)).unwrap();
+
+    Some(Pki {
+        ca:   path.join("ca.pem"),
+        cert: path.join("leaf.pem"),
+        key:  path.join("leaf.key"),
+        _dir: dir,
+    })
+}
+
+/// The running user holds the key and owns one bucket.
+fn directory() -> Arc<YamlDirectory> {
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let name = username_for_uid(uid).unwrap().expect("own uid resolves");
+    let yaml = format!(
+        "version: 1\nusers:\n  - access_key: {ACCESS_KEY}\n    secret_key: {SECRET_KEY}\n    username: {name}\n    uid: {uid}\n    gid: {gid}\nbuckets:\n\
+         \x20 - id: mine\n    name: data\n    data_path: /m\n    owner_uid: {uid}\n    acl: [{{principal: {{type: uid, uid: {uid}}}, access: read_write}}]\n"
+    );
+    Arc::new(YamlDirectory::from_str(&yaml).expect("test directory"))
+}
+
+/// The service as `main` runs it, on an ephemeral port, until the test's runtime
+/// ends. Returns its base URL.
+async fn serve(pki: &Pki) -> String {
+    crate::install_crypto_provider();
+    let tls = tls::server_config(&TlsConfig { cert: pki.cert.clone(), key: pki.key.clone() })
+        .expect("server TLS");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("https://{}", listener.local_addr().unwrap());
+    let directory = directory();
+    let app = server::router(AuthState::new(directory.clone()), ApiState::new(directory));
+    tokio::spawn(server::serve(
+        listener,
+        tls,
+        SourceFilter::new(Vec::new()),
+        app,
+        std::future::pending(),
+    ));
+    base
+}
+
+fn client(base: &str, ca: &Path, secret_key: &str) -> Client {
+    let trust = Trust::OnlyCa(std::fs::read(ca).unwrap());
+    Client::new(base, trust, Credentials::new(ACCESS_KEY, secret_key)).expect("client")
+}
+
+#[tokio::test]
+async fn the_client_reads_the_callers_buckets_through_the_service() {
+    let Some(pki) = pki() else { return };
+    let base = serve(&pki).await;
+    let client = client(&base, &pki.ca, SECRET_KEY);
+
+    let buckets = client.buckets().await.expect("GET /v1/buckets");
+    let ids: Vec<&str> = buckets.buckets.iter().map(|b| b.bucket_id.as_str()).collect();
+    assert_eq!(ids, ["mine"]);
+    assert!(buckets.buckets[0].owned);
+
+    let conflicts = client.conflicts().await.expect("GET /v1/conflicts");
+    assert_eq!(conflicts, buckets.conflicts_only());
+}
+
+#[tokio::test]
+async fn a_wrong_secret_comes_back_as_the_contracts_code() {
+    let Some(pki) = pki() else { return };
+    let base = serve(&pki).await;
+    let refused = client(&base, &pki.ca, "not-the-secret").buckets().await;
+    assert!(
+        matches!(refused, Err(ClientError::Api(ref e)) if e.error == ErrorCode::InvalidCredentials),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_server_the_configured_ca_did_not_sign_is_refused() {
+    let (Some(pki), Some(other)) = (pki(), pki()) else { return };
+    let base = serve(&pki).await;
+    let refused = client(&base, &other.ca, SECRET_KEY).buckets().await;
+    assert!(matches!(refused, Err(ClientError::Transport(_))), "{refused:?}");
+}

@@ -1,10 +1,11 @@
 //! The contract for the `s32p-admind` admin API: the request and response
-//! types, the error codes, and (later) a thin signing client.
+//! types, the error codes, and — behind the `client` feature — a thin signing
+//! client.
 //!
 //! # Why this is a crate of its own
 //!
 //! There are at least three compile-time consumers of this API — the service
-//! (`s32p-admind`), the CLI (`s32p-ctl`) and the web UI backend
+//! (`s32p-admind`), the user CLI (`s32p`) and the web UI backend
 //! (`s32p-webui`) — and the whole reason the backend is written in Rust is that
 //! a breaking change to the API should be a **compile error in the same
 //! commit**, not a runtime surprise found in staging. That property needs the
@@ -41,8 +42,12 @@
 //! guesses with no server, no client and no test to keep them honest.
 
 mod buckets;
+#[cfg(feature = "client")]
+mod client;
 mod error;
 pub mod paths;
 
 pub use buckets::{BucketEntry, BucketsResponse, ConflictEntry, ConflictsResponse, UserRef};
+#[cfg(feature = "client")]
+pub use client::{Client, ClientError, Credentials, Trust};
 pub use error::{ApiError, ErrorCode};

@@ -20,5 +20,16 @@ s32p-directory = { path = "../s32p-directory" }
 # already in the tree for every HTTP crate here.
 http = { workspace = true }
 
+# The thin client (`client` feature): signs with the verifier's own crate, sends
+# with the HTTP client already in the tree for OpenBao, decodes with serde_json.
+reqwest = { workspace = true, optional = true }
+s32p-support = { path = "../s32p-support", optional = true }
+serde_json = { workspace = true, optional = true }
+
+[features]
+# Off by default: the service serves the contract and must not link an HTTP
+# client to do it. On for `s32p` and the web UI backend.
+client = ["dep:reqwest", "dep:s32p-support", "dep:serde_json"]
+
 [dev-dependencies]
 serde_json = { workspace = true }
