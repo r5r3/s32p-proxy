@@ -1,0 +1,29 @@
+[package]
+name = "s32p-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "The user CLI for the s32p admin API"
+
+[[bin]]
+name = "s32p"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+# One call at a time: a current-thread runtime is all a CLI needs.
+tokio = { workspace = true, features = ["rt"] }
+# The secret prompt: `isatty`, and terminal echo off and back on.
+libc = { workspace = true }
+# The process-level crypto provider, installed as `s32p-admind` installs its own.
+rustls = { workspace = true }
+
+s32p-api = { path = "../s32p-api", features = ["client"] }
+
+[dev-dependencies]
+tempfile = "3"

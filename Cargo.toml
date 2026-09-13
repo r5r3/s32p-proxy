@@ -5,6 +5,7 @@ resolver = "2"
 members = [
   "crates/s32p-admind",
   "crates/s32p-api",
+  "crates/s32p-cli",
   "crates/s32p-directory",
   "crates/s32p-proxy",
   "crates/s32p-support",

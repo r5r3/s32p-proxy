@@ -1,0 +1,12 @@
+# /etc/s32p/client.yaml — where the `s32p` command finds the admin API.
+#
+# Written by the operator, readable by every user: it holds an address and a CA,
+# nothing secret. `--admin-url` and `--ca-file` override it. Unknown keys are
+# refused, so a misspelt key is an error rather than a silently ignored setting.
+
+# https://host[:port] of s32p-admind, and nothing after the port.
+admin_url: https://s32p-admin.example.org:8081
+
+# PEM file of the CA that signed s32p-admind's certificate, as an absolute path.
+# Leave it out to trust the system's certificate store instead.
+ca_file: /etc/s32p/site-ca.pem

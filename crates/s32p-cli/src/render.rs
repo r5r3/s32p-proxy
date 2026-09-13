@@ -1,0 +1,254 @@
+//! What `s32p` prints: a table for a person, the service's JSON for a script.
+//!
+//! The JSON is the contract's wire form, unchanged, so a script depends on the
+//! API's stability rather than on this program's layout.
+
+use anyhow::Result;
+use s32p_api::{
+    AccessLevel, BucketsResponse, ConflictEntry, ConflictsResponse, NameSource, Principal, UserRef,
+};
+use serde::Serialize;
+
+pub fn json<T: Serialize>(response: &T) -> Result<String> {
+    Ok(serde_json::to_string_pretty(response)? + "\n")
+}
+
+/// Your buckets, then the ones a name conflict hides from you.
+pub fn buckets(response: &BucketsResponse) -> String {
+    let mut out = if response.buckets.is_empty() {
+        "no buckets\n".to_string()
+    } else {
+        let rows: Vec<Vec<String>> = response
+            .buckets
+            .iter()
+            .map(|b| {
+                vec![
+                    b.name.clone(),
+                    access(b.access),
+                    owner(b.owned, b.owner.as_ref()),
+                    via(&b.name_source),
+                    b.data_path.clone().unwrap_or_default(),
+                ]
+            })
+            .collect();
+        table(&["NAME", "ACCESS", "OWNER", "VIA", "PATH"], &rows)
+    };
+    if !response.conflicts.is_empty() {
+        out.push('\n');
+        out.push_str(&conflict_table(&response.conflicts));
+    }
+    out
+}
+
+pub fn conflicts(response: &ConflictsResponse) -> String {
+    if response.conflicts.is_empty() {
+        return "no name conflicts\n".to_string();
+    }
+    conflict_table(&response.conflicts)
+}
+
+fn conflict_table(conflicts: &[ConflictEntry]) -> String {
+    let rows: Vec<Vec<String>> = conflicts
+        .iter()
+        .map(|c| {
+            vec![
+                c.name.clone(),
+                c.bucket_id.clone(),
+                c.kept_by.clone(),
+                owner(false, c.owner.as_ref()),
+                via(&c.name_source),
+            ]
+        })
+        .collect();
+    format!(
+        "Hidden, because another bucket already has the name:\n{}",
+        table(&["NAME", "BUCKET ID", "KEPT BY", "OWNER", "VIA"], &rows)
+    )
+}
+
+fn access(access: AccessLevel) -> String {
+    match access {
+        AccessLevel::ReadOnly => "read-only",
+        AccessLevel::ReadWrite => "read-write",
+    }
+    .to_string()
+}
+
+fn owner(owned: bool, owner: Option<&UserRef>) -> String {
+    match owner {
+        _ if owned => "you".to_string(),
+        Some(UserRef { username: Some(name), .. }) => name.clone(),
+        Some(UserRef { uid, username: None }) => format!("uid {uid}"),
+        None => "-".to_string(),
+    }
+}
+
+/// Where the name you see comes from.
+fn via(source: &NameSource) -> String {
+    match source {
+        NameSource::Owner => "owner".to_string(),
+        NameSource::Alias => "your alias".to_string(),
+        NameSource::Grant { principal: Principal::Uid { .. } } => "shared with you".to_string(),
+        NameSource::Grant { principal: Principal::GroupName { name } } => format!("group {name}"),
+        NameSource::Grant { principal: Principal::AccessKey { access_key } } => {
+            format!("key {access_key}")
+        }
+    }
+}
+
+/// Left-aligned columns, two spaces apart, with no trailing padding.
+///
+/// Every cell has its control characters replaced first. Names and paths come
+/// from a directory that users will write to (a registered `data_path`), and an
+/// escape sequence printed as it is would be run by the terminal of whoever
+/// lists it.
+fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
+    let cells: Vec<Vec<String>> = std::iter::once(headers.iter().map(|h| h.to_string()).collect())
+        .chain(rows.iter().map(|row| row.iter().map(|c| printable(c)).collect()))
+        .collect();
+    let mut widths = vec![0; headers.len()];
+    for row in &cells {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+
+    let mut out = String::new();
+    for row in &cells {
+        let mut line = String::new();
+        for (i, cell) in row.iter().enumerate() {
+            line.push_str(cell);
+            if i + 1 < row.len() {
+                line.push_str(&" ".repeat(widths[i] - cell.chars().count() + 2));
+            }
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+fn printable(cell: &str) -> String {
+    cell.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use s32p_api::BucketEntry;
+
+    use super::*;
+
+    fn entry(
+        id: &str,
+        name: &str,
+        access: AccessLevel,
+        owner: Option<UserRef>,
+        source: NameSource,
+    ) -> BucketEntry {
+        BucketEntry {
+            bucket_id: id.into(),
+            name: name.into(),
+            access,
+            owned: false,
+            owner,
+            data_path: None,
+            name_source: source,
+        }
+    }
+
+    fn user(uid: u32, username: Option<&str>) -> Option<UserRef> {
+        Some(UserRef { uid, username: username.map(str::to_string) })
+    }
+
+    fn sample() -> BucketsResponse {
+        let mine = BucketEntry {
+            owned: true,
+            data_path: Some("/srv/alice/data".into()),
+            ..entry(
+                "b-1",
+                "data",
+                AccessLevel::ReadWrite,
+                user(1000, Some("alice")),
+                NameSource::Owner,
+            )
+        };
+        let shared = entry(
+            "b-2",
+            "from-bob",
+            AccessLevel::ReadOnly,
+            user(1001, Some("robert")),
+            NameSource::Grant { principal: Principal::Uid { uid: 1000 } },
+        );
+        let group = entry(
+            "b-3",
+            "team",
+            AccessLevel::ReadOnly,
+            None,
+            NameSource::Grant { principal: Principal::GroupName { name: "physics".into() } },
+        );
+        let hidden = ConflictEntry {
+            bucket_id:   "b-4".into(),
+            name:        "data".into(),
+            kept_by:     "b-1".into(),
+            owner:       user(525_252, None),
+            name_source: NameSource::Grant { principal: Principal::Uid { uid: 1000 } },
+        };
+        BucketsResponse { buckets: vec![mine, shared, group], conflicts: vec![hidden] }
+    }
+
+    /// The column at which `text` starts in `line`.
+    fn column(line: &str, text: &str) -> usize {
+        line.find(text).unwrap_or_else(|| panic!("{text:?} not in {line:?}"))
+    }
+
+    #[test]
+    fn the_bucket_table_says_whose_each_is_and_where_its_name_comes_from() {
+        let text = buckets(&sample());
+        let lines: Vec<&str> = text.lines().collect();
+
+        assert_eq!(
+            lines[0].split_whitespace().collect::<Vec<_>>(),
+            ["NAME", "ACCESS", "OWNER", "VIA", "PATH"]
+        );
+        assert_eq!(column(lines[0], "ACCESS"), column(lines[1], "read-write"));
+        assert_eq!(column(lines[0], "OWNER"), column(lines[1], "you"));
+        assert_eq!(column(lines[0], "VIA"), column(lines[2], "shared with you"));
+        assert_eq!(column(lines[0], "PATH"), column(lines[1], "/srv/alice/data"));
+        assert_eq!(column(lines[0], "OWNER"), column(lines[2], "robert"));
+        // The owner cell, not the hyphen in `read-only` on the same line.
+        assert_eq!(column(lines[0], "OWNER"), column(lines[3], " - ") + 1);
+        assert!(
+            lines[3].ends_with("group physics"),
+            "no path, and no padding after: {:?}",
+            lines[3]
+        );
+
+        assert_eq!(lines[4], "", "a blank line before the conflicts");
+        assert_eq!(lines[5], "Hidden, because another bucket already has the name:");
+        assert_eq!(column(lines[6], "KEPT BY"), column(lines[7], "b-1"));
+        assert_eq!(column(lines[6], "OWNER"), column(lines[7], "uid 525252"));
+        assert_eq!(lines.len(), 8, "{text}");
+    }
+
+    #[test]
+    fn nothing_to_show_says_so() {
+        assert_eq!(buckets(&BucketsResponse::default()), "no buckets\n");
+        assert_eq!(conflicts(&ConflictsResponse::default()), "no name conflicts\n");
+    }
+
+    #[test]
+    fn a_control_character_from_the_directory_never_reaches_the_terminal() {
+        let mut response = sample();
+        response.buckets[0].data_path = Some("/srv/\u{1b}]0;owned\u{7}".into());
+        let text = buckets(&response);
+        assert!(!text.contains('\u{1b}') && !text.contains('\u{7}'), "{text:?}");
+        assert!(text.contains("/srv/?]0;owned?"), "{text:?}");
+    }
+
+    #[test]
+    fn the_json_is_the_contracts_wire_form() {
+        let response = sample();
+        let back: BucketsResponse = serde_json::from_str(&json(&response).unwrap()).unwrap();
+        assert_eq!(back, response);
+    }
+}

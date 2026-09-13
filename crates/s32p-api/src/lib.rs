@@ -51,3 +51,7 @@ pub use buckets::{BucketEntry, BucketsResponse, ConflictEntry, ConflictsResponse
 #[cfg(feature = "client")]
 pub use client::{Client, ClientError, Credentials, Trust};
 pub use error::{ApiError, ErrorCode};
+/// The domain types the responses carry, so that a client can name them without
+/// a dependency of its own on `s32p-directory` — and cannot pick a different
+/// version of them than the contract's.
+pub use s32p_directory::{AccessLevel, NameSource, Principal};

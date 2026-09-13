@@ -141,23 +141,23 @@ async fn serve(pki: &Pki) -> String {
     base
 }
 
-fn client(base: &str, ca: &Path, secret_key: &str) -> Client {
-    let trust = Trust::OnlyCa(std::fs::read(ca).unwrap());
-    Client::new(base, trust, Credentials::new(ACCESS_KEY, secret_key)).expect("client")
+fn client(base: &str, ca: &Path) -> Client {
+    Client::new(base, Trust::OnlyCa(std::fs::read(ca).unwrap())).expect("client")
 }
 
 #[tokio::test]
 async fn the_client_reads_the_callers_buckets_through_the_service() {
     let Some(pki) = pki() else { return };
     let base = serve(&pki).await;
-    let client = client(&base, &pki.ca, SECRET_KEY);
+    let client = client(&base, &pki.ca);
+    let alice = Credentials::new(ACCESS_KEY, SECRET_KEY);
 
-    let buckets = client.buckets().await.expect("GET /v1/buckets");
+    let buckets = client.buckets(&alice).await.expect("GET /v1/buckets");
     let ids: Vec<&str> = buckets.buckets.iter().map(|b| b.bucket_id.as_str()).collect();
     assert_eq!(ids, ["mine"]);
     assert!(buckets.buckets[0].owned);
 
-    let conflicts = client.conflicts().await.expect("GET /v1/conflicts");
+    let conflicts = client.conflicts(&alice).await.expect("GET /v1/conflicts");
     assert_eq!(conflicts, buckets.conflicts_only());
 }
 
@@ -165,7 +165,8 @@ async fn the_client_reads_the_callers_buckets_through_the_service() {
 async fn a_wrong_secret_comes_back_as_the_contracts_code() {
     let Some(pki) = pki() else { return };
     let base = serve(&pki).await;
-    let refused = client(&base, &pki.ca, "not-the-secret").buckets().await;
+    let wrong = Credentials::new(ACCESS_KEY, "not-the-secret");
+    let refused = client(&base, &pki.ca).buckets(&wrong).await;
     assert!(
         matches!(refused, Err(ClientError::Api(ref e)) if e.error == ErrorCode::InvalidCredentials),
         "{refused:?}"
@@ -176,6 +177,7 @@ async fn a_wrong_secret_comes_back_as_the_contracts_code() {
 async fn a_server_the_configured_ca_did_not_sign_is_refused() {
     let (Some(pki), Some(other)) = (pki(), pki()) else { return };
     let base = serve(&pki).await;
-    let refused = client(&base, &other.ca, SECRET_KEY).buckets().await;
+    let alice = Credentials::new(ACCESS_KEY, SECRET_KEY);
+    let refused = client(&base, &other.ca).buckets(&alice).await;
     assert!(matches!(refused, Err(ClientError::Transport(_))), "{refused:?}");
 }

@@ -82,14 +82,16 @@ pub enum ClientError {
     InvalidConfig(String),
 }
 
+// A wrapped error is the source and not also part of the message, so a chain
+// printed with its sources — anyhow's `{:#}` — names each cause once.
 impl fmt::Display for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Api(e) => write!(f, "the admin API refused the request: {e}"),
+            Self::Api(_) => f.write_str("the admin API refused the request"),
             Self::UnexpectedResponse { status, reason } => {
                 write!(f, "unexpected response from the admin API ({status}): {reason}")
             }
-            Self::Transport(e) => write!(f, "could not reach the admin API: {e}"),
+            Self::Transport(_) => f.write_str("could not reach the admin API"),
             Self::InvalidConfig(reason) => write!(f, "invalid admin API client setup: {reason}"),
         }
     }
@@ -105,23 +107,22 @@ impl std::error::Error for ClientError {
     }
 }
 
-/// A client for one `admind`, signing as one credential.
+/// A client for one `admind`.
+///
+/// The credential belongs to each call, not to the client. The web UI backend
+/// signs for whichever user a request comes from, over one connection pool; and
+/// a CLI can check its whole setup before it asks anyone for a secret.
 pub struct Client {
-    http:        reqwest::Client,
+    http: reqwest::Client,
     /// `https://host[:port]`, without a trailing slash: a route from [`paths`] is
     /// appended as it is.
-    base:        String,
-    credentials: Credentials,
+    base: String,
 }
 
 impl Client {
     /// A client for the `admind` at `base_url`, which is `https://host[:port]`
     /// and nothing after the authority.
-    pub fn new(
-        base_url: &str,
-        trust: Trust,
-        credentials: Credentials,
-    ) -> Result<Self, ClientError> {
+    pub fn new(base_url: &str, trust: Trust) -> Result<Self, ClientError> {
         let base = base_url_of(base_url)?;
         let mut builder = reqwest::Client::builder()
             // As well as `base_url_of`: nothing this client sends goes in the clear.
@@ -144,30 +145,38 @@ impl Client {
             builder = builder.tls_certs_only(certs);
         }
         let http = builder.build().map_err(ClientError::Transport)?;
-        Ok(Self { http, base, credentials })
+        Ok(Self { http, base })
     }
 
     /// `GET /v1/buckets`: the caller's buckets and the conflicts among them.
-    pub async fn buckets(&self) -> Result<BucketsResponse, ClientError> {
-        self.get(paths::BUCKETS).await
+    pub async fn buckets(&self, credentials: &Credentials) -> Result<BucketsResponse, ClientError> {
+        self.get(credentials, paths::BUCKETS).await
     }
 
     /// `GET /v1/conflicts`: the conflicts alone.
-    pub async fn conflicts(&self) -> Result<ConflictsResponse, ClientError> {
-        self.get(paths::CONFLICTS).await
+    pub async fn conflicts(
+        &self,
+        credentials: &Credentials,
+    ) -> Result<ConflictsResponse, ClientError> {
+        self.get(credentials, paths::CONFLICTS).await
     }
 
-    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
-        let request = self.signed(Method::GET, path, Vec::new())?;
+    async fn get<T: DeserializeOwned>(
+        &self,
+        credentials: &Credentials,
+        path: &str,
+    ) -> Result<T, ClientError> {
+        let request = self.signed(credentials, Method::GET, path, Vec::new())?;
         let response = self.http.execute(request).await.map_err(ClientError::Transport)?;
         let status = response.status();
         let body = response.bytes().await.map_err(ClientError::Transport)?;
         decode(status, &body)
     }
 
-    /// A request for `path`, signed now with this client's credential.
+    /// A request for `path`, signed now with `credentials`.
     fn signed(
         &self,
+        credentials: &Credentials,
         method: Method,
         path: &str,
         body: Vec<u8>,
@@ -179,8 +188,8 @@ impl Client {
             .map_err(|e| ClientError::InvalidConfig(format!("request for {path}: {e}")))?;
         s32p_support::sign_request(
             &mut request,
-            &self.credentials.access_key,
-            &self.credentials.secret_key,
+            &credentials.access_key,
+            &credentials.secret_key,
             REGION,
             SERVICE,
             SystemTime::now(),
@@ -314,24 +323,25 @@ mod tests {
     }
 
     #[test]
+    fn an_error_names_its_cause_once() {
+        let error = ClientError::Api(ApiError::new(ErrorCode::NotFound));
+        assert!(!error.to_string().contains("not_found"), "{error}");
+        let cause = std::error::Error::source(&error).map(|e| e.to_string());
+        assert_eq!(cause.as_deref(), Some("not_found"));
+    }
+
+    #[test]
     fn a_ca_bundle_without_a_certificate_is_refused() {
-        let built = Client::new(
-            "https://admind.example",
-            Trust::OnlyCa(b"not a certificate".to_vec()),
-            Credentials::new("ALICEKEY", "alice-secret"),
-        );
+        let built =
+            Client::new("https://admind.example", Trust::OnlyCa(b"not a certificate".to_vec()));
         assert!(matches!(built, Err(ClientError::InvalidConfig(_))));
     }
 
     #[test]
     fn a_request_goes_to_the_configured_host_signed_for_it() {
-        let client = Client::new(
-            "https://admind.example:8443",
-            Trust::SystemRoots,
-            Credentials::new("ALICEKEY", "alice-secret"),
-        )
-        .unwrap();
-        let request = client.signed(Method::GET, paths::BUCKETS, Vec::new()).unwrap();
+        let client = Client::new("https://admind.example:8443", Trust::SystemRoots).unwrap();
+        let alice = Credentials::new("ALICEKEY", "alice-secret");
+        let request = client.signed(&alice, Method::GET, paths::BUCKETS, Vec::new()).unwrap();
         assert_eq!(request.url().as_str(), "https://admind.example:8443/v1/buckets");
         assert_eq!(request.headers()["host"], "admind.example:8443");
         let authorization = request.headers()["authorization"].to_str().unwrap();
