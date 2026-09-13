@@ -208,6 +208,29 @@ impl OpenBaoClient {
 
     /* ----------------------------- KV v2 ----------------------------- */
 
+    /// The API path of a KV v2 document or listing, refusing a `rel_path` that
+    /// would address something other than what it names.
+    ///
+    /// The path is spliced into a URL. `?` starts a query string, and KV v2
+    /// reads honour `?version=N` — so `users/KEY?version=1` reads a superseded
+    /// document, a rotated-away secret included. `#` cuts the path short, `\` is
+    /// a separator to the URL parser, a control character is stripped by it, and
+    /// `.`/`..` segments (also spelled `%2e`) are resolved before OpenBao sees
+    /// the path. Callers validate their segments first (`validate_access_key`
+    /// and friends); this is the check every KV request passes regardless, so a
+    /// caller that forgot gets an error rather than a different document.
+    fn kv_api_path(kv_mount: &str, kind: &str, rel_path: &str) -> Result<String> {
+        let m = trim_slashes(kv_mount);
+        let p = rel_path.trim().trim_start_matches('/');
+        let plain = !p.contains(['?', '#', '%', '\\'])
+            && !p.chars().any(char::is_control)
+            && p.split('/').all(|seg| seg != "." && seg != "..");
+        if !plain {
+            return Err(anyhow!("refusing KV path {p:?}: it would address a different document"));
+        }
+        Ok(format!("{m}/{kind}/{p}"))
+    }
+
     pub async fn kv2_read_opt<T>(&self, kv_mount: &str, rel_path: &str) -> Result<Option<T>>
     where
         T: DeserializeOwned + Send,
@@ -221,10 +244,7 @@ impl OpenBaoClient {
             data: T,
         }
 
-        let m = trim_slashes(kv_mount);
-        let p = rel_path.trim().trim_start_matches('/');
-
-        let api_path = format!("{}/data/{}", m, p);
+        let api_path = Self::kv_api_path(kv_mount, "data", rel_path)?;
         let resp = self
             .request(Method::GET, &api_path)
             .await?
@@ -249,10 +269,7 @@ impl OpenBaoClient {
     where
         T: Serialize,
     {
-        let m = trim_slashes(kv_mount);
-        let p = rel_path.trim().trim_start_matches('/');
-
-        let api_path = format!("{}/data/{}", m, p);
+        let api_path = Self::kv_api_path(kv_mount, "data", rel_path)?;
         let data = serde_json::to_value(doc).context("kv2 write serialize doc")?;
 
         self.send_ok(
@@ -286,10 +303,7 @@ impl OpenBaoClient {
     where
         T: Serialize,
     {
-        let m = trim_slashes(kv_mount);
-        let p = rel_path.trim().trim_start_matches('/');
-
-        let api_path = format!("{}/data/{}", m, p);
+        let api_path = Self::kv_api_path(kv_mount, "data", rel_path)?;
         let data = serde_json::to_value(doc).context("kv2 cas write serialize doc")?;
 
         let resp = self
@@ -348,9 +362,7 @@ impl OpenBaoClient {
             created_time: Option<String>,
         }
 
-        let m = trim_slashes(kv_mount);
-        let p = rel_path.trim().trim_start_matches('/');
-        let api_path = format!("{}/data/{}", m, p);
+        let api_path = Self::kv_api_path(kv_mount, "data", rel_path)?;
 
         let resp = self
             .request(Method::GET, &api_path)
@@ -381,10 +393,7 @@ impl OpenBaoClient {
     }
 
     pub async fn kv2_delete_metadata(&self, kv_mount: &str, rel_path: &str) -> Result<()> {
-        let m = trim_slashes(kv_mount);
-        let p = rel_path.trim().trim_start_matches('/');
-
-        let api_path = format!("{}/metadata/{}", m, p);
+        let api_path = Self::kv_api_path(kv_mount, "metadata", rel_path)?;
 
         let resp = self
             .request(Method::DELETE, &api_path)
@@ -418,10 +427,7 @@ impl OpenBaoClient {
             keys: Vec<String>,
         }
 
-        let m = trim_slashes(kv_mount);
-        let p = rel_path.trim().trim_start_matches('/');
-
-        let api_path = format!("{}/metadata/{}", m, p);
+        let api_path = Self::kv_api_path(kv_mount, "metadata", rel_path)?;
 
         let list_method = Method::from_bytes(b"LIST").context("construct LIST method")?;
         let resp = self
@@ -668,5 +674,36 @@ mod tests {
         // Smoke check: the configured TLS floor + timeouts produce a
         // client that builds without panic on the current rustls backend.
         build_openbao_http_client().expect("builder should succeed");
+    }
+
+    #[test]
+    fn a_kv_path_that_would_address_another_document_is_refused() {
+        for bad in [
+            "users/KEY?version=1",
+            "users/KEY#frag",
+            "users/..",
+            "users/./KEY",
+            "users/%2e%2e",
+            "index/group/DOMAIN\\group",
+            "users/K\tEY",
+        ] {
+            assert!(
+                OpenBaoClient::kv_api_path("secret", "data", bad).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plain_kv_path_is_joined_as_before() {
+        assert_eq!(
+            OpenBaoClient::kv_api_path("secret", "data", "/s32p/users/KEY.1-a_b").unwrap(),
+            "secret/data/s32p/users/KEY.1-a_b"
+        );
+        // A listing ends in a slash; an empty last segment is not a dot segment.
+        assert_eq!(
+            OpenBaoClient::kv_api_path("/secret/", "metadata", "s32p/index/name/").unwrap(),
+            "secret/metadata/s32p/index/name/"
+        );
     }
 }

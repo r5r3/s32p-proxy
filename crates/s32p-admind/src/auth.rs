@@ -30,7 +30,7 @@
 //! secret, so reporting it only for real keys would turn the one actionable
 //! authentication error into an existence oracle.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     body::Body,
@@ -52,6 +52,13 @@ use s32p_support::{
 /// would only ever be turned up, and the bound exists because the body is
 /// buffered before the caller is known.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// How long the body may take to arrive once the head has.
+///
+/// hyper's header-read timeout stops at the end of the head, and the body is
+/// read here, so this is where a client trickling a body it declared is cut
+/// off. Without it, one byte a minute holds a connection slot indefinitely.
+pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The SigV4 service every client signs for.
 ///
@@ -117,14 +124,21 @@ pub async fn authenticate(
         }
     };
 
-    // 3. The body, bounded.
-    let body = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
-        Ok(b) => b,
-        Err(e) => {
-            let reason = format!("body unreadable or larger than {MAX_BODY_BYTES} bytes: {e}");
-            return refuse(ErrorCode::MalformedRequest, Some(&auth.access_key), &reason);
-        }
-    };
+    // 3. The body, bounded in size and in time.
+    let body =
+        match tokio::time::timeout(BODY_READ_TIMEOUT, axum::body::to_bytes(body, MAX_BODY_BYTES))
+            .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => {
+                let reason = format!("body unreadable or larger than {MAX_BODY_BYTES} bytes: {e}");
+                return refuse(ErrorCode::MalformedRequest, Some(&auth.access_key), &reason);
+            }
+            Err(_) => {
+                let reason = format!("body not received within {BODY_READ_TIMEOUT:?}");
+                return refuse(ErrorCode::MalformedRequest, Some(&auth.access_key), &reason);
+            }
+        };
 
     // 4. The caller.
     let user = match state.directory.user_by_access_key(&auth.access_key).await {
@@ -316,5 +330,23 @@ mod tests {
         let unknown = answer(shaped("NOSUCHKEY", "s3", old(), Some(EMPTY_SHA256), vec![])).await;
         assert_eq!(known, (StatusCode::UNAUTHORIZED, code("request_expired")));
         assert_eq!(unknown, known);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_stops_arriving_is_refused() {
+        // Declared, and never sent. The clock is paused, so the timeout elapses
+        // as soon as nothing else can make progress; the outer bound turns a
+        // missing timeout into a failure rather than a hung test.
+        let stalled =
+            Body::from_stream(futures_util::stream::pending::<Result<Vec<u8>, std::io::Error>>());
+        let (parts, _) =
+            shaped("KNOWNKEY", "s3", amz_now(), Some(EMPTY_SHA256), vec![]).into_parts();
+        let answered = tokio::time::timeout(
+            BODY_READ_TIMEOUT * 2,
+            answer(Request::from_parts(parts, stalled)),
+        )
+        .await
+        .expect("a stalled body must be cut off, not waited for");
+        assert_eq!(answered, (StatusCode::BAD_REQUEST, code("malformed_request")));
     }
 }

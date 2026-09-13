@@ -8,7 +8,7 @@ use s32p_support::utils::trim_slashes;
 use crate::{
     directory::{
         AliasDoc, BucketDoc, Directory, UserDoc,
-        layout::{DirectoryLayout, IndexDoc},
+        layout::{DirectoryLayout, IndexDoc, validate_access_key, validate_group_name},
         posix_groups::groups_for_user,
         resolve::{Caller, Candidate, Resolved, effective_grant, resolve_visible},
     },
@@ -42,7 +42,18 @@ impl OpenBaoDirectory {
 
 #[async_trait]
 impl Directory for OpenBaoDirectory {
+    /// `None` for a key that could not have been created, without a request.
+    ///
+    /// The key arrives from a client's `Authorization` header and becomes a KV
+    /// path segment. Unchecked, `KEY?version=1` reads a superseded version of
+    /// `KEY`'s document — a secret that has since been rotated away still
+    /// authenticates. A key that fails the creation rule does not exist, so it
+    /// is answered as one that does not exist, and a caller that hides unknown
+    /// keys behind a decoy keeps doing so.
     async fn user_by_access_key(&self, access_key: &str) -> Result<Option<UserDoc>> {
+        if validate_access_key(access_key).is_err() {
+            return Ok(None);
+        }
         self.client
             .kv2_read_opt::<UserDoc>(&self.kv_mount, &self.layout.user(access_key))
             .await
@@ -78,7 +89,15 @@ impl Directory for OpenBaoDirectory {
         // Stage 1: every index this caller could be named in, plus their
         // aliases. All independent of each other.
         let index_paths: Vec<String> = std::iter::once(self.layout.idx_access_key(access_key))
-            .chain(group_set.iter().map(|g| self.layout.idx_group(g)))
+            // Only groups a grant could name. NSS may report others, such as
+            // `DOMAIN\group`: they can hold no grant, so reading their index is a
+            // round trip for nothing, on a path the KV client would refuse.
+            .chain(
+                group_set
+                    .iter()
+                    .filter(|g| validate_group_name(g).is_ok())
+                    .map(|g| self.layout.idx_group(g)),
+            )
             // Grants addressed to the person rather than to this key.
             .chain(std::iter::once(self.layout.idx_uid_grant(user.uid)))
             .collect();
@@ -130,5 +149,42 @@ impl Directory for OpenBaoDirectory {
         // Name collisions hide the lower-priority claim instead of failing the
         // lookup; see `resolve` for the rules and the reasons.
         Ok(resolve_visible(&caller, candidates))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A directory whose server does not exist, so any request it makes fails.
+    fn unreachable() -> OpenBaoDirectory {
+        OpenBaoDirectory::new(
+            "http://127.0.0.1:1".into(),
+            "approle".into(),
+            "role".into(),
+            "secret".into(),
+            "secret".into(),
+            "s32p".into(),
+        )
+        .expect("client")
+    }
+
+    #[tokio::test]
+    async fn a_key_that_cannot_exist_is_unknown_without_a_request() {
+        let dir = unreachable();
+        for spelled in ["KEY?version=1", "KEY#x", ".hidden", "KEY/../other", ""] {
+            assert!(
+                dir.user_by_access_key(spelled)
+                    .await
+                    .expect("no request, so no error")
+                    .is_none(),
+                "{spelled:?}"
+            );
+            let resolved = dir.buckets_for_access_key(spelled).await.expect("no request");
+            assert!(resolved.views.is_empty() && resolved.shadowed.is_empty(), "{spelled:?}");
+        }
+        // The counterpart: a well-formed key does go to the server, so the
+        // `None`s above are the check and not an unreachable server.
+        assert!(dir.user_by_access_key("KEY").await.is_err());
     }
 }

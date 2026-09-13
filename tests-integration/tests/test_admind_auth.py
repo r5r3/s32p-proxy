@@ -32,7 +32,7 @@ from s32p_test.directory import OpenBaoDirectory, User, openbao_setup
 pytestmark = pytest.mark.requires_openbao
 
 ACCESS_KEY = "ADMINDTESTKEY1"
-SECRET_KEY = "admind-test-secret"  # noqa: S105 (test fixture, not a real secret)
+SECRET_KEY = "admind-test-secret"  # a test fixture, not a real secret
 MAX_BODY_BYTES = 64 * 1024
 
 
@@ -150,6 +150,52 @@ def test_an_unknown_key_is_indistinguishable_from_a_wrong_secret(admind, tls_mat
     unknown = _send(admind, cert, "GET", "/v1/nope", access_key="NOSUCHKEY999")
     wrong = _send(admind, cert, "GET", "/v1/nope", secret_key="not-the-secret")
     assert _error(unknown) == _error(wrong) == (401, {"error": "invalid_credentials"})
+
+
+def _rewrite_secret(server, prefix: str, access_key: str, secret: str) -> None:
+    """Store a new secret as a new KV version, the way every write to the
+    document does, rotation included; KV v2 keeps the old versions."""
+    url = f"{server.address}/v1/secret/data/{prefix}/users/{access_key}"
+    headers = {"X-Vault-Token": server.root_token}
+    current = requests.get(url, headers=headers, timeout=10)
+    current.raise_for_status()
+    doc = current.json()["data"]["data"]
+    doc["secret_key"] = secret
+    requests.post(url, headers=headers, json={"data": doc}, timeout=10).raise_for_status()
+
+
+def test_a_rotated_away_secret_does_not_authenticate(admind, tls_material, openbao_server):
+    """Not under the access key, and not under a spelling of it that asks the
+    directory for an older version of its document.
+
+    The access key used to reach the KV path unchecked, so signing as
+    `KEY?version=1` with the old secret read version 1 and authenticated. A key
+    that cannot exist is now answered as an unknown one — the same code, so it
+    is also no probe for which keys do exist.
+    """
+    cert, _ = tls_material
+    rotated = "ROTATEDKEY1"
+    me = pwd.getpwuid(os.getuid())
+    OpenBaoDirectory(
+        address=admind.openbao_address,
+        role_id_file=admind.role_id_file,
+        secret_id_file=admind.secret_id_file,
+        prefix=admind.openbao_prefix,
+    ).add_user(User(
+        access_key=rotated,
+        secret_key="old-secret",
+        username=me.pw_name,
+        uid=me.pw_uid,
+        gid=me.pw_gid,
+    ))
+    _rewrite_secret(openbao_server, admind.openbao_prefix, rotated, "new-secret")
+
+    current = _send(admind, cert, "GET", "/v1/nope", access_key=rotated, secret_key="new-secret")
+    assert _error(current) == (404, {"error": "not_found"})
+
+    for spelled in (rotated, f"{rotated}?version=1"):
+        r = _send(admind, cert, "GET", "/v1/nope", access_key=spelled, secret_key="old-secret")
+        assert _error(r) == (401, {"error": "invalid_credentials"}), spelled
 
 
 def _one_hour_ago():

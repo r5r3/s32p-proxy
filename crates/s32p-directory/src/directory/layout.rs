@@ -28,6 +28,15 @@ static ACCESS_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
 static GROUP_NAME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$").expect("valid group regex"));
 
+/// Whether `name` can be the principal of a group grant — and so whether an
+/// `index/group/<name>` document for it can exist at all.
+pub fn validate_group_name(name: &str) -> Result<()> {
+    if !GROUP_NAME_RE.is_match(name) {
+        bail!("invalid ACL principal group_name {name:?}: must match {}", GROUP_NAME_RE.as_str());
+    }
+    Ok(())
+}
+
 /// S3 general-purpose bucket-name rule: 3–63 chars of `[a-z0-9.-]`, beginning
 /// and ending with a letter or digit. (`{1,61}` interior + the two anchored
 /// ends = length 3–63.) Adjacent dots are rejected by a separate check in
@@ -93,14 +102,7 @@ pub fn validate_principal(p: &Principal) -> Result<()> {
         // a wildcard, and it is safe as a KV path segment. Whether it names a
         // real user is an NSS question, checked where grants are created.
         Principal::Uid { .. } => {}
-        Principal::GroupName { name } => {
-            if !GROUP_NAME_RE.is_match(name) {
-                bail!(
-                    "invalid ACL principal group_name {name:?}: must match {}",
-                    GROUP_NAME_RE.as_str()
-                );
-            }
-        }
+        Principal::GroupName { name } => validate_group_name(name)?,
     }
     Ok(())
 }

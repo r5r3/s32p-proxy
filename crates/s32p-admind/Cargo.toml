@@ -22,7 +22,7 @@ hyper-util = { workspace = true }
 ipnet = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 tokio-rustls = { workspace = true }
 # For the `Service` trait: the accept loop drives the router per connection.
 tower = { workspace = true }
@@ -35,3 +35,7 @@ s32p-support = { path = "../s32p-support" }
 
 [dev-dependencies]
 tempfile = "3"
+# A request body that never arrives, and a paused clock to time it out against
+# without waiting the timeout out.
+futures-util = "0.3"
+tokio = { workspace = true, features = ["test-util"] }

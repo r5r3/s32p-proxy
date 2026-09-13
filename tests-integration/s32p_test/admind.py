@@ -45,6 +45,8 @@ class AdmindHarness:
     allowed_source_cidrs: tuple[str, ...] = ()
     extra_config: dict | None = None
     host: str = "127.0.0.1"
+    # Descriptor limit for the process, for a test that exhausts it on purpose.
+    nofile: int | None = None
 
     def __post_init__(self) -> None:
         import socket
@@ -95,8 +97,10 @@ class AdmindHarness:
     def start(self, timeout: float = 10.0) -> None:
         self.write_config()
         log = self.log_path.open("wb")
+        # `prlimit` execs the binary in place, so `proc` is still admind itself.
+        limit = [] if self.nofile is None else ["prlimit", f"--nofile={self.nofile}", "--"]
         self.proc = subprocess.Popen(
-            [str(admind_binary()), "--config", str(self.config_path)],
+            [*limit, str(admind_binary()), "--config", str(self.config_path)],
             stdout=log,
             stderr=subprocess.STDOUT,
         )
@@ -134,8 +138,13 @@ class AdmindHarness:
             capture_output=True,
             text=True,
             timeout=timeout,
+            check=False,  # a non-zero exit is the outcome under test
         )
         return proc.returncode, proc.stdout + proc.stderr
+
+    @property
+    def running(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
 
     def log_tail(self, lines: int = 40) -> str:
         if not self.log_path.exists():

@@ -1,17 +1,17 @@
 //! The listener and the router.
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use axum::{
     Router,
     response::{IntoResponse, Response},
 };
 use http::Request;
 use hyper::body::Incoming;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use s32p_api::{ApiError, ErrorCode};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::Semaphore};
 use tokio_rustls::TlsAcceptor;
 use tower::Service;
 
@@ -19,6 +19,38 @@ use crate::{
     auth::{self, AuthState, Authenticated},
     source_filter::SourceFilter,
 };
+
+// Connection limits. Constants rather than settings, like `auth::MAX_BODY_BYTES`:
+// this service answers small requests at human rates, so each bound has one
+// sensible value, and a knob would only ever be turned the unsafe way.
+//
+// Together they are what keeps a client that merely opens connections from
+// taking the service down. `allowed_source_cidrs` does not help here: once the
+// CLI runs on login nodes, every user on the cluster is an allowed source.
+
+/// How long a connection may take to complete its TLS handshake. A connection
+/// that sends nothing would otherwise hold a descriptor for as long as its
+/// client likes.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a request head may take to arrive. hyper starts this clock whenever
+/// it waits for a head — after the handshake, and again after each response — so
+/// it bounds a trickled header and an idle keep-alive connection alike. The body
+/// has its own bound, `auth::BODY_READ_TIMEOUT`.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Connections served at once, handshakes included.
+///
+/// Below systemd's default soft descriptor limit of 1024, so a flood reaches
+/// this cap rather than the descriptor limit, and the OpenBao client and the
+/// log still get descriptors when it does. At the cap the accept loop stops
+/// accepting and the kernel's backlog holds the queue.
+const MAX_CONNECTIONS: usize = 256;
+
+/// Pause after an accept error that is not about one connection — out of
+/// descriptors, or of memory. An immediate retry would fail the same way, in a
+/// loop, writing a log line per iteration.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 
 /// The peer's real address, taken from the accepted socket and injected into
 /// every request.
@@ -101,6 +133,10 @@ async fn not_found() -> impl IntoResponse {
 /// reads only, so there is nothing a half-finished request could have committed.
 /// A mutation-carrying phase wants a drain with a deadline here, which is what
 /// the proxy's `shutdown_grace_period_secs` does.
+///
+/// Returns only on shutdown. No accept error ends the loop: an error that did
+/// would make "open enough idle connections to exhaust the descriptor limit" a
+/// way to stop the service.
 pub async fn serve(
     listener: TcpListener,
     tls: Arc<rustls::ServerConfig>,
@@ -109,14 +145,40 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<()> {
     let acceptor = TlsAcceptor::from(tls);
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut shutdown = std::pin::pin!(shutdown);
 
     loop {
-        let (stream, peer) = tokio::select! {
-            accepted = listener.accept() => accepted.context("accept")?,
-            () = &mut shutdown => {
-                tracing::info!("shutting down: no longer accepting connections");
-                return Ok(());
+        // A slot before the connection, so that at the cap nothing is accepted
+        // that could not be served.
+        let next = async {
+            let slot =
+                Arc::clone(&slots).acquire_owned().await.expect("the semaphore is never closed");
+            (slot, listener.accept().await)
+        };
+        let (slot, accepted) = tokio::select! {
+            n = next => n,
+            () = &mut shutdown => break,
+        };
+
+        let (stream, peer) = match accepted {
+            Ok(accepted) => accepted,
+            // One connection's failure, reported for that connection alone.
+            Err(e) if is_connection_error(&e) => {
+                tracing::debug!(error = %e, "a connection failed before it was accepted");
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    pause_ms = ACCEPT_ERROR_BACKOFF.as_millis(),
+                    "accept failed; pausing before the next accept"
+                );
+                drop(slot);
+                tokio::select! {
+                    () = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => continue,
+                    () = &mut shutdown => break,
+                }
             }
         };
 
@@ -132,16 +194,24 @@ pub async fn serve(
         let acceptor = acceptor.clone();
         let app = app.clone();
         tokio::spawn(async move {
-            let tls_stream = match acceptor.accept(stream).await {
-                Ok(s) => s,
-                Err(e) => {
-                    // A failed handshake is routine: a scanner, a plaintext
-                    // client, a wrong CA. Not worth more than a debug line, and
-                    // worth never being an error that stops the loop.
-                    tracing::debug!(peer = %peer, error = %e, "TLS handshake failed");
-                    return;
-                }
-            };
+            // Held for the connection's lifetime, whichever way it ends.
+            let _slot = slot;
+
+            let tls_stream =
+                match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => {
+                        // A failed handshake is routine: a scanner, a plaintext
+                        // client, a wrong CA. Not worth more than a debug line, and
+                        // worth never being an error that stops the loop.
+                        tracing::debug!(peer = %peer, error = %e, "TLS handshake failed");
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::debug!(peer = %peer, "TLS handshake timed out");
+                        return;
+                    }
+                };
 
             // `hyper::service::service_fn` over the router, per axum's own
             // low-level TLS example: it is what lets the peer address be
@@ -151,14 +221,30 @@ pub async fn serve(
                 app.clone().call(req)
             });
 
-            if let Err(e) = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
-                .serve_connection(TokioIo::new(tls_stream), service)
-                .await
-            {
+            // The header timeout needs a timer: without one hyper does not
+            // enforce it at all, whatever its documented default.
+            let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+            builder
+                .http1()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_READ_TIMEOUT);
+
+            if let Err(e) = builder.serve_connection(TokioIo::new(tls_stream), service).await {
                 tracing::debug!(peer = %peer, error = %e, "connection ended with an error");
             }
         });
     }
+
+    tracing::info!("shutting down: no longer accepting connections");
+    Ok(())
+}
+
+/// An accept error that concerns one connection — its client gave up between
+/// the kernel queueing it and this process accepting it — as opposed to one
+/// about the process, such as running out of descriptors.
+fn is_connection_error(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionRefused, ConnectionReset};
+    matches!(e.kind(), ConnectionAborted | ConnectionRefused | ConnectionReset)
 }
 
 /// `SIGTERM` or `SIGINT`. systemd sends the first; a terminal sends the second.

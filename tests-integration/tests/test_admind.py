@@ -18,14 +18,23 @@ are in `test_admind_auth.py`.
 
 from __future__ import annotations
 
+import datetime
 import http.client
 import json
+import re
+import selectors
 import socket
 import ssl
+import time
 
 import pytest
 
 from s32p_test.admind import AdmindHarness
+
+# `server::MAX_CONNECTIONS`, and the handshake, header and body timeouts, which
+# are all this value.
+MAX_CONNECTIONS = 256
+SLOW_CLIENT_TIMEOUT_SECS = 10
 
 
 @pytest.fixture
@@ -91,19 +100,22 @@ def test_the_certificate_is_the_configured_one(admind, tls_material):
     deployment that does not work (companion §8.1)."""
     cert, _ = tls_material
     ctx = ssl.create_default_context(cafile=str(cert))
-    with socket.create_connection((admind.host, admind.port), timeout=10) as raw:
-        with ctx.wrap_socket(raw, server_hostname=admind.host) as tls:
-            assert tls.version() in ("TLSv1.2", "TLSv1.3")
-            assert tls.getpeercert()  # verified, or wrap_socket would have raised
+    with (
+        socket.create_connection((admind.host, admind.port), timeout=10) as raw,
+        ctx.wrap_socket(raw, server_hostname=admind.host) as tls,
+    ):
+        assert tls.version() in ("TLSv1.2", "TLSv1.3")
+        assert tls.getpeercert()  # verified, or wrap_socket would have raised
 
 
 def test_an_untrusted_certificate_is_not_silently_accepted(admind):
     """The counterpart: verification is real. A client with the wrong trust
     store fails, rather than getting a connection it believes is verified."""
     ctx = ssl.create_default_context()  # system trust store; the harness cert is self-signed
-    with socket.create_connection((admind.host, admind.port), timeout=10) as raw:
-        with pytest.raises(ssl.SSLCertVerificationError):
-            ctx.wrap_socket(raw, server_hostname=admind.host)
+    # Connected outside `pytest.raises`, so only the handshake can satisfy it.
+    raw = socket.create_connection((admind.host, admind.port), timeout=10)
+    with raw, pytest.raises(ssl.SSLCertVerificationError):
+        ctx.wrap_socket(raw, server_hostname=admind.host)
 
 
 def test_a_plaintext_request_is_not_served(admind):
@@ -136,9 +148,11 @@ def test_a_source_outside_the_allowed_networks_gets_no_handshake(tmp_path_factor
     h.start()
     try:
         ctx = ssl.create_default_context(cafile=str(cert))
-        with socket.create_connection((h.host, h.port), timeout=10) as raw:
-            with pytest.raises((ssl.SSLError, OSError)):
-                ctx.wrap_socket(raw, server_hostname=h.host)
+        # Connected outside `pytest.raises`: a refused connection is an `OSError`
+        # too, and a listener that is not there must not pass for a filter.
+        raw = socket.create_connection((h.host, h.port), timeout=10)
+        with raw, pytest.raises((ssl.SSLError, OSError)):
+            ctx.wrap_socket(raw, server_hostname=h.host)
         assert "path=" not in h.log_tail(), f"no request should have been served: {h.log_tail()}"
     finally:
         h.stop()
@@ -161,6 +175,180 @@ def test_a_source_inside_the_allowed_networks_is_served(tmp_path_factory, tls_ma
         assert json.loads(body) == {"error": "invalid_credentials"}
     finally:
         h.stop()
+
+
+def _wait_for(condition, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.05)
+    return condition()
+
+
+def test_running_out_of_descriptors_does_not_stop_the_service(tmp_path_factory, tls_material):
+    """An accept error is survived, and the service recovers once descriptors
+    are free again.
+
+    An error from `accept` used to end the accept loop, and the process with it,
+    so opening enough idle connections was a way to stop the service — under
+    systemd, until the restart, and then again. The limit here is set low enough
+    for a test to reach; the connection cap is deliberately above it.
+    """
+    cert, key = tls_material
+    h = AdmindHarness(
+        session_dir=tmp_path_factory.mktemp("admind-nofile"), cert=cert, key=key, nofile=64
+    )
+    h.start()
+    held: list[socket.socket] = []
+    try:
+        # The kernel queues these whether or not admind can accept them — for
+        # as long as something is listening.
+        for _ in range(100):
+            try:
+                held.append(socket.create_connection((h.host, h.port), timeout=5))
+            except ConnectionRefusedError:
+                break  # nothing listens any more; reported below
+        _wait_for(lambda: "accept failed" in h.log_tail(200) or not h.running, 10)
+        assert h.running, f"admind exited when it ran out of descriptors:\n{h.log_tail()}"
+        assert "accept failed" in h.log_tail(200), (
+            f"the descriptor limit was never reached:\n{h.log_tail()}"
+        )
+
+        for s in held:
+            s.close()
+        held = []
+        status, body = _get(h, "/v1/nope", cert=str(cert))
+        assert (status, json.loads(body)) == (401, {"error": "invalid_credentials"})
+    finally:
+        for s in held:
+            s.close()
+        h.stop()
+
+
+def test_connections_beyond_the_cap_wait_for_a_slot(admind, tls_material):
+    """At `MAX_CONNECTIONS`, a further connection is not served until one ends —
+    so a flood reaches the cap rather than the descriptor limit."""
+    cert, _ = tls_material
+    held = [
+        socket.create_connection((admind.host, admind.port), timeout=5)
+        for _ in range(MAX_CONNECTIONS)
+    ]
+    try:
+        time.sleep(0.5)  # for the accept loop to take every one of them
+        ctx = ssl.create_default_context(cafile=str(cert))
+        # Connected outside `pytest.raises`: the kernel queues the connection,
+        # so only the handshake can time out here.
+        raw = socket.create_connection((admind.host, admind.port), timeout=2)
+        with raw, pytest.raises(TimeoutError):
+            ctx.wrap_socket(raw, server_hostname=admind.host)
+    finally:
+        for s in held:
+            s.close()
+
+    status, _ = _get(admind, "/v1/nope", cert=str(cert))
+    assert status == 401, "a slot should be free again once the held connections end"
+
+
+def _read_response_head(sock: ssl.SSLSocket) -> bytes:
+    """One complete response from a blocking socket; returns its head."""
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(4096)
+        assert chunk, f"connection closed mid-response: {buf!r}"
+        buf += chunk
+    head, _, rest = buf.partition(b"\r\n\r\n")
+    length = int(re.search(rb"(?i)content-length:\s*(\d+)", head).group(1))
+    while len(rest) < length:
+        chunk = sock.recv(4096)
+        assert chunk, f"connection closed mid-body: {buf!r}"
+        rest += chunk
+    return head
+
+
+def _stalled_body_request(host: str) -> bytes:
+    """The head of a request shaped well enough to get as far as reading its
+    body, declaring 100 bytes of it. The signature is wrong, which does not
+    matter: the body is read before the signature is checked."""
+    stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ")
+    auth = (
+        f"AWS4-HMAC-SHA256 Credential=ANYKEY/{stamp[:8]}/us-east-1/s3/aws4_request, "
+        f"SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={'0' * 64}"
+    )
+    return (
+        "POST /v1/nope HTTP/1.1\r\n"
+        f"Host: {host}\r\n"
+        f"Authorization: {auth}\r\n"
+        f"X-Amz-Date: {stamp}\r\n"
+        f"X-Amz-Content-SHA256: {'0' * 64}\r\n"
+        "Content-Length: 100\r\n\r\n"
+    ).encode()
+
+
+@pytest.mark.slow
+def test_a_client_that_stops_sending_is_disconnected(admind, tls_material):
+    """Every way of holding a connection without finishing a request is cut off.
+
+    Four probes, opened together and watched together, so each one's closing
+    time is its own: no handshake; half a request head; a completed request
+    followed by silence on the kept-alive connection; and a body declared and
+    never finished, which is answered `malformed_request` before the close.
+    """
+    cert, _ = tls_material
+    ctx = ssl.create_default_context(cafile=str(cert))
+
+    def tls() -> ssl.SSLSocket:
+        raw = socket.create_connection((admind.host, admind.port), timeout=30)
+        return ctx.wrap_socket(raw, server_hostname=admind.host)
+
+    started = time.monotonic()
+    probes: dict[str, socket.socket] = {}
+    probes["handshake"] = socket.create_connection((admind.host, admind.port), timeout=30)
+
+    probes["header"] = tls()
+    probes["header"].sendall(b"GET /v1/nope HTTP/1.1\r\nHost: admind\r\n")
+
+    probes["keep-alive"] = tls()
+    probes["keep-alive"].sendall(b"GET /v1/nope HTTP/1.1\r\nHost: admind\r\n\r\n")
+    assert _read_response_head(probes["keep-alive"]).startswith(b"HTTP/1.1 401")
+
+    probes["body"] = tls()
+    probes["body"].sendall(_stalled_body_request(admind.host) + b"x" * 10)
+
+    closed_at: dict[str, float] = {}
+    received: dict[str, bytes] = {name: b"" for name in probes}
+    sel = selectors.DefaultSelector()
+    for name, sock in probes.items():
+        sock.setblocking(False)
+        sel.register(sock, selectors.EVENT_READ, name)
+    try:
+        give_up = started + 2 * SLOW_CLIENT_TIMEOUT_SECS + 5
+        while len(closed_at) < len(probes) and time.monotonic() < give_up:
+            for key, _ in sel.select(timeout=0.5):
+                name = key.data
+                try:
+                    chunk = key.fileobj.recv(4096)
+                except (ssl.SSLWantReadError, BlockingIOError):
+                    continue
+                except OSError:  # a reset, or a TLS alert on close
+                    chunk = b""
+                if chunk:
+                    received[name] += chunk
+                    continue
+                closed_at[name] = time.monotonic() - started
+                sel.unregister(key.fileobj)
+    finally:
+        sel.close()
+        for sock in probes.values():
+            sock.close()
+
+    for name in probes:
+        assert name in closed_at, f"{name}: still open after {time.monotonic() - started:.0f}s"
+        assert closed_at[name] >= SLOW_CLIENT_TIMEOUT_SECS / 2, (
+            f"{name}: closed after {closed_at[name]:.1f}s, too soon to be the timeout"
+        )
+    assert received["body"].startswith(b"HTTP/1.1 400"), received["body"]
+    assert b'{"error":"malformed_request"}' in received["body"], received["body"]
 
 
 def test_a_group_readable_tls_key_is_refused(tmp_path_factory, tls_material):
