@@ -40,4 +40,8 @@ tempfile = "3"
 futures-util = "0.3"
 # A directory whose lookups never return, for the lookup cap.
 async-trait = { workspace = true }
+# Response bodies, parsed back into the contract's types.
+serde_json = { workspace = true }
+# The running user's uid and gid, for handler tests that resolve a real person.
+libc = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

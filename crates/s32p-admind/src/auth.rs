@@ -28,11 +28,12 @@
 //! an unknown key is verified against [`DECOY_SECRET`] rather than refused
 //! before the HMAC, so this process takes the same steps for both. That is not a
 //! latency guarantee: the directory lookup dominates the time, and a document
-//! that exists may take measurably longer to fetch than one that does not. And a
-//! skewed clock answers `request_expired`
-//! whether or not the key exists — the skew check does not depend on the
-//! secret, so reporting it only for real keys would turn the one actionable
-//! authentication error into an existence oracle.
+//! that exists may take measurably longer to fetch than one that does not.
+//!
+//! And a skewed clock answers `request_expired` whether or not the key exists —
+//! the skew check does not depend on the secret, so reporting it only for real
+//! keys would turn the one actionable authentication error into an existence
+//! oracle.
 //!
 //! # Replay across listeners
 //!
@@ -297,12 +298,23 @@ mod tests {
         let yaml = "version: 1\nusers:\n  - access_key: KNOWNKEY\n    secret_key: known-secret\n    \
                     username: someone\n    uid: 4242\n    gid: 4242\nbuckets: []\n";
         let dir = s32p_directory::yaml::YamlDirectory::from_str(yaml).expect("test directory");
-        crate::server::router(AuthState::new(Arc::new(dir)))
+        let dir = Arc::new(dir);
+        crate::server::router(AuthState::new(dir.clone()), crate::api::ApiState { people: dir })
     }
 
     /// A directory whose lookups never return: an OpenBao that has stopped
     /// answering.
     struct Stalled;
+
+    #[async_trait::async_trait]
+    impl s32p_directory::PersonDirectory for Stalled {
+        async fn buckets_for_uid(
+            &self,
+            _: u32,
+        ) -> anyhow::Result<Option<s32p_directory::Resolved>> {
+            std::future::pending().await
+        }
+    }
 
     #[async_trait::async_trait]
     impl Directory for Stalled {
@@ -445,8 +457,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_lookup_beyond_the_cap_is_refused_as_overloaded() {
-        let state = AuthState::new(Arc::new(Stalled));
-        let router = crate::server::router(state.clone());
+        let stalled = Arc::new(Stalled);
+        let state = AuthState::new(stalled.clone());
+        let router = crate::server::router(state.clone(), crate::api::ApiState { people: stalled });
         let request = || shaped("ANYKEY", "s3", amz_now(), Some(EMPTY_SHA256), vec![]);
 
         for _ in 0..MAX_CONCURRENT_LOOKUPS {

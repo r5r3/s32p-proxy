@@ -3,19 +3,16 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::Result;
-use axum::{
-    Router,
-    response::{IntoResponse, Response},
-};
+use axum::{Router, response::Response};
 use http::Request;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use s32p_api::{ApiError, ErrorCode};
 use tokio::{net::TcpListener, sync::Semaphore};
 use tokio_rustls::TlsAcceptor;
 use tower::Service;
 
 use crate::{
+    api::{self, ApiState},
     auth::{self, AuthState, Authenticated},
     source_filter::SourceFilter,
 };
@@ -62,12 +59,9 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 #[derive(Clone, Copy, Debug)]
 pub struct PeerAddr(pub SocketAddr);
 
-/// The routes this service serves. There are none yet: an authenticated request
-/// to any path answers the error contract's `not_found`, which is also how an
-/// unknown path is answered once there are real routes.
-pub fn router(auth_state: AuthState) -> Router {
-    Router::new()
-        .fallback(not_found)
+/// The service: [`api::routes`], behind authentication, behind the request log.
+pub fn router(auth_state: AuthState, api_state: ApiState) -> Router {
+    api::routes(api_state)
         // Over every route, the fallback included: an unauthenticated caller is
         // told it is unauthenticated, not which paths exist.
         .layer(axum::middleware::from_fn_with_state(auth_state, auth::authenticate))
@@ -118,13 +112,6 @@ async fn log_request(request: Request<axum::body::Body>, next: axum::middleware:
         "request"
     );
     response
-}
-
-/// Answers an authenticated request for anything that is not a route.
-/// `log_request` records the peer, the path and the caller.
-async fn not_found() -> impl IntoResponse {
-    let body = ApiError::new(ErrorCode::NotFound);
-    (body.http_status(), axum::Json(body))
 }
 
 /// Serve until `shutdown` resolves, then stop accepting.

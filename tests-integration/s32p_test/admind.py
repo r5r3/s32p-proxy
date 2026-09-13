@@ -7,11 +7,16 @@ no uid switching to arrange — a temp directory, a YAML file and a process.
 
 from __future__ import annotations
 
+import hashlib
 import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
+import botocore.auth  # type: ignore[import-untyped]
+import botocore.awsrequest  # type: ignore[import-untyped]
+import botocore.credentials  # type: ignore[import-untyped]
+import requests
 import yaml
 
 from .paths import admind_binary
@@ -161,3 +166,41 @@ class AdmindHarness:
             self.proc.kill()
             self.proc.wait(timeout=timeout)
         self.proc = None
+
+
+def send_signed(
+    harness: AdmindHarness,
+    cert: Path,
+    method: str,
+    path: str,
+    *,
+    access_key: str,
+    secret_key: str,
+    body: bytes = b"",
+    send: bytes | None = None,
+    service: str = "s3",
+    payload_hash: str | None = None,
+) -> requests.Response:
+    """Sign a request the way `s32p-ctl` and the web UI backend do — an S3
+    credential, service `s3`, the payload hash as a signed header (companion
+    §8.1) — and send it.
+
+    `send` replaces the body after signing, and `payload_hash` the declared
+    digest, for tests that need a request the signature does not match.
+    """
+    url = f"{harness.base_url}{path}"
+    digest = payload_hash if payload_hash is not None else hashlib.sha256(body).hexdigest()
+    req = botocore.awsrequest.AWSRequest(
+        method=method, url=url, data=body, headers={"X-Amz-Content-SHA256": digest}
+    )
+    botocore.auth.SigV4Auth(
+        botocore.credentials.Credentials(access_key, secret_key), service, "us-east-1"
+    ).add_auth(req)
+    return requests.request(
+        method,
+        url,
+        data=body if send is None else send,
+        headers=dict(req.headers.items()),
+        verify=str(cert),
+        timeout=10,
+    )

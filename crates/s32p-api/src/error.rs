@@ -51,6 +51,16 @@ pub enum ErrorCode {
     /// see it. The two are not distinguished, for the same reason
     /// [`Self::InvalidCredentials`] does not distinguish its two causes.
     NotFound,
+    /// The caller authenticated, but is not someone this service serves.
+    ///
+    /// On `POST /v1/auth/login`: the bind succeeded and `required_group` is not
+    /// met (companion §8.5). On every other route: the signing key's uid has no
+    /// passwd entry — an account removed after the key was issued (§6.1). Only
+    /// ever returned once authentication has succeeded, so it tells nothing to
+    /// anyone without the credential. The two cases call for different
+    /// sentences, and a client picks by which call answered (web UI design
+    /// §7.8).
+    NotEntitled,
     /// Something failed on the server. The response says nothing more; the
     /// details are in the service's log and audit event.
     Internal,
@@ -76,6 +86,7 @@ impl ErrorCode {
         ErrorCode::UnsignedPayload,
         ErrorCode::BodyHashMismatch,
         ErrorCode::NotFound,
+        ErrorCode::NotEntitled,
         ErrorCode::Internal,
         ErrorCode::Overloaded,
     ];
@@ -90,6 +101,7 @@ impl ErrorCode {
             ErrorCode::UnsignedPayload => "unsigned_payload",
             ErrorCode::BodyHashMismatch => "body_hash_mismatch",
             ErrorCode::NotFound => "not_found",
+            ErrorCode::NotEntitled => "not_entitled",
             ErrorCode::Internal => "internal",
             ErrorCode::Overloaded => "overloaded",
         }
@@ -109,6 +121,7 @@ impl ErrorCode {
             | ErrorCode::UnsignedPayload
             | ErrorCode::BodyHashMismatch => StatusCode::BAD_REQUEST,
             ErrorCode::NotFound => StatusCode::NOT_FOUND,
+            ErrorCode::NotEntitled => StatusCode::FORBIDDEN,
             ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             ErrorCode::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
         }
@@ -224,11 +237,12 @@ mod tests {
                 | ErrorCode::UnsignedPayload
                 | ErrorCode::BodyHashMismatch
                 | ErrorCode::NotFound
+                | ErrorCode::NotEntitled
                 | ErrorCode::Internal
                 | ErrorCode::Overloaded => {}
             }
         }
-        assert_eq!(ErrorCode::ALL.len(), 8, "a new variant belongs in ALL too");
+        assert_eq!(ErrorCode::ALL.len(), 9, "a new variant belongs in ALL too");
 
         // No duplicates, and no two variants sharing a wire form.
         let mut seen: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();

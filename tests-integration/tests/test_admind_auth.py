@@ -15,18 +15,15 @@ The properties worth testing are the ones an attacker would probe:
 from __future__ import annotations
 
 import datetime
-import hashlib
 import os
 import pwd
 import uuid
 
 import botocore.auth
-import botocore.awsrequest
-import botocore.credentials
 import pytest
 import requests
 
-from s32p_test.admind import AdmindHarness
+from s32p_test.admind import AdmindHarness, send_signed
 from s32p_test.directory import OpenBaoDirectory, User, openbao_setup
 
 pytestmark = pytest.mark.requires_openbao
@@ -91,29 +88,13 @@ def _send(
     method: str,
     path: str,
     *,
-    body: bytes = b"",
-    send: bytes | None = None,
     access_key: str = ACCESS_KEY,
     secret_key: str = SECRET_KEY,
-    service: str = "s3",
-    payload_hash: str | None = None,
+    **kwargs,
 ) -> requests.Response:
-    """Sign with botocore, then send — optionally a different body than signed."""
-    url = f"{h.base_url}{path}"
-    digest = payload_hash if payload_hash is not None else hashlib.sha256(body).hexdigest()
-    req = botocore.awsrequest.AWSRequest(
-        method=method, url=url, data=body, headers={"X-Amz-Content-SHA256": digest}
-    )
-    botocore.auth.SigV4Auth(
-        botocore.credentials.Credentials(access_key, secret_key), service, "us-east-1"
-    ).add_auth(req)
-    return requests.request(
-        method,
-        url,
-        data=body if send is None else send,
-        headers=dict(req.headers.items()),
-        verify=str(cert),
-        timeout=10,
+    """`send_signed`, signed as this module's user unless told otherwise."""
+    return send_signed(
+        h, cert, method, path, access_key=access_key, secret_key=secret_key, **kwargs
     )
 
 

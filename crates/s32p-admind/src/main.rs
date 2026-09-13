@@ -5,6 +5,7 @@
 //! on its own TLS socket (§8.1); it has no plaintext listener and no option to
 //! ask for one.
 
+mod api;
 mod auth;
 mod config;
 mod server;
@@ -16,7 +17,7 @@ use std::{path::Path, sync::Arc};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use config::AdmindConfig;
-use s32p_directory::{Directory, openbao::OpenBaoDirectory};
+use s32p_directory::openbao::OpenBaoDirectory;
 use source_filter::SourceFilter;
 
 #[derive(Parser, Debug)]
@@ -112,7 +113,12 @@ fn main() -> Result<()> {
                 "s32p-admind listening (TLS only)"
             );
 
-            let app = server::router(auth::AuthState::new(directory));
+            // One client under both traits: authentication looks keys up, the
+            // routes resolve people (companion §6.1).
+            let app = server::router(
+                auth::AuthState::new(directory.clone()),
+                api::ApiState { people: directory },
+            );
             server::serve(listener, tls, sources, app, server::shutdown_signal()).await
         })
 }
@@ -124,7 +130,7 @@ fn main() -> Result<()> {
 /// the first lookup — so an unreachable directory is reported per request as
 /// `internal`, not as a refusal to start; this service should come up and say
 /// what is wrong rather than restart-loop while OpenBao is down.
-fn open_directory(cfg: &config::OpenBaoConfig) -> Result<Arc<dyn Directory>> {
+fn open_directory(cfg: &config::OpenBaoConfig) -> Result<Arc<OpenBaoDirectory>> {
     let read = |what: &str, path: &Path| -> Result<String> {
         let value = std::fs::read_to_string(path)
             .with_context(|| format!("read {what} {}", path.display()))?
