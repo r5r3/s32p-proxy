@@ -122,6 +122,49 @@ def test_conversion_keeps_access_name_and_age(yaml_dir):
     assert "no access-key grants" in out
 
 
+def test_a_bucket_left_without_grants_is_reported(yaml_dir, tmp_path):
+    """A bucket whose only grant names a key nobody holds is written with an
+    empty ACL, which `bucket add` and `acl-set` refuse: the operator has to see
+    that, not find it later."""
+    yaml_dir.add_bucket(Bucket(
+        name="dead",
+        data_path=tmp_path / "dead",
+        grants=(Grant("ak", GHOST, "read_only"),),
+        bucket_id="kg-dead",
+    ))
+
+    _, out = yaml_dir.convert_key_grants()
+    assert "would leave kg-dead (dead) with no grants" in out, out
+    assert "kg-orphan (orphan) with no grants" not in out, "it keeps its uid grant"
+
+    rc, out = yaml_dir.convert_key_grants(write=True)
+    assert rc == 0, out
+    assert "left kg-dead (dead) with no grants" in out, out
+    assert _acl(yaml_dir, "kg-dead") == []
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes a read-only file anyway")
+def test_a_failed_write_claims_no_conversion(yaml_dir):
+    """The lines are printed once the change is saved: an operator reading
+    `converted` has to be able to rely on it."""
+    before = yaml_dir.path.read_bytes()
+    yaml_dir.path.chmod(0o400)
+    try:
+        result = subprocess.run(
+            [str(s32p_ctl_binary()), *yaml_dir._backend_args(), "convert-key-grants", "--write"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        yaml_dir.path.chmod(0o600)
+
+    assert result.returncode not in (0, 2), result.stdout
+    assert "converted" not in result.stdout, result.stdout
+    assert "removed" not in result.stdout, result.stdout
+    assert yaml_dir.path.read_bytes() == before
+
+
 def test_writing_a_grant_to_an_access_key_warns(yaml_dir):
     """Warned, not refused: directories in use hold these grants."""
     warned = yaml_dir._run(

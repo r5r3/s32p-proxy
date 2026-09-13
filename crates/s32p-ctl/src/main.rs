@@ -1194,76 +1194,87 @@ fn retired_key_grants_note(buckets: &[BucketDoc]) -> Option<String> {
     })
 }
 
-/// Every bucket holding an access-key grant: its converted ACL, and what
-/// changed.
-fn key_grant_plan<'a>(
-    users: &[UserDoc],
-    buckets: &'a [BucketDoc],
-) -> Vec<(&'a BucketDoc, Vec<AclEntry>, Vec<KeyGrantChange>)> {
-    let uid_of: std::collections::HashMap<&str, u32> =
-        users.iter().map(|u| (u.access_key.as_str(), u.uid)).collect();
-    buckets
-        .iter()
-        .filter_map(|b| {
-            let (acl, changes) = convert_access_key_grants(&b.acl, |ak| uid_of.get(ak).copied());
-            (!changes.is_empty()).then_some((b, acl, changes))
-        })
-        .collect()
+/// Each access key's uid, for [`convert_access_key_grants`].
+fn uids_by_access_key(users: &[UserDoc]) -> std::collections::HashMap<&str, u32> {
+    users.iter().map(|u| (u.access_key.as_str(), u.uid)).collect()
 }
 
-/// Print what `convert-key-grants` did or would do, one line per grant, and
+/// Each uid's access keys, for naming the keys a conversion reaches.
+fn access_keys_by_uid(users: &[UserDoc]) -> std::collections::BTreeMap<u32, Vec<&str>> {
+    let mut keys_of: std::collections::BTreeMap<u32, Vec<&str>> = Default::default();
+    for u in users {
+        keys_of.entry(u.uid).or_default().push(u.access_key.as_str());
+    }
+    keys_of
+}
+
+/// One bucket's ACL with its access-key grants converted, and what changed.
+/// `None` if the bucket holds no access-key grant.
+fn convert_bucket_key_grants(
+    uid_of: &std::collections::HashMap<&str, u32>,
+    bucket: &BucketDoc,
+) -> Option<(Vec<AclEntry>, Vec<KeyGrantChange>)> {
+    let (acl, changes) = convert_access_key_grants(&bucket.acl, |ak| uid_of.get(ak).copied());
+    (!changes.is_empty()).then_some((acl, changes))
+}
+
+/// Print what converting one bucket did or would do, one line per grant, and
 /// return how many grants that was.
 ///
 /// A conversion widens a grant from one key to all of the person's keys, so
 /// each line names the other keys it now reaches: that is the part an operator
 /// relying on one key being confined needs to see before running `--write`.
-fn print_key_grant_plan(
-    plan: &[(&BucketDoc, Vec<AclEntry>, Vec<KeyGrantChange>)],
-    users: &[UserDoc],
+///
+/// A bucket whose every grant named a key nobody holds is left with no grants —
+/// an ACL `bucket add` and `acl-set` refuse to write — so that gets a line of
+/// its own, as a decision the operator sees rather than a side effect.
+fn print_key_grant_changes(
+    bucket: &BucketDoc,
+    acl: &[AclEntry],
+    changes: &[KeyGrantChange],
+    keys_of: &std::collections::BTreeMap<u32, Vec<&str>>,
     write: bool,
 ) -> usize {
-    let mut keys_of: std::collections::BTreeMap<u32, Vec<&str>> = Default::default();
-    for u in users {
-        keys_of.entry(u.uid).or_default().push(u.access_key.as_str());
-    }
-
-    let mut grants = 0;
-    for (bucket, _, changes) in plan {
-        for change in changes {
-            grants += 1;
-            match change {
-                KeyGrantChange::Converted { access_key, uid, merged } => {
-                    let verb = if write { "converted" } else { "would convert" };
-                    let mut line = format!(
-                        "{verb} ak:{access_key} -> uid:{uid} on {} ({})",
-                        bucket.id, bucket.name
-                    );
-                    if *merged {
-                        line.push_str(", merged with that uid's existing grant");
-                    }
-                    let others: Vec<&str> = keys_of
-                        .get(uid)
-                        .into_iter()
-                        .flatten()
-                        .copied()
-                        .filter(|k| k != access_key)
-                        .collect();
-                    if !others.is_empty() {
-                        line.push_str(&format!("; now also reaches key(s) {}", others.join(", ")));
-                    }
-                    println!("{line}");
+    for change in changes {
+        match change {
+            KeyGrantChange::Converted { access_key, uid, merged } => {
+                let verb = if write { "converted" } else { "would convert" };
+                let mut line = format!(
+                    "{verb} ak:{access_key} -> uid:{uid} on {} ({})",
+                    bucket.id, bucket.name
+                );
+                if *merged {
+                    line.push_str(", merged with that uid's existing grant");
                 }
-                KeyGrantChange::Orphaned { access_key } => {
-                    let verb = if write { "removed" } else { "would remove" };
-                    println!(
-                        "{verb} ak:{access_key} on {} ({}): no user holds this key",
-                        bucket.id, bucket.name
-                    );
+                let others: Vec<&str> = keys_of
+                    .get(uid)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|k| k != access_key)
+                    .collect();
+                if !others.is_empty() {
+                    line.push_str(&format!("; now also reaches key(s) {}", others.join(", ")));
                 }
+                println!("{line}");
+            }
+            KeyGrantChange::Orphaned { access_key } => {
+                let verb = if write { "removed" } else { "would remove" };
+                println!(
+                    "{verb} ak:{access_key} on {} ({}): no user holds this key",
+                    bucket.id, bucket.name
+                );
             }
         }
     }
-    grants
+    if acl.is_empty() {
+        let verb = if write { "left" } else { "would leave" };
+        println!(
+            "{verb} {} ({}) with no grants: nobody can use it until one is added",
+            bucket.id, bucket.name
+        );
+    }
+    changes.len()
 }
 
 fn duplicate_names(buckets: &[BucketDoc]) -> Vec<(Option<u32>, String, Vec<String>)> {
@@ -1905,33 +1916,70 @@ async fn async_main() -> Result<()> {
                 Backend::Openbao => {
                     let admin = openbao_admin(&openbao).await?;
                     let users = admin.list_users().await?;
-                    let buckets = admin.list_buckets().await?;
-                    let plan = key_grant_plan(&users, &buckets);
-                    let grants = print_key_grant_plan(&plan, &users, args.write);
-                    if args.write {
-                        // Through the ordinary ACL write, which moves each bucket
+                    let uid_of = uids_by_access_key(&users);
+                    let keys_of = access_keys_by_uid(&users);
+                    let mut grants = 0;
+                    for listed in admin.list_buckets().await? {
+                        let Some((acl, changes)) = convert_bucket_key_grants(&uid_of, &listed)
+                        else {
+                            continue;
+                        };
+                        if !args.write {
+                            grants +=
+                                print_key_grant_changes(&listed, &acl, &changes, &keys_of, false);
+                            continue;
+                        }
+
+                        // Converted again from a fresh read just before the write,
+                        // not from the listing: listing a large directory takes a
+                        // while, and a grant made since would be replaced by the
+                        // listed ACL. The ACL write has no compare-and-set, so this
+                        // narrows that window; it does not close it.
+                        let Some(current) = admin.get_bucket(&listed.id).await? else {
+                            continue; // deleted since the listing
+                        };
+                        let Some((acl, changes)) = convert_bucket_key_grants(&uid_of, &current)
+                        else {
+                            continue; // converted since the listing
+                        };
+                        // Through the ordinary ACL write, which moves the bucket
                         // from the access-key index to the uid index: a converted
                         // grant left out of the index is stored and never found.
-                        for (bucket, acl, _) in &plan {
-                            admin.set_bucket_acl(&bucket.id, acl.clone()).await?;
-                        }
+                        admin.set_bucket_acl(&current.id, acl.clone()).await?;
+                        // After the write, so a failure part-way leaves no line
+                        // claiming a conversion that did not happen.
+                        grants += print_key_grant_changes(&current, &acl, &changes, &keys_of, true);
                     }
                     grants
                 }
                 Backend::Yaml => {
                     let path = require_yaml_path(&yaml_path)?;
                     let mut doc = load_yaml_or_default(&path)?;
-                    let plan = key_grant_plan(&doc.users, &doc.buckets);
-                    let grants = print_key_grant_plan(&plan, &doc.users, args.write);
-                    let updates: Vec<(String, Vec<AclEntry>)> =
-                        plan.into_iter().map(|(b, acl, _)| (b.id.clone(), acl)).collect();
-                    if args.write && !updates.is_empty() {
-                        for (bucket_id, acl) in updates {
-                            yaml_bucket_set_acl(&mut doc, &bucket_id, acl)?;
+                    let users = doc.users.clone();
+                    let uid_of = uids_by_access_key(&users);
+                    let keys_of = access_keys_by_uid(&users);
+                    let converted: Vec<(BucketDoc, Vec<AclEntry>, Vec<KeyGrantChange>)> = doc
+                        .buckets
+                        .iter()
+                        .filter_map(|b| {
+                            convert_bucket_key_grants(&uid_of, b)
+                                .map(|(acl, changes)| (b.clone(), acl, changes))
+                        })
+                        .collect();
+                    if args.write && !converted.is_empty() {
+                        for (bucket, acl, _) in &converted {
+                            yaml_bucket_set_acl(&mut doc, &bucket.id, acl.clone())?;
                         }
                         save_directory_yaml_file(path.to_str().unwrap(), &doc)?;
                     }
-                    grants
+                    // After the save, so a failed save leaves no line claiming a
+                    // change.
+                    converted
+                        .iter()
+                        .map(|(bucket, acl, changes)| {
+                            print_key_grant_changes(bucket, acl, changes, &keys_of, args.write)
+                        })
+                        .sum()
                 }
             };
 

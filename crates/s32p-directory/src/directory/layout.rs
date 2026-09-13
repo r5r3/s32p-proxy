@@ -367,8 +367,9 @@ pub fn inherit_acl_created_at(existing: &[AclEntry], new: Vec<AclEntry>) -> Vec<
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyGrantChange {
     /// The grant now names `uid`, the uid of the user the key belongs to.
-    /// `merged` when that uid already held a grant on the bucket, so the two
-    /// became one.
+    /// `merged` when the ACL already granted that uid directly, so the two
+    /// became one. Grants of two keys of one person also become one, but
+    /// neither was there before, so neither is `merged`.
     Converted { access_key: String, uid: u32, merged: bool },
     /// No user holds the key. The grant reaches nobody now — and would reach
     /// whoever is next given a key by that name, so it is dropped, not kept.
@@ -384,10 +385,11 @@ pub enum KeyGrantChange {
 ///
 /// Where the uid already holds a grant on the bucket, the two merge the way
 /// [`normalize_acl`] merges any duplicate principal — the higher access, the
-/// older `created_at` — with one addition: entries are ordered oldest first
-/// beforehand, so the `share_as` that survives is the one resolution would have
-/// picked, a named grant before an unnamed one and then the older. Keeping the
-/// oldest `created_at` is what keeps the bucket's claim on a contested name.
+/// older `created_at` — with one addition: entries are ordered the way
+/// resolution ranks the name of one caller's grants beforehand, so the
+/// `share_as` that survives is the one resolution would have picked: a named
+/// grant before an unnamed one, then the older, then the lesser name. Keeping
+/// the oldest `created_at` is what keeps the bucket's claim on a contested name.
 ///
 /// Returns the new ACL and what changed. An ACL with no access-key grant comes
 /// back normalised, with no changes.
@@ -395,7 +397,7 @@ pub fn convert_access_key_grants(
     acl: &[AclEntry],
     uid_of: impl Fn(&str) -> Option<u32>,
 ) -> (Vec<AclEntry>, Vec<KeyGrantChange>) {
-    let mut granted_uids: BTreeSet<u32> = acl
+    let granted_uids: BTreeSet<u32> = acl
         .iter()
         .filter_map(|e| match e.principal {
             Principal::Uid { uid } => Some(uid),
@@ -412,11 +414,10 @@ pub fn convert_access_key_grants(
         };
         match uid_of(access_key) {
             Some(uid) => {
-                let merged = !granted_uids.insert(uid);
                 changes.push(KeyGrantChange::Converted {
                     access_key: access_key.clone(),
                     uid,
-                    merged,
+                    merged: granted_uids.contains(&uid),
                 });
                 out.push(AclEntry { principal: Principal::Uid { uid }, ..e.clone() });
             }
@@ -424,9 +425,22 @@ pub fn convert_access_key_grants(
         }
     }
 
-    // Oldest first within a principal, so that `normalize_acl` keeping the
-    // first `share_as` it meets keeps resolution's choice. `None` is oldest.
-    out.sort_by_key(|e| (principal_key(&e.principal), e.created_at.unwrap_or(i64::MIN)));
+    // Within a principal, in the order `resolve` ranks one caller's names —
+    // named first, then oldest (`None` is oldest), then the lesser name — so
+    // that `normalize_acl` keeping the first `share_as` it meets keeps
+    // resolution's choice. Without the last component, two grants of equal age
+    // (two undated legacy grants, say) would keep whichever the ACL listed first.
+    out.sort_by(|a, b| {
+        let key = |e: &AclEntry| {
+            (
+                principal_key(&e.principal),
+                e.share_as.is_none(),
+                e.created_at.unwrap_or(i64::MIN),
+                e.share_as.clone(),
+            )
+        };
+        key(a).cmp(&key(b))
+    });
     (normalize_acl(out), changes)
 }
 
@@ -532,6 +546,79 @@ mod tests {
             );
             assert_eq!(changes.len(), 2);
         }
+    }
+
+    #[test]
+    fn a_merge_keeps_the_name_the_key_saw_between_grants_of_equal_age() {
+        // Two grants of equal age — two undated legacy grants, or two stamped in
+        // the same second — naming the bucket differently. Resolution picks the
+        // lesser name, and so must the merge, in either ACL order: otherwise
+        // converting renames the bucket for its person.
+        for age in [None, Some(7)] {
+            let key_grant = grant(
+                Principal::AccessKey { access_key: "alice".into() },
+                AccessLevel::ReadOnly,
+                age,
+                Some("zzz"),
+            );
+            let uid_grant =
+                grant(Principal::Uid { uid: 1000 }, AccessLevel::ReadOnly, age, Some("aaa"));
+
+            for acl in [
+                vec![key_grant.clone(), uid_grant.clone()],
+                vec![uid_grant.clone(), key_grant.clone()],
+            ] {
+                let before = BucketDoc {
+                    id:         "b".into(),
+                    name:       "canonical".into(),
+                    data_path:  "/b".into(),
+                    acl:        acl.clone(),
+                    owner_uid:  None,
+                    created_at: None,
+                };
+                let seen = crate::directory::resolve::effective_grant(
+                    &before,
+                    Some("alice"),
+                    1000,
+                    &std::collections::HashSet::new(),
+                )
+                .unwrap();
+
+                let (out, _) = convert_access_key_grants(&acl, owner_of);
+                assert_eq!(out.len(), 1, "{out:?}");
+                assert_eq!(out[0].share_as, seen.share_as, "age {age:?}, ACL {acl:?}");
+                assert_eq!(out[0].share_as.as_deref(), Some("aaa"));
+            }
+        }
+    }
+
+    #[test]
+    fn two_keys_of_one_person_are_not_reported_as_merged_into_a_grant_that_was_not_there() {
+        let acl = vec![
+            grant(
+                Principal::AccessKey { access_key: "alice".into() },
+                AccessLevel::ReadOnly,
+                Some(1),
+                None,
+            ),
+            grant(
+                Principal::AccessKey { access_key: "alice-ci".into() },
+                AccessLevel::ReadWrite,
+                Some(2),
+                None,
+            ),
+        ];
+        let (out, changes) = convert_access_key_grants(&acl, owner_of);
+
+        assert_eq!(out.len(), 1, "one person, one grant: {out:?}");
+        assert_eq!((out[0].access, out[0].created_at), (AccessLevel::ReadWrite, Some(1)));
+        assert_eq!(changes.len(), 2);
+        assert!(
+            changes
+                .iter()
+                .all(|c| matches!(c, KeyGrantChange::Converted { merged: false, .. })),
+            "the uid held no grant before: {changes:?}"
+        );
     }
 
     #[test]
