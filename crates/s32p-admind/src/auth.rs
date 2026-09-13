@@ -299,7 +299,7 @@ mod tests {
                     username: someone\n    uid: 4242\n    gid: 4242\nbuckets: []\n";
         let dir = s32p_directory::yaml::YamlDirectory::from_str(yaml).expect("test directory");
         let dir = Arc::new(dir);
-        crate::server::router(AuthState::new(dir.clone()), crate::api::ApiState { people: dir })
+        crate::server::router(AuthState::new(dir.clone()), crate::api::ApiState::new(dir))
     }
 
     /// A directory whose lookups never return: an OpenBao that has stopped
@@ -459,7 +459,7 @@ mod tests {
     async fn a_lookup_beyond_the_cap_is_refused_as_overloaded() {
         let stalled = Arc::new(Stalled);
         let state = AuthState::new(stalled.clone());
-        let router = crate::server::router(state.clone(), crate::api::ApiState { people: stalled });
+        let router = crate::server::router(state.clone(), crate::api::ApiState::new(stalled));
         let request = || shaped("ANYKEY", "s3", amz_now(), Some(EMPTY_SHA256), vec![]);
 
         for _ in 0..MAX_CONCURRENT_LOOKUPS {

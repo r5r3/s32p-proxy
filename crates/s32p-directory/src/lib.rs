@@ -22,7 +22,7 @@ pub use directory::{
     openbao, posix_groups, posix_users, resolve,
     resolve::{
         Caller, Candidate, Grant, NameRank, NameSource, Resolved, Shadowed, effective_grant,
-        resolve_visible,
+        resolve_in_memory, resolve_visible,
     },
     types,
     types::{AccessLevel, AclEntry, AliasDoc, BucketDoc, BucketView, Principal, UserDoc, now_unix},

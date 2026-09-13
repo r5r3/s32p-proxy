@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -12,9 +15,11 @@ use s32p_admin::{
 use s32p_directory::{
     directory::{
         layout::{KeyGrantChange, convert_access_key_grants, normalize_acl, validate_access_key},
-        posix_users::ids_for_username,
+        posix_groups::groups_for_user,
+        posix_users::{account_for_uid, ids_for_username},
+        resolve::{Caller, Resolved, resolve_in_memory},
     },
-    types::{AccessLevel, AclEntry, BucketDoc, Principal, UserDoc},
+    types::{AccessLevel, AclEntry, AliasDoc, BucketDoc, Principal, UserDoc},
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -191,9 +196,12 @@ enum Cmd {
     ///
     /// A grant to an access key reaches that one key; a grant to a uid reaches
     /// every key of the person, which is how the admin API and the web UI count
-    /// a person's buckets. Access, share name and grant age are kept, so no
-    /// bucket loses a name it holds. Converting therefore widens a grant to the
-    /// person's other keys, and the report names them.
+    /// a person's buckets. Access, share name and grant age are kept, so the key
+    /// that held a grant sees its buckets under the same names. Converting
+    /// widens a grant to the person's other keys, though, and there a converted
+    /// grant can take a name another bucket holds (it keeps its age), or a merge
+    /// can rename a bucket. The report names the keys each grant now reaches,
+    /// and every name that changes, per key and for the admin API's view.
     ///
     /// A grant to a key no user holds is removed: it reaches nobody now, and
     /// would reach whoever is next given a key by that name.
@@ -1218,8 +1226,7 @@ fn convert_bucket_key_grants(
     (!changes.is_empty()).then_some((acl, changes))
 }
 
-/// Print what converting one bucket did or would do, one line per grant, and
-/// return how many grants that was.
+/// Print what converting one bucket did or would do, one line per grant.
 ///
 /// A conversion widens a grant from one key to all of the person's keys, so
 /// each line names the other keys it now reaches: that is the part an operator
@@ -1234,7 +1241,7 @@ fn print_key_grant_changes(
     changes: &[KeyGrantChange],
     keys_of: &std::collections::BTreeMap<u32, Vec<&str>>,
     write: bool,
-) -> usize {
+) {
     for change in changes {
         match change {
             KeyGrantChange::Converted { access_key, uid, merged } => {
@@ -1274,7 +1281,230 @@ fn print_key_grant_changes(
             bucket.id, bucket.name
         );
     }
-    changes.len()
+}
+
+/// A bucket as it was converted, its new ACL, and what changed.
+type ConvertedBucket = (BucketDoc, Vec<AclEntry>, Vec<KeyGrantChange>);
+
+/// The uids converted grants now name.
+fn converted_uids(converted: &[ConvertedBucket]) -> BTreeSet<u32> {
+    converted
+        .iter()
+        .flat_map(|(_, _, changes)| changes)
+        .filter_map(|c| match c {
+            KeyGrantChange::Converted { uid, .. } => Some(*uid),
+            KeyGrantChange::Orphaned { .. } => None,
+        })
+        .collect()
+}
+
+/// The directory before and after a conversion: `listing` with each converted
+/// bucket as it was when converted, and then with its new ACL.
+fn before_and_after(
+    listing: &[BucketDoc],
+    converted: &[ConvertedBucket],
+) -> (Vec<BucketDoc>, Vec<BucketDoc>) {
+    let by_id: HashMap<&str, (&BucketDoc, &Vec<AclEntry>)> =
+        converted.iter().map(|(b, acl, _)| (b.id.as_str(), (b, acl))).collect();
+    let before: Vec<BucketDoc> = listing
+        .iter()
+        .map(|b| by_id.get(b.id.as_str()).map_or(b, |(as_converted, _)| *as_converted).clone())
+        .collect();
+    let after = before
+        .iter()
+        .map(|b| match by_id.get(b.id.as_str()) {
+            Some((_, acl)) => BucketDoc { acl: (*acl).clone(), ..b.clone() },
+            None => b.clone(),
+        })
+        .collect();
+    (before, after)
+}
+
+/// One way a person is shown their buckets: through one of their keys, as the
+/// S3 path resolves it, or the admin API's view of them — what the web UI and
+/// `s32p-ctl` show (companion §6.1).
+struct PersonView {
+    uid:        u32,
+    /// How the report names the view: `key <ACCESS_KEY>`, or `admin API`.
+    label:      String,
+    access_key: Option<String>,
+    groups:     HashSet<String>,
+    aliases:    BTreeMap<String, String>,
+}
+
+/// Every view of each of `uids`: one per key, with groups from the key's
+/// `UserDoc` as the S3 path takes them, and the admin API's, with groups from
+/// passwd — unless the uid has no passwd entry, which the admin API refuses.
+///
+/// Looked up before anything is written, so that a failed lookup stops the
+/// command rather than the report after the writes.
+fn person_views(
+    users: &[UserDoc],
+    aliases: &BTreeMap<u32, AliasDoc>,
+    uids: &BTreeSet<u32>,
+) -> Result<Vec<PersonView>> {
+    let group_set = |username: &str, gid: u32| -> Result<HashSet<String>> {
+        Ok(groups_for_user(username, gid)?.into_iter().collect())
+    };
+    let mut views = Vec::new();
+    for &uid in uids {
+        let aliases = aliases.get(&uid).map(|d| d.names.clone()).unwrap_or_default();
+        for u in users.iter().filter(|u| u.uid == uid) {
+            views.push(PersonView {
+                uid,
+                label: format!("key {}", u.access_key),
+                access_key: Some(u.access_key.clone()),
+                groups: group_set(&u.username, u.gid)?,
+                aliases: aliases.clone(),
+            });
+        }
+        if let Some(account) = account_for_uid(uid)? {
+            views.push(PersonView {
+                uid,
+                label: "admin API".to_string(),
+                access_key: None,
+                groups: group_set(&account.username, account.gid)?,
+                aliases,
+            });
+        }
+    }
+    Ok(views)
+}
+
+/// How a bucket that was shown under a name is shown after a conversion.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Shown {
+    As(String),
+    /// Hidden by a name collision; listed among the conflicts.
+    InConflicts,
+    Not,
+}
+
+/// A name one view shows differently after a conversion. Buckets a view newly
+/// reaches are not listed: the conversion's own line names the keys it reaches.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum NameChange {
+    /// `name` named bucket `from` and names bucket `to` instead. An S3 client
+    /// using the name reads and writes the other bucket.
+    Moved { name: String, from: String, to: String, from_shown: Shown },
+    /// Bucket `bucket` was shown as `from` and is shown as `to` instead.
+    Renamed { bucket: String, from: String, to: String },
+    /// Bucket `bucket`, shown as `name`, is not shown under any name.
+    Lost { bucket: String, name: String, shown: Shown },
+}
+
+/// What differs between two resolutions of one view.
+fn name_changes(before: &Resolved, after: &Resolved) -> Vec<NameChange> {
+    let names_before: BTreeMap<&str, &str> = before
+        .views
+        .iter()
+        .map(|v| (v.bucket_name.as_str(), v.bucket_id.as_str()))
+        .collect();
+    let names_after: BTreeMap<&str, &str> = after
+        .views
+        .iter()
+        .map(|v| (v.bucket_name.as_str(), v.bucket_id.as_str()))
+        .collect();
+    let shown_after = |bucket: &str| match after.views.iter().find(|v| v.bucket_id == bucket) {
+        Some(v) => Shown::As(v.bucket_name.clone()),
+        None if after.shadowed.iter().any(|s| s.bucket_id == bucket) => Shown::InConflicts,
+        None => Shown::Not,
+    };
+
+    let mut changes = Vec::new();
+    let mut explained: BTreeSet<&str> = BTreeSet::new();
+    for (&name, &from) in &names_before {
+        if let Some(&to) = names_after.get(name)
+            && to != from
+        {
+            changes.push(NameChange::Moved {
+                name:       name.to_string(),
+                from:       from.to_string(),
+                to:         to.to_string(),
+                from_shown: shown_after(from),
+            });
+            explained.insert(from);
+        }
+    }
+    for (&name, &bucket) in &names_before {
+        if explained.contains(bucket) {
+            continue;
+        }
+        match shown_after(bucket) {
+            Shown::As(now) if now == name => {}
+            Shown::As(now) => changes.push(NameChange::Renamed {
+                bucket: bucket.to_string(),
+                from:   name.to_string(),
+                to:     now,
+            }),
+            shown => changes.push(NameChange::Lost {
+                bucket: bucket.to_string(),
+                name: name.to_string(),
+                shown,
+            }),
+        }
+    }
+    changes
+}
+
+/// Every name a conversion changes, per uid, with the views that see the
+/// change: `before` and `after` resolved in memory for each view.
+///
+/// Only the converted grants' uids can be affected: a uid grant matches one
+/// person, so nobody else's view changes.
+fn conversion_name_changes(
+    views: &[PersonView],
+    before: &[BucketDoc],
+    after: &[BucketDoc],
+) -> Vec<(u32, NameChange, Vec<String>)> {
+    // The resolver logs every collision it settles, for the data path. Here the
+    // collisions are what gets reported, on stdout, and a log line each would
+    // only repeat them.
+    let _quiet = tracing::subscriber::set_default(tracing::subscriber::NoSubscriber::default());
+
+    let mut seen_by: BTreeMap<(u32, NameChange), Vec<String>> = BTreeMap::new();
+    for view in views {
+        let caller = Caller {
+            access_key: view.access_key.as_deref(),
+            uid:        view.uid,
+            aliases:    &view.aliases,
+        };
+        let was = resolve_in_memory(&caller, before, &view.groups);
+        let will_be = resolve_in_memory(&caller, after, &view.groups);
+        for change in name_changes(&was, &will_be) {
+            seen_by.entry((view.uid, change)).or_default().push(view.label.clone());
+        }
+    }
+    seen_by
+        .into_iter()
+        .map(|((uid, change), labels)| (uid, change, labels))
+        .collect()
+}
+
+/// Print [`conversion_name_changes`], one line per change.
+fn print_name_changes(changes: &[(u32, NameChange, Vec<String>)], write: bool) {
+    let tense = |would: &str, did: &str| if write { did.to_string() } else { would.to_string() };
+    let fate = |shown: &Shown| match shown {
+        Shown::As(name) => format!("{} {name:?}", tense("would be", "is now")),
+        Shown::InConflicts => format!("{} hidden as a conflict", tense("would be", "is now")),
+        Shown::Not => format!("{} no longer shown", tense("would be", "is")),
+    };
+    for (uid, change, views) in changes {
+        let line = match change {
+            NameChange::Moved { name, from, to, from_shown } => format!(
+                "{name:?} {} {to} instead of {from}, which {}",
+                tense("would name", "now names"),
+                fate(from_shown)
+            ),
+            NameChange::Renamed { bucket, from, to } => {
+                format!("{bucket} {} {to:?} instead of {from:?}", tense("would be", "is now"))
+            }
+            NameChange::Lost { bucket, name, shown } => {
+                format!("{bucket} ({name:?}) {}", fate(shown))
+            }
+        };
+        println!("uid:{uid} ({}): {line}", views.join(", "));
+    }
 }
 
 fn duplicate_names(buckets: &[BucketDoc]) -> Vec<(Option<u32>, String, Vec<String>)> {
@@ -1912,45 +2142,63 @@ async fn async_main() -> Result<()> {
         }
 
         Cmd::ConvertKeyGrants(args) => {
-            let grants = match backend {
+            let grants: usize = match backend {
                 Backend::Openbao => {
                     let admin = openbao_admin(&openbao).await?;
                     let users = admin.list_users().await?;
+                    let aliases = admin.list_aliases().await?;
                     let uid_of = uids_by_access_key(&users);
                     let keys_of = access_keys_by_uid(&users);
-                    let mut grants = 0;
-                    for listed in admin.list_buckets().await? {
-                        let Some((acl, changes)) = convert_bucket_key_grants(&uid_of, &listed)
-                        else {
-                            continue;
-                        };
-                        if !args.write {
-                            grants +=
-                                print_key_grant_changes(&listed, &acl, &changes, &keys_of, false);
-                            continue;
-                        }
+                    let listing = admin.list_buckets().await?;
+                    let planned: Vec<ConvertedBucket> = listing
+                        .iter()
+                        .filter_map(|b| {
+                            convert_bucket_key_grants(&uid_of, b)
+                                .map(|(acl, changes)| (b.clone(), acl, changes))
+                        })
+                        .collect();
+                    let views = person_views(&users, &aliases, &converted_uids(&planned))?;
 
-                        // Converted again from a fresh read just before the write,
-                        // not from the listing: listing a large directory takes a
-                        // while, and a grant made since would be replaced by the
-                        // listed ACL. The ACL write has no compare-and-set, so this
-                        // narrows that window; it does not close it.
-                        let Some(current) = admin.get_bucket(&listed.id).await? else {
-                            continue; // deleted since the listing
-                        };
-                        let Some((acl, changes)) = convert_bucket_key_grants(&uid_of, &current)
-                        else {
-                            continue; // converted since the listing
-                        };
-                        // Through the ordinary ACL write, which moves the bucket
-                        // from the access-key index to the uid index: a converted
-                        // grant left out of the index is stored and never found.
-                        admin.set_bucket_acl(&current.id, acl.clone()).await?;
-                        // After the write, so a failure part-way leaves no line
-                        // claiming a conversion that did not happen.
-                        grants += print_key_grant_changes(&current, &acl, &changes, &keys_of, true);
-                    }
-                    grants
+                    let converted = if args.write {
+                        let mut written = Vec::new();
+                        for (listed, _, _) in &planned {
+                            // Converted again from a fresh read just before the
+                            // write, not from the listing: listing a large
+                            // directory takes a while, and a grant made since would
+                            // be replaced by the listed ACL. The ACL write has no
+                            // compare-and-set, so this narrows that window; it does
+                            // not close it.
+                            let Some(current) = admin.get_bucket(&listed.id).await? else {
+                                continue; // deleted since the listing
+                            };
+                            let Some((acl, changes)) = convert_bucket_key_grants(&uid_of, &current)
+                            else {
+                                continue; // converted since the listing
+                            };
+                            // Through the ordinary ACL write, which moves the bucket
+                            // from the access-key index to the uid index: a
+                            // converted grant left out of the index is stored and
+                            // never found.
+                            admin.set_bucket_acl(&current.id, acl.clone()).await?;
+                            // After the write, so a failure part-way leaves no line
+                            // claiming a conversion that did not happen.
+                            print_key_grant_changes(&current, &acl, &changes, &keys_of, true);
+                            written.push((current, acl, changes));
+                        }
+                        written
+                    } else {
+                        for (bucket, acl, changes) in &planned {
+                            print_key_grant_changes(bucket, acl, changes, &keys_of, false);
+                        }
+                        planned
+                    };
+
+                    let (before, after) = before_and_after(&listing, &converted);
+                    print_name_changes(
+                        &conversion_name_changes(&views, &before, &after),
+                        args.write,
+                    );
+                    converted.iter().map(|(_, _, changes)| changes.len()).sum()
                 }
                 Backend::Yaml => {
                     let path = require_yaml_path(&yaml_path)?;
@@ -1958,7 +2206,7 @@ async fn async_main() -> Result<()> {
                     let users = doc.users.clone();
                     let uid_of = uids_by_access_key(&users);
                     let keys_of = access_keys_by_uid(&users);
-                    let converted: Vec<(BucketDoc, Vec<AclEntry>, Vec<KeyGrantChange>)> = doc
+                    let converted: Vec<ConvertedBucket> = doc
                         .buckets
                         .iter()
                         .filter_map(|b| {
@@ -1966,6 +2214,9 @@ async fn async_main() -> Result<()> {
                                 .map(|(acl, changes)| (b.clone(), acl, changes))
                         })
                         .collect();
+                    let views = person_views(&users, &doc.aliases, &converted_uids(&converted))?;
+                    let (before, after) = before_and_after(&doc.buckets, &converted);
+
                     if args.write && !converted.is_empty() {
                         for (bucket, acl, _) in &converted {
                             yaml_bucket_set_acl(&mut doc, &bucket.id, acl.clone())?;
@@ -1974,12 +2225,14 @@ async fn async_main() -> Result<()> {
                     }
                     // After the save, so a failed save leaves no line claiming a
                     // change.
-                    converted
-                        .iter()
-                        .map(|(bucket, acl, changes)| {
-                            print_key_grant_changes(bucket, acl, changes, &keys_of, args.write)
-                        })
-                        .sum()
+                    for (bucket, acl, changes) in &converted {
+                        print_key_grant_changes(bucket, acl, changes, &keys_of, args.write);
+                    }
+                    print_name_changes(
+                        &conversion_name_changes(&views, &before, &after),
+                        args.write,
+                    );
+                    converted.iter().map(|(_, _, changes)| changes.len()).sum()
                 }
             };
 
@@ -2095,6 +2348,144 @@ mod tests {
     use s32p_directory::posix_users::PosixIds;
 
     use super::*;
+
+    /* ------------------- names a key-grant conversion changes ------------------- */
+
+    fn bucket(id: &str, name: &str, acl: Vec<AclEntry>) -> BucketDoc {
+        BucketDoc {
+            id: id.into(),
+            name: name.into(),
+            data_path: format!("/{id}"),
+            acl,
+            owner_uid: None,
+            created_at: None,
+        }
+    }
+
+    fn grant(principal: Principal, created_at: i64, share_as: Option<&str>) -> AclEntry {
+        AclEntry {
+            principal,
+            access: AccessLevel::ReadOnly,
+            share_as: share_as.map(str::to_string),
+            created_at: Some(created_at),
+        }
+    }
+
+    fn key(access_key: &str) -> Principal {
+        Principal::AccessKey { access_key: access_key.into() }
+    }
+
+    /// `k1` and `k2` are the keys of uid 1000; with the admin API's view, the
+    /// three views of that person. No groups, no aliases.
+    fn views_of_1000() -> Vec<PersonView> {
+        let view = |label: &str, access_key: Option<&str>| PersonView {
+            uid:        1000,
+            label:      label.to_string(),
+            access_key: access_key.map(str::to_string),
+            groups:     HashSet::new(),
+            aliases:    BTreeMap::new(),
+        };
+        vec![view("key k1", Some("k1")), view("key k2", Some("k2")), view("admin API", None)]
+    }
+
+    /// `buckets` with their key grants converted, as `convert-key-grants` does.
+    fn converted(buckets: &[BucketDoc]) -> Vec<BucketDoc> {
+        let uid_of = |k: &str| k.starts_with('k').then_some(1000);
+        buckets
+            .iter()
+            .map(|b| BucketDoc { acl: convert_access_key_grants(&b.acl, uid_of).0, ..b.clone() })
+            .collect()
+    }
+
+    #[test]
+    fn a_name_an_older_converted_grant_takes_is_reported_for_the_views_that_lose_it() {
+        // `data` names `x` through the person's grant (500). Only `k1` holds the
+        // older grant (100) sharing `y` as `data`, so only `k1` sees `y` there.
+        // Converted, that grant reaches `k2` and the admin API as well.
+        let before = vec![
+            bucket("x", "data", vec![grant(Principal::Uid { uid: 1000 }, 500, None)]),
+            bucket("y", "taker", vec![grant(key("k1"), 100, Some("data"))]),
+        ];
+        assert_eq!(
+            conversion_name_changes(&views_of_1000(), &before, &converted(&before)),
+            vec![(
+                1000,
+                NameChange::Moved {
+                    name:       "data".into(),
+                    from:       "x".into(),
+                    to:         "y".into(),
+                    from_shown: Shown::InConflicts,
+                },
+                vec!["key k2".to_string(), "admin API".to_string()],
+            )]
+        );
+    }
+
+    #[test]
+    fn a_bucket_a_merge_renames_is_reported() {
+        // The person's unnamed grant shows `b` as `canonical`; `k1`'s named grant
+        // shows it as `key-name`, and a named grant outranks an unnamed one. So
+        // once they merge, `key-name` is the name for everyone.
+        let before = vec![bucket(
+            "b",
+            "canonical",
+            vec![
+                grant(Principal::Uid { uid: 1000 }, 5, None),
+                grant(key("k1"), 5, Some("key-name")),
+            ],
+        )];
+        assert_eq!(
+            conversion_name_changes(&views_of_1000(), &before, &converted(&before)),
+            vec![(
+                1000,
+                NameChange::Renamed {
+                    bucket: "b".into(),
+                    from:   "canonical".into(),
+                    to:     "key-name".into(),
+                },
+                vec!["key k2".to_string(), "admin API".to_string()],
+            )]
+        );
+    }
+
+    #[test]
+    fn a_conversion_that_only_widens_changes_no_name() {
+        let before = vec![
+            bucket("x", "data", vec![grant(Principal::Uid { uid: 1000 }, 5, None)]),
+            bucket("y", "other", vec![grant(key("k1"), 1, None)]),
+        ];
+        assert!(conversion_name_changes(&views_of_1000(), &before, &converted(&before)).is_empty());
+    }
+
+    #[test]
+    fn before_and_after_swap_in_the_converted_buckets_only() {
+        let listing = vec![
+            bucket("a", "a-name", vec![grant(key("k1"), 1, None)]),
+            bucket("b", "b-name", vec![]),
+        ];
+        // `a` as re-read before its write, with a grant made since the listing.
+        let reread = bucket(
+            "a",
+            "a-name",
+            vec![grant(key("k1"), 1, None), grant(Principal::Uid { uid: 7 }, 2, None)],
+        );
+        let new_acl = vec![grant(Principal::Uid { uid: 1000 }, 1, None)];
+        let (before, after) =
+            before_and_after(&listing, &[(reread.clone(), new_acl.clone(), vec![])]);
+
+        // Each bucket as its id and the principals of its ACL.
+        let shape = |buckets: &[BucketDoc]| -> Vec<(String, Vec<Principal>)> {
+            buckets
+                .iter()
+                .map(|b| (b.id.clone(), b.acl.iter().map(|e| e.principal.clone()).collect()))
+                .collect()
+        };
+        assert_eq!(shape(&before), shape(&[reread.clone(), listing[1].clone()]));
+        assert_eq!(
+            shape(&after),
+            shape(&[BucketDoc { acl: new_acl, ..reread }, listing[1].clone()])
+        );
+    }
 
     fn doc() -> UserDoc {
         UserDoc {

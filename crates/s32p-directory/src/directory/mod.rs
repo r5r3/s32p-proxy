@@ -3,6 +3,7 @@ use async_trait::async_trait;
 
 pub mod file;
 pub mod layout;
+mod nss;
 pub mod openbao;
 pub mod posix_groups;
 pub mod posix_users;
@@ -21,7 +22,7 @@ pub use layout::{
 };
 pub use resolve::{
     Caller, Candidate, Grant, NameRank, NameSource, Resolved, Shadowed, effective_grant,
-    resolve_visible,
+    resolve_in_memory, resolve_visible,
 };
 pub use types::{
     AccessLevel, AclEntry, AliasDoc, BucketDoc, BucketView, Principal, UserDoc, now_unix,
@@ -34,6 +35,9 @@ pub trait Directory: Send + Sync {
     /// and the ones a name collision hid from them. Both come out of one pass,
     /// so a caller that needs the conflicts — the admin API, reporting them to
     /// the user — costs no extra backend read. See `resolve`.
+    ///
+    /// The group lookup runs on tokio's blocking pool (NSS can stall), so this
+    /// must be called inside a tokio runtime.
     async fn buckets_for_access_key(&self, access_key: &str) -> Result<Resolved>;
 }
 
@@ -56,5 +60,8 @@ pub trait PersonDirectory: Send + Sync {
     /// `Ok(None)` if the uid has no passwd entry: a person who does not exist on
     /// this host is refused, not handed an empty list. `Err` if the passwd or
     /// group lookup itself failed.
+    ///
+    /// Both lookups run on tokio's blocking pool (NSS can stall), so this must be
+    /// called inside a tokio runtime.
     async fn buckets_for_uid(&self, uid: u32) -> Result<Option<Resolved>>;
 }

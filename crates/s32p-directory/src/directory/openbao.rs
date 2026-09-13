@@ -9,8 +9,7 @@ use crate::{
     directory::{
         AliasDoc, BucketDoc, Directory, PersonDirectory, UserDoc,
         layout::{DirectoryLayout, IndexDoc, validate_access_key, validate_group_name},
-        posix_groups::groups_for_user,
-        posix_users::account_for_uid,
+        nss,
         resolve::{Caller, Candidate, Resolved, effective_grant, resolve_visible},
     },
     openbao_client::{OpenBaoClient, build_openbao_http_client},
@@ -64,7 +63,8 @@ impl Directory for OpenBaoDirectory {
         let Some(user) = self.user_by_access_key(access_key).await? else {
             return Ok(Resolved::default());
         };
-        self.resolve_for(Some(access_key), user.uid, &user.username, user.gid).await
+        let groups = nss::groups_for_user(&user.username, user.gid).await?;
+        self.resolve_for(Some(access_key), user.uid, groups).await
     }
 }
 
@@ -73,10 +73,10 @@ impl PersonDirectory for OpenBaoDirectory {
     async fn buckets_for_uid(&self, uid: u32) -> Result<Option<Resolved>> {
         // Before any request: a uid the host does not know costs no directory
         // read at all.
-        let Some(account) = account_for_uid(uid)? else {
+        let Some(groups) = nss::groups_for_uid(uid).await? else {
             return Ok(None);
         };
-        self.resolve_for(None, uid, &account.username, account.gid).await.map(Some)
+        self.resolve_for(None, uid, groups).await.map(Some)
     }
 }
 
@@ -85,16 +85,14 @@ impl OpenBaoDirectory {
     /// person's when it is not. The only difference is whether the access-key
     /// index and access-key grants take part — which is what keeps the two views
     /// equal for a key no access-key grant names.
+    ///
+    /// `group_set` is the caller's group names, looked up by the caller.
     async fn resolve_for(
         &self,
         access_key: Option<&str>,
         uid: u32,
-        username: &str,
-        gid: u32,
+        group_set: HashSet<String>,
     ) -> Result<Resolved> {
-        let groups = groups_for_user(username, gid)?;
-        let group_set: HashSet<String> = groups.into_iter().collect();
-
         // Two stages, each fanned out concurrently, because a cold resolution
         // must not cost one network latency per group and per bucket.
         //

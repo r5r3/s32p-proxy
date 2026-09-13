@@ -122,6 +122,48 @@ def test_conversion_keeps_access_name_and_age(yaml_dir):
     assert "no access-key grants" in out
 
 
+def test_the_report_names_a_name_that_moves_to_another_bucket(yaml_dir, tmp_path):
+    """A converted grant keeps its age, so on a key that never held it, it can
+    take a name another bucket holds — and an S3 client of that key would then
+    read and write the other bucket under the name it has always used."""
+    yaml_dir.add_bucket(Bucket(
+        name="data",
+        data_path=tmp_path / "data",
+        grants=(Grant("uid", str(UID), "read_only"),),
+        bucket_id="kg-data",
+    ))
+    yaml_dir.add_bucket(Bucket(
+        name="taker",
+        data_path=tmp_path / "taker",
+        grants=(Grant("ak", KEY, "read_only", share_as="data"),),
+        bucket_id="kg-taker",
+    ))
+    # By hand, because `bucket add` stamps both grants in the same second: the
+    # grant to the key is the older claim on `data`.
+    doc = yaml.safe_load(yaml_dir.path.read_text())
+    ages = {"kg-data": 500, "kg-taker": 100}
+    for b in doc["buckets"]:
+        if b["id"] in ages:
+            b["acl"][0]["created_at"] = ages[b["id"]]
+    yaml_dir.path.write_text(yaml.safe_dump(doc))
+
+    # Only the second key: the first already sees `kg-taker` as `data`, and the
+    # synthetic uid has no passwd entry, so there is no admin API view.
+    rc, out = yaml_dir.convert_key_grants()
+    assert rc == 2, out
+    assert (
+        f'uid:{UID} (key {SECOND_KEY}): "data" would name kg-taker instead of kg-data, '
+        "which would be hidden as a conflict"
+    ) in out, out
+
+    rc, out = yaml_dir.convert_key_grants(write=True)
+    assert rc == 0, out
+    assert (
+        f'uid:{UID} (key {SECOND_KEY}): "data" now names kg-taker instead of kg-data, '
+        "which is now hidden as a conflict"
+    ) in out, out
+
+
 def test_a_bucket_left_without_grants_is_reported(yaml_dir, tmp_path):
     """A bucket whose only grant names a key nobody holds is written with an
     empty ACL, which `bucket add` and `acl-set` refuse: the operator has to see
@@ -210,7 +252,11 @@ def test_a_converted_grant_is_found_through_the_uid_index(
     """OpenBao finds a grant through an index, not by reading every bucket.
     The person's view reads only the uid index, so it shows a converted grant
     only if the conversion moved the bucket there — and asked with the second
-    key, which never held the grant."""
+    key, which never held the grant.
+
+    `kg-both` is also renamed for that key and for the admin API: the first
+    key's named grant merges into the person's unnamed one. The report has to
+    say so, with the views read from OpenBao and passwd."""
     cert, key = tls_material
     session = tmp_path_factory.mktemp("key-grant-conversion")
     creds = session / "openbao-creds"
@@ -248,9 +294,13 @@ def test_a_converted_grant_is_found_through_the_uid_index(
     directory.add_bucket(Bucket(
         name="both",
         data_path=session / "both",
-        grants=(Grant("uid", str(me.pw_uid), "read_only"), Grant("ak", KEY, "read_write")),
+        grants=(
+            Grant("uid", str(me.pw_uid), "read_only"),
+            Grant("ak", KEY, "read_write", share_as="key-name"),
+        ),
         bucket_id="kg-both",
     ))
+    rename = f'uid:{me.pw_uid} (key {SECOND_KEY}, admin API): kg-both {{}} "key-name" instead of "both"'
 
     h = AdmindHarness(
         session_dir=session,
@@ -272,12 +322,14 @@ def test_a_converted_grant_is_found_through_the_uid_index(
 
         rc, out = directory.convert_key_grants()
         assert rc == 2, out
+        assert rename.format("would be") in out, out
         assert seen_by_second_key() == {"kg-both": ("both", "read_only")}, "a report writes nothing"
 
         rc, out = directory.convert_key_grants(write=True)
         assert rc == 0, out
+        assert rename.format("is now") in out, out
         assert seen_by_second_key() == {
-            "kg-both": ("both", "read_write"),
+            "kg-both": ("key-name", "read_write"),
             "kg-legacy": ("legacy-name", "read_write"),
         }
     finally:

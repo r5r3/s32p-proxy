@@ -7,7 +7,10 @@
 //! signed would show the same person different buckets in the portal and in
 //! `s32p-ctl` (§6.1).
 
-use std::{cell::RefCell, collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
 use axum::{
     Extension, Json, Router,
@@ -24,7 +27,17 @@ use crate::auth::Authenticated;
 pub struct ApiState {
     /// Uncached, like authentication's directory (companion §6.2), and asked for
     /// a person's view rather than a key's.
-    pub people: Arc<dyn PersonDirectory>,
+    pub people:    Arc<dyn PersonDirectory>,
+    /// An owner's username by uid, for display: a blocking NSS lookup, which
+    /// [`owner_names`] runs off the async workers. A field so that a test can
+    /// make it hang.
+    pub usernames: fn(u32) -> Option<String>,
+}
+
+impl ApiState {
+    pub fn new(people: Arc<dyn PersonDirectory>) -> Self {
+        Self { people, usernames: |uid| username_for_uid(uid).ok().flatten() }
+    }
 }
 
 /// The routes, and what answers everything else.
@@ -47,12 +60,20 @@ async fn buckets(
     State(state): State<ApiState>,
     Extension(who): Extension<Authenticated>,
 ) -> Response {
-    match person_view(&state, &who).await {
-        Ok(resolved) => {
-            Json(BucketsResponse::from_resolved(&resolved, who.uid, usernames())).into_response()
-        }
-        Err(code) => reply(code),
-    }
+    let resolved = match person_view(&state, &who).await {
+        Ok(resolved) => resolved,
+        Err(code) => return reply(code),
+    };
+    let owners = resolved
+        .views
+        .iter()
+        .map(|v| v.owner_uid)
+        .chain(resolved.shadowed.iter().map(|s| s.owner_uid));
+    let names = owner_names(state.usernames, owners).await;
+    let response = BucketsResponse::from_resolved(&resolved, who.uid, |uid| {
+        names.get(&uid).cloned().flatten()
+    });
+    Json(response).into_response()
 }
 
 /// `GET /v1/conflicts`: the same resolution, projected (companion §6.2
@@ -61,13 +82,17 @@ async fn conflicts(
     State(state): State<ApiState>,
     Extension(who): Extension<Authenticated>,
 ) -> Response {
-    match person_view(&state, &who).await {
-        Ok(resolved) => {
-            let response = BucketsResponse::from_resolved(&resolved, who.uid, usernames());
-            Json(response.conflicts_only()).into_response()
-        }
-        Err(code) => reply(code),
-    }
+    let resolved = match person_view(&state, &who).await {
+        Ok(resolved) => resolved,
+        Err(code) => return reply(code),
+    };
+    // Only the conflicts' owners: the bucket list `from_resolved` also builds is
+    // dropped by the projection, so its owners' names are not looked up.
+    let names = owner_names(state.usernames, resolved.shadowed.iter().map(|s| s.owner_uid)).await;
+    let response = BucketsResponse::from_resolved(&resolved, who.uid, |uid| {
+        names.get(&uid).cloned().flatten()
+    });
+    Json(response.conflicts_only()).into_response()
 }
 
 async fn not_found() -> Response {
@@ -100,19 +125,30 @@ async fn person_view(state: &ApiState, who: &Authenticated) -> Result<Resolved, 
     }
 }
 
-/// Owner usernames for display, looked up once per uid per response.
+/// Owner usernames for display, one lookup per distinct uid.
+///
+/// On tokio's blocking pool: `getpwuid_r` goes through NSS, which can stall
+/// while SSSD waits on LDAP, and on an async worker the stall would hold every
+/// request queued there — other callers' authentication included.
 ///
 /// A failed lookup shows as no username rather than failing the page: the uid
 /// is the identity and the name only decoration (`s32p_api::UserRef`), and a
 /// page of shared buckets must not break because one owner's account is gone.
-fn usernames() -> impl Fn(u32) -> Option<String> {
-    let seen: RefCell<HashMap<u32, Option<String>>> = RefCell::new(HashMap::new());
-    move |uid| {
-        seen.borrow_mut()
-            .entry(uid)
-            .or_insert_with(|| username_for_uid(uid).ok().flatten())
-            .clone()
+async fn owner_names(
+    lookup: fn(u32) -> Option<String>,
+    owners: impl Iterator<Item = Option<u32>>,
+) -> HashMap<u32, Option<String>> {
+    let uids: BTreeSet<u32> = owners.flatten().collect();
+    if uids.is_empty() {
+        return HashMap::new();
     }
+    let lookups = tokio::task::spawn_blocking(move || {
+        uids.into_iter().map(|uid| (uid, lookup(uid))).collect()
+    });
+    lookups.await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "the owner name lookups failed; answering without usernames");
+        HashMap::new()
+    })
 }
 
 fn reply(code: ErrorCode) -> Response {
@@ -122,6 +158,14 @@ fn reply(code: ErrorCode) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::{
+            Condvar, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
+    };
+
     use axum::body::Body;
     use http::{Request, StatusCode};
     use s32p_api::{ConflictsResponse, UserRef};
@@ -156,17 +200,28 @@ mod tests {
         Arc::new(YamlDirectory::from_str(&yaml).expect("test directory"))
     }
 
-    /// A request as `uid`, with authentication already done.
+    /// The routes over `state`, as `uid`, with authentication already done.
+    fn app(state: ApiState, uid: u32) -> Router {
+        let who = Authenticated { access_key: "me".into(), username: "someone".into(), uid };
+        routes(state).layer(Extension(who))
+    }
+
+    fn get(path: &str) -> Request<Body> {
+        Request::builder().uri(path).body(Body::empty()).unwrap()
+    }
+
+    /// A request as `uid`.
     async fn ask(
         people: Arc<dyn PersonDirectory>,
         uid: u32,
         method: &str,
         path: &str,
     ) -> (StatusCode, Vec<u8>) {
-        let who = Authenticated { access_key: "me".into(), username: "someone".into(), uid };
-        let app = routes(ApiState { people }).layer(Extension(who));
         let request = Request::builder().method(method).uri(path).body(Body::empty()).unwrap();
-        let response = app.oneshot(request).await.expect("the router is infallible");
+        let response = app(ApiState::new(people), uid)
+            .oneshot(request)
+            .await
+            .expect("the router is infallible");
         let status = response.status();
         (status, axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap().to_vec())
     }
@@ -246,5 +301,39 @@ mod tests {
             let answer = ask(directory(), uid, method, path).await;
             assert_eq!(answer, (StatusCode::NOT_FOUND, code("not_found")), "{method} {path}");
         }
+    }
+
+    /// Set by [`stalling_lookup`] once entered; the test then releases it.
+    static ENTERED: AtomicBool = AtomicBool::new(false);
+    static RELEASE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+    /// A username lookup that hangs, as `getpwuid_r` does while SSSD waits on an
+    /// unreachable LDAP server — until released, or for two seconds.
+    fn stalling_lookup(_: u32) -> Option<String> {
+        ENTERED.store(true, Ordering::SeqCst);
+        let (lock, released) = &RELEASE;
+        let guard = lock.lock().unwrap();
+        drop(released.wait_timeout_while(guard, Duration::from_secs(2), |r| !*r).unwrap());
+        None
+    }
+
+    // `tokio::test` runs one thread: a lookup on it would stop this test too.
+    #[tokio::test]
+    async fn an_owner_name_lookup_does_not_hold_the_async_worker() {
+        let (uid, ..) = me();
+        let state = ApiState { usernames: stalling_lookup, ..ApiState::new(directory()) };
+        let pending = tokio::spawn(app(state, uid).oneshot(get(paths::BUCKETS)));
+
+        // Were the lookup on this thread, this loop could not run again until the
+        // lookup gave up — and by then the request would be answered.
+        while !ENTERED.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        assert!(!pending.is_finished(), "the lookup ran on the async worker");
+
+        *RELEASE.0.lock().unwrap() = true;
+        RELEASE.1.notify_all();
+        let response = pending.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 }

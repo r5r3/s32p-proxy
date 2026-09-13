@@ -10,8 +10,7 @@ use crate::directory::{
     BucketDoc, Directory, PersonDirectory, Principal, UserDoc,
     file::{DirectoryFileV1, parse_directory_yaml_str},
     layout::normalize_acl,
-    posix_groups::groups_for_user,
-    posix_users::account_for_uid,
+    nss,
     resolve::{Caller, Candidate, Resolved, effective_grant, resolve_visible},
 };
 
@@ -157,16 +156,14 @@ impl YamlDirectory {
     /// person's when it is not. The only difference is whether the access-key
     /// index and access-key grants take part — which is what keeps the two views
     /// equal for a key no access-key grant names.
+    ///
+    /// `group_set` is the caller's group names, looked up by the caller.
     fn resolve_for(
         &self,
         access_key: Option<&str>,
         uid: u32,
-        username: &str,
-        gid: u32,
-    ) -> Result<Resolved> {
-        let groups = groups_for_user(username, gid)?;
-        let group_set: HashSet<String> = groups.into_iter().collect();
-
+        group_set: HashSet<String>,
+    ) -> Resolved {
         let mut ids: HashSet<String> = HashSet::new();
         if let Some(v) = access_key.and_then(|ak| self.index_access_key.get(ak)) {
             ids.extend(v.iter().cloned());
@@ -195,7 +192,7 @@ impl YamlDirectory {
 
         // Name collisions hide the lower-priority claim instead of failing the
         // lookup; see `resolve` for the rules and the reasons.
-        Ok(resolve_visible(&caller, candidates))
+        resolve_visible(&caller, candidates)
     }
 }
 
@@ -209,24 +206,25 @@ impl Directory for YamlDirectory {
         let Some(user) = self.users.get(access_key) else {
             return Ok(Resolved::default());
         };
-        self.resolve_for(Some(access_key), user.uid, &user.username, user.gid)
+        let groups = nss::groups_for_user(&user.username, user.gid).await?;
+        Ok(self.resolve_for(Some(access_key), user.uid, groups))
     }
 }
 
 #[async_trait]
 impl PersonDirectory for YamlDirectory {
     async fn buckets_for_uid(&self, uid: u32) -> Result<Option<Resolved>> {
-        let Some(account) = account_for_uid(uid)? else {
+        let Some(groups) = nss::groups_for_uid(uid).await? else {
             return Ok(None);
         };
-        self.resolve_for(None, uid, &account.username, account.gid).map(Some)
+        Ok(Some(self.resolve_for(None, uid, groups)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::directory::posix_users::username_for_uid;
+    use crate::directory::{posix_groups::groups_for_user, posix_users::username_for_uid};
 
     /// A directory whose single user is the process owner, so `getgrouplist`
     /// resolves for real. `buckets` is the YAML `buckets:` list body.
@@ -292,6 +290,15 @@ mod tests {
         assert_eq!(key.views.len(), 3, "the fixture must resolve three buckets: {key:?}");
         assert_eq!(key.shadowed.len(), 1, "the fixture must include a conflict: {key:?}");
         assert_eq!(person, key);
+
+        // Resolving the whole document in memory, as `s32p-ctl` does to report
+        // what a key-grant conversion changes, reaches the same answer.
+        let me = username_for_uid(uid).unwrap().expect("own uid resolves");
+        let groups: HashSet<String> =
+            groups_for_user(&me, unsafe { libc::getgid() }).unwrap().into_iter().collect();
+        let docs: Vec<BucketDoc> = d.buckets.values().cloned().collect();
+        let caller = Caller { access_key: Some("me"), uid, aliases: &d.aliases[&uid] };
+        assert_eq!(crate::directory::resolve::resolve_in_memory(&caller, &docs, &groups), key);
     }
 
     #[tokio::test]

@@ -117,7 +117,7 @@ fn main() -> Result<()> {
             // routes resolve people (companion §6.1).
             let app = server::router(
                 auth::AuthState::new(directory.clone()),
-                api::ApiState { people: directory },
+                api::ApiState::new(directory),
             );
             server::serve(listener, tls, sources, app, server::shutdown_signal()).await
         })

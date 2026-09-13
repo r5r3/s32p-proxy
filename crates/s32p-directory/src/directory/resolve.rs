@@ -357,6 +357,28 @@ pub fn resolve_visible(caller: &Caller<'_>, candidates: Vec<Candidate>) -> Resol
     Resolved { views, shadowed }
 }
 
+/// Resolve one caller against bucket documents held in memory: every bucket
+/// their grants reach, named as [`resolve_visible`] names them.
+///
+/// The backends reach the same answer through their indices, which only narrow
+/// which documents are read — [`effective_grant`] is what decides. This is for
+/// tools that hold the whole directory and need what a caller would see before
+/// and after a change they are about to make.
+pub fn resolve_in_memory(
+    caller: &Caller<'_>,
+    buckets: &[BucketDoc],
+    group_names: &HashSet<String>,
+) -> Resolved {
+    let candidates = buckets
+        .iter()
+        .filter_map(|bucket| {
+            let grant = effective_grant(bucket, caller.access_key, caller.uid, group_names)?;
+            Some(Candidate { bucket: bucket.clone(), grant })
+        })
+        .collect();
+    resolve_visible(caller, candidates)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
