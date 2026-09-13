@@ -327,6 +327,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stale_primary_gid_is_where_the_two_views_part() {
+        // `PersonDirectory`'s caveat, pinned: the data path serves a key whose
+        // `UserDoc` carries a stale primary gid, and that key's groups come from
+        // the stale gid, the person's from passwd. Gid 0 stands in for the stale
+        // one, through a group it brings in that the runner is not otherwise in.
+        let uid = my_uid();
+        let me = username_for_uid(uid).unwrap().expect("own uid resolves");
+        let mine = groups_for_user(&me, unsafe { libc::getgid() }).unwrap();
+        let Some(stale_group) = groups_for_user(&me, 0).unwrap().into_iter().find(|g| {
+            !mine.contains(g) && crate::directory::layout::validate_group_name(g).is_ok()
+        }) else {
+            return; // the runner is already in group 0: nothing tells the views apart
+        };
+
+        let yaml = format!(
+            "version: 1\nusers:\n  - access_key: me\n    secret_key: s\n    username: {me}\n    uid: {uid}\n    gid: 0\nbuckets:\n\
+             \x20 - id: via-stale\n    name: stale\n    data_path: /s\n    acl: [{{principal: {{type: group_name, name: \"{stale_group}\"}}, access: read_only}}]\n"
+        );
+        let d = YamlDirectory::from_str(&yaml).expect("parse");
+
+        let key = d.buckets_for_access_key("me").await.unwrap();
+        let person = d.buckets_for_uid(uid).await.unwrap().expect("passwd entry");
+        assert_eq!(key.views.len(), 1, "the stale gid's group reaches the key: {key:?}");
+        assert!(person.views.is_empty(), "and not the person: {person:?}");
+    }
+
+    #[tokio::test]
     async fn a_uid_without_a_passwd_entry_has_no_view() {
         let (d, _) = dir_for_me("  []\n");
         assert!(d.buckets_for_uid(3_999_999_999).await.unwrap().is_none());

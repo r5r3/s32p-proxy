@@ -51,10 +51,17 @@ pub trait Directory: Send + Sync {
 ///
 /// It differs from [`Directory::buckets_for_access_key`] in exactly two ways. No
 /// access-key grant matches, because those belong to one key and are retired
-/// (companion §15 Q9). And the name and groups come from the host's passwd
-/// database, since a uid has no document of its own. For a key that no
-/// access-key grant names, the two views are equal, names and conflicts
-/// included.
+/// (companion §15 Q9). And groups are looked up with the username and primary
+/// gid of the uid's passwd entry, since a uid has no document of its own, where
+/// the key's view uses the ones in its `UserDoc`.
+///
+/// So for a key that no access-key grant names, the two views are equal, names
+/// and conflicts included — **when its `UserDoc` agrees with passwd**. The data
+/// path refuses a key whose username is unknown or belongs to another uid
+/// (`posix_users::check_identity`), but serves, with a warning, one whose
+/// primary gid is stale: for that key the views differ in the grants to the
+/// stale and the current primary group. So they do for a username that is a
+/// second passwd name of the same uid. `s32p-ctl user verify` reports both.
 #[async_trait]
 pub trait PersonDirectory: Send + Sync {
     /// `Ok(None)` if the uid has no passwd entry: a person who does not exist on
