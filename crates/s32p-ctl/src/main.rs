@@ -9,9 +9,11 @@ use s32p_admin::{
         render_directory_yaml_string, save_directory_yaml_file,
     },
 };
-use s32p_directory::directory::layout::{normalize_acl, validate_access_key}; // ensure layout.rs is public
 use s32p_directory::{
-    directory::posix_users::ids_for_username,
+    directory::{
+        layout::{KeyGrantChange, convert_access_key_grants, normalize_acl, validate_access_key},
+        posix_users::ids_for_username,
+    },
     types::{AccessLevel, AclEntry, BucketDoc, Principal, UserDoc},
 };
 use serde::Deserialize;
@@ -184,6 +186,22 @@ enum Cmd {
     /// is safe to run against a live directory.
     ReindexNames(ReindexNamesArgs),
 
+    /// Convert grants that name an access key into grants that name the key's
+    /// owner, by uid.
+    ///
+    /// A grant to an access key reaches that one key; a grant to a uid reaches
+    /// every key of the person, which is how the admin API and the web UI count
+    /// a person's buckets. Access, share name and grant age are kept, so no
+    /// bucket loses a name it holds. Converting therefore widens a grant to the
+    /// person's other keys, and the report names them.
+    ///
+    /// A grant to a key no user holds is removed: it reaches nobody now, and
+    /// would reach whoever is next given a key by that name.
+    ///
+    /// Reports by default and exits 2 while any access-key grant remains;
+    /// `--write` converts.
+    ConvertKeyGrants(ConvertKeyGrantsArgs),
+
     /// Export backend state to a directory.yaml.
     ExportYaml(ExportYamlArgs),
 }
@@ -238,6 +256,13 @@ struct ReindexNamesArgs {
     /// writes take and far shorter than anyone waits to reuse a name.
     #[arg(long, default_value_t = 3600)]
     min_age_secs: i64,
+}
+
+#[derive(Args, Debug)]
+struct ConvertKeyGrantsArgs {
+    /// Convert instead of only reporting.
+    #[arg(long)]
+    write: bool,
 }
 
 /* ------------------- OpenBao connection args (validated only if backend=openbao) ------------------- */
@@ -1123,6 +1148,124 @@ fn namespace_label(owner_uid: Option<u32>) -> String {
     }
 }
 
+/* ------------------- retired access-key grants ------------------- */
+
+/// Warn when a write stores a grant to an access key.
+///
+/// A warning, not a refusal: directories in use hold these grants, and until
+/// every site has converted, refusing them would break `import-yaml` of a
+/// directory that works today.
+fn warn_retired_key_grants<'a>(acl: impl IntoIterator<Item = &'a AclEntry>) {
+    let mut keys: Vec<&str> = acl
+        .into_iter()
+        .filter_map(|e| match &e.principal {
+            Principal::AccessKey { access_key } => Some(access_key.as_str()),
+            _ => None,
+        })
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    if !keys.is_empty() {
+        eprintln!(
+            "warning: grant(s) to access key(s) {}: a grant to a key reaches that key alone, and \
+             such grants are retired. Grant the person's uid instead (uid:<UID>:<ACCESS>, or \
+             `bucket share`); `convert-key-grants` converts existing ones.",
+            keys.join(", ")
+        );
+    }
+}
+
+/// How many access-key grants remain, as one line, or `None` if there are none.
+/// For the reports that are not about grants but are where an operator looks.
+fn retired_key_grants_note(buckets: &[BucketDoc]) -> Option<String> {
+    let per_bucket = |b: &BucketDoc| {
+        b.acl
+            .iter()
+            .filter(|e| matches!(e.principal, Principal::AccessKey { .. }))
+            .count()
+    };
+    let grants: usize = buckets.iter().map(per_bucket).sum();
+    let on = buckets.iter().filter(|b| per_bucket(b) > 0).count();
+    (grants > 0).then(|| {
+        format!(
+            "{grants} access-key grant(s) remain on {on} bucket(s); they are retired but still \
+             honoured, and `convert-key-grants` reports and converts them"
+        )
+    })
+}
+
+/// Every bucket holding an access-key grant: its converted ACL, and what
+/// changed.
+fn key_grant_plan<'a>(
+    users: &[UserDoc],
+    buckets: &'a [BucketDoc],
+) -> Vec<(&'a BucketDoc, Vec<AclEntry>, Vec<KeyGrantChange>)> {
+    let uid_of: std::collections::HashMap<&str, u32> =
+        users.iter().map(|u| (u.access_key.as_str(), u.uid)).collect();
+    buckets
+        .iter()
+        .filter_map(|b| {
+            let (acl, changes) = convert_access_key_grants(&b.acl, |ak| uid_of.get(ak).copied());
+            (!changes.is_empty()).then_some((b, acl, changes))
+        })
+        .collect()
+}
+
+/// Print what `convert-key-grants` did or would do, one line per grant, and
+/// return how many grants that was.
+///
+/// A conversion widens a grant from one key to all of the person's keys, so
+/// each line names the other keys it now reaches: that is the part an operator
+/// relying on one key being confined needs to see before running `--write`.
+fn print_key_grant_plan(
+    plan: &[(&BucketDoc, Vec<AclEntry>, Vec<KeyGrantChange>)],
+    users: &[UserDoc],
+    write: bool,
+) -> usize {
+    let mut keys_of: std::collections::BTreeMap<u32, Vec<&str>> = Default::default();
+    for u in users {
+        keys_of.entry(u.uid).or_default().push(u.access_key.as_str());
+    }
+
+    let mut grants = 0;
+    for (bucket, _, changes) in plan {
+        for change in changes {
+            grants += 1;
+            match change {
+                KeyGrantChange::Converted { access_key, uid, merged } => {
+                    let verb = if write { "converted" } else { "would convert" };
+                    let mut line = format!(
+                        "{verb} ak:{access_key} -> uid:{uid} on {} ({})",
+                        bucket.id, bucket.name
+                    );
+                    if *merged {
+                        line.push_str(", merged with that uid's existing grant");
+                    }
+                    let others: Vec<&str> = keys_of
+                        .get(uid)
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .filter(|k| k != access_key)
+                        .collect();
+                    if !others.is_empty() {
+                        line.push_str(&format!("; now also reaches key(s) {}", others.join(", ")));
+                    }
+                    println!("{line}");
+                }
+                KeyGrantChange::Orphaned { access_key } => {
+                    let verb = if write { "removed" } else { "would remove" };
+                    println!(
+                        "{verb} ak:{access_key} on {} ({}): no user holds this key",
+                        bucket.id, bucket.name
+                    );
+                }
+            }
+        }
+    }
+    grants
+}
+
 fn duplicate_names(buckets: &[BucketDoc]) -> Vec<(Option<u32>, String, Vec<String>)> {
     let mut by_ns: std::collections::BTreeMap<(Option<u32>, String), Vec<&BucketDoc>> =
         std::collections::BTreeMap::new();
@@ -1358,15 +1501,24 @@ async fn async_main() -> Result<()> {
             }
 
             UserCmd::Verify(args) => {
-                let users = match backend {
-                    Backend::Openbao => openbao_admin(&openbao).await?.list_users().await?,
+                let (users, buckets) = match backend {
+                    Backend::Openbao => {
+                        let admin = openbao_admin(&openbao).await?;
+                        (admin.list_users().await?, admin.list_buckets().await?)
+                    }
                     Backend::Yaml => {
                         let path = require_yaml_path(&yaml_path)?;
-                        load_yaml_or_default(&path)?.users
+                        let doc = load_yaml_or_default(&path)?;
+                        (doc.users, doc.buckets)
                     }
                 };
                 let findings = verify_user_docs(&users);
                 let code = report_verify(&findings, &args)?;
+                // On stderr, so `--json` stays one object per line; and not a
+                // problem for the exit status, since these grants still work.
+                if let Some(note) = retired_key_grants_note(&buckets) {
+                    eprintln!("{note}");
+                }
                 if code != 0 {
                     std::process::exit(code);
                 }
@@ -1384,6 +1536,7 @@ async fn async_main() -> Result<()> {
                     if acl.is_empty() {
                         return Err(anyhow!("bucket must have at least one --grant"));
                     }
+                    warn_retired_key_grants(&acl);
 
                     if let Some(id) = args.bucket_id {
                         let bucket = BucketDoc {
@@ -1412,6 +1565,7 @@ async fn async_main() -> Result<()> {
                     if acl.is_empty() {
                         return Err(anyhow!("bucket must have at least one --grant"));
                     }
+                    warn_retired_key_grants(&acl);
 
                     let id = args.bucket_id.unwrap_or_else(|| Uuid::new_v4().to_string());
                     let bucket = BucketDoc {
@@ -1470,6 +1624,7 @@ async fn async_main() -> Result<()> {
                     if acl.is_empty() {
                         return Err(anyhow!("acl-set requires at least one --grant"));
                     }
+                    warn_retired_key_grants(&acl);
                     admin.set_bucket_acl(&args.bucket_id, acl).await?;
                     println!("ok");
                 }
@@ -1483,6 +1638,7 @@ async fn async_main() -> Result<()> {
                     if acl.is_empty() {
                         return Err(anyhow!("acl-set requires at least one --grant"));
                     }
+                    warn_retired_key_grants(&acl);
                     yaml_bucket_set_acl(&mut doc, args.bucket_id.trim(), acl)?;
                     save_directory_yaml_file(path.to_str().unwrap(), &doc)?;
                     println!("ok");
@@ -1677,6 +1833,11 @@ async fn async_main() -> Result<()> {
                 let losers = ids[1..].join(", ");
                 println!("duplicate {name:?} in {ns}: {keeps} keeps the name, shadowed: {losers}");
             }
+            // Reported here because this is the directory health check operators
+            // run; not counted towards the exit status, since the grants work.
+            if let Some(note) = retired_key_grants_note(&buckets) {
+                println!("{note}");
+            }
 
             // The claim index only exists in OpenBao. A YAML directory is one
             // file, read whole at startup, and `resolve` derives the same answer
@@ -1739,8 +1900,59 @@ async fn async_main() -> Result<()> {
             }
         }
 
+        Cmd::ConvertKeyGrants(args) => {
+            let grants = match backend {
+                Backend::Openbao => {
+                    let admin = openbao_admin(&openbao).await?;
+                    let users = admin.list_users().await?;
+                    let buckets = admin.list_buckets().await?;
+                    let plan = key_grant_plan(&users, &buckets);
+                    let grants = print_key_grant_plan(&plan, &users, args.write);
+                    if args.write {
+                        // Through the ordinary ACL write, which moves each bucket
+                        // from the access-key index to the uid index: a converted
+                        // grant left out of the index is stored and never found.
+                        for (bucket, acl, _) in &plan {
+                            admin.set_bucket_acl(&bucket.id, acl.clone()).await?;
+                        }
+                    }
+                    grants
+                }
+                Backend::Yaml => {
+                    let path = require_yaml_path(&yaml_path)?;
+                    let mut doc = load_yaml_or_default(&path)?;
+                    let plan = key_grant_plan(&doc.users, &doc.buckets);
+                    let grants = print_key_grant_plan(&plan, &doc.users, args.write);
+                    let updates: Vec<(String, Vec<AclEntry>)> =
+                        plan.into_iter().map(|(b, acl, _)| (b.id.clone(), acl)).collect();
+                    if args.write && !updates.is_empty() {
+                        for (bucket_id, acl) in updates {
+                            yaml_bucket_set_acl(&mut doc, &bucket_id, acl)?;
+                        }
+                        save_directory_yaml_file(path.to_str().unwrap(), &doc)?;
+                    }
+                    grants
+                }
+            };
+
+            if grants == 0 {
+                println!("no access-key grants");
+            } else if args.write {
+                println!("{grants} access-key grant(s) converted or removed");
+            } else {
+                println!("{grants} access-key grant(s); --write converts them");
+                // Same convention as `reindex-names`: a finding is exit 2.
+                std::process::exit(2);
+            }
+        }
+
         Cmd::ImportYaml(args) => match backend {
             Backend::Openbao => {
+                let text = std::fs::read_to_string(&args.yaml)
+                    .with_context(|| format!("read {}", args.yaml.display()))?;
+                warn_retired_key_grants(
+                    parse_directory_yaml_str(&text)?.buckets.iter().flat_map(|b| &b.acl),
+                );
                 let admin = openbao_admin(&openbao).await?;
                 admin.import_yaml_file(args.yaml.to_str().unwrap(), !args.merge).await?;
                 println!("ok");
@@ -1750,6 +1962,7 @@ async fn async_main() -> Result<()> {
                 let src_text = std::fs::read_to_string(&args.yaml)
                     .with_context(|| format!("read {}", args.yaml.display()))?;
                 let imported = parse_directory_yaml_str(&src_text)?;
+                warn_retired_key_grants(imported.buckets.iter().flat_map(|b| &b.acl));
 
                 if !args.merge {
                     save_directory_yaml_file(dst.to_str().unwrap(), &imported)?;

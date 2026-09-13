@@ -218,6 +218,16 @@ class _CtlDirectory:
             raise CtlError(args, result.returncode, result.stderr)
         return result.returncode, result.stdout
 
+    def convert_key_grants(self, *, write: bool = False) -> tuple[int, str]:
+        """`(exit_code, stdout)`. Exit 2 means access-key grants remain — a
+        finding, as with `reindex_names`, so this does not raise on it."""
+        args = ["convert-key-grants"] + (["--write"] if write else [])
+        cmd = [str(s32p_ctl_binary()), *self._backend_args(), *args]
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if result.returncode not in (0, 2):
+            raise CtlError(args, result.returncode, result.stderr)
+        return result.returncode, result.stdout
+
     def rm_bucket(self, bucket_id: str) -> None:
         self._run("bucket", "rm", "--bucket-id", bucket_id)
 

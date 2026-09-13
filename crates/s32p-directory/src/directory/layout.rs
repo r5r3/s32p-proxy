@@ -363,6 +363,73 @@ pub fn inherit_acl_created_at(existing: &[AclEntry], new: Vec<AclEntry>) -> Vec<
         .collect()
 }
 
+/// What converting one bucket's access-key grants did, or would do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyGrantChange {
+    /// The grant now names `uid`, the uid of the user the key belongs to.
+    /// `merged` when that uid already held a grant on the bucket, so the two
+    /// became one.
+    Converted { access_key: String, uid: u32, merged: bool },
+    /// No user holds the key. The grant reaches nobody now — and would reach
+    /// whoever is next given a key by that name, so it is dropped, not kept.
+    Orphaned { access_key: String },
+}
+
+/// Replace every access-key grant in `acl` with a grant to the uid that key
+/// belongs to, keeping its access level, `share_as` and `created_at`.
+///
+/// Access-key grants are retired: a grant belongs to a person, and which of
+/// their keys may use it is a property of the key (companion §15 Q9). `uid_of`
+/// maps an access key to its user's uid, `None` for a key no user holds.
+///
+/// Where the uid already holds a grant on the bucket, the two merge the way
+/// [`normalize_acl`] merges any duplicate principal — the higher access, the
+/// older `created_at` — with one addition: entries are ordered oldest first
+/// beforehand, so the `share_as` that survives is the one resolution would have
+/// picked, a named grant before an unnamed one and then the older. Keeping the
+/// oldest `created_at` is what keeps the bucket's claim on a contested name.
+///
+/// Returns the new ACL and what changed. An ACL with no access-key grant comes
+/// back normalised, with no changes.
+pub fn convert_access_key_grants(
+    acl: &[AclEntry],
+    uid_of: impl Fn(&str) -> Option<u32>,
+) -> (Vec<AclEntry>, Vec<KeyGrantChange>) {
+    let mut granted_uids: BTreeSet<u32> = acl
+        .iter()
+        .filter_map(|e| match e.principal {
+            Principal::Uid { uid } => Some(uid),
+            _ => None,
+        })
+        .collect();
+
+    let mut changes = Vec::new();
+    let mut out = Vec::with_capacity(acl.len());
+    for e in acl {
+        let Principal::AccessKey { access_key } = &e.principal else {
+            out.push(e.clone());
+            continue;
+        };
+        match uid_of(access_key) {
+            Some(uid) => {
+                let merged = !granted_uids.insert(uid);
+                changes.push(KeyGrantChange::Converted {
+                    access_key: access_key.clone(),
+                    uid,
+                    merged,
+                });
+                out.push(AclEntry { principal: Principal::Uid { uid }, ..e.clone() });
+            }
+            None => changes.push(KeyGrantChange::Orphaned { access_key: access_key.clone() }),
+        }
+    }
+
+    // Oldest first within a principal, so that `normalize_acl` keeping the
+    // first `share_as` it meets keeps resolution's choice. `None` is oldest.
+    out.sort_by_key(|e| (principal_key(&e.principal), e.created_at.unwrap_or(i64::MIN)));
+    (normalize_acl(out), changes)
+}
+
 /// `None` is older than any `Some`.
 fn oldest(a: Option<i64>, b: Option<i64>) -> Option<i64> {
     match (a, b) {
@@ -375,6 +442,129 @@ fn oldest(a: Option<i64>, b: Option<i64>) -> Option<i64> {
 mod tests {
     use super::*;
     use crate::directory::types::AccessLevel;
+
+    /* ------------------------- key grant conversion ------------------------- */
+
+    fn grant(
+        principal: Principal,
+        access: AccessLevel,
+        created_at: Option<i64>,
+        share_as: Option<&str>,
+    ) -> AclEntry {
+        AclEntry { principal, access, share_as: share_as.map(str::to_string), created_at }
+    }
+
+    /// `alice` and `alice-ci` are one person; nobody holds any other key.
+    fn owner_of(access_key: &str) -> Option<u32> {
+        match access_key {
+            "alice" | "alice-ci" => Some(1000),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_key_grant_becomes_a_uid_grant_with_the_same_access_name_and_age() {
+        let team = Principal::GroupName { name: "team".into() };
+        let acl = vec![
+            grant(
+                Principal::AccessKey { access_key: "alice".into() },
+                AccessLevel::ReadWrite,
+                Some(7),
+                Some("shared-name"),
+            ),
+            grant(team.clone(), AccessLevel::ReadOnly, Some(1), None),
+        ];
+        let (out, changes) = convert_access_key_grants(&acl, owner_of);
+
+        assert_eq!(
+            changes,
+            vec![KeyGrantChange::Converted {
+                access_key: "alice".into(),
+                uid:        1000,
+                merged:     false,
+            }]
+        );
+        assert_eq!(out.len(), 2);
+        let g = out.iter().find(|e| e.principal == Principal::Uid { uid: 1000 }).unwrap();
+        assert_eq!(
+            (g.access, g.created_at, g.share_as.as_deref()),
+            (AccessLevel::ReadWrite, Some(7), Some("shared-name"))
+        );
+        assert!(out.iter().any(|e| e.principal == team), "other grants are left alone");
+    }
+
+    #[test]
+    fn key_grants_merge_into_the_persons_grant_as_resolution_would_name_it() {
+        // The person already holds a newer, unnamed, read-only uid grant; two of
+        // their keys hold named grants of different ages. The merged grant takes
+        // the higher access, the oldest age, and the older *named* share — in
+        // whatever order the ACL lists them.
+        let uid = grant(Principal::Uid { uid: 1000 }, AccessLevel::ReadOnly, Some(500), None);
+        let older = grant(
+            Principal::AccessKey { access_key: "alice".into() },
+            AccessLevel::ReadWrite,
+            Some(100),
+            Some("older-name"),
+        );
+        let newer = grant(
+            Principal::AccessKey { access_key: "alice-ci".into() },
+            AccessLevel::ReadOnly,
+            Some(300),
+            Some("newer-name"),
+        );
+
+        for acl in [
+            vec![uid.clone(), older.clone(), newer.clone()],
+            vec![newer.clone(), uid.clone(), older.clone()],
+        ] {
+            let (out, changes) = convert_access_key_grants(&acl, owner_of);
+            assert_eq!(out.len(), 1, "{out:?}");
+            let g = &out[0];
+            assert_eq!(g.principal, Principal::Uid { uid: 1000 });
+            assert_eq!(
+                (g.access, g.created_at, g.share_as.as_deref()),
+                (AccessLevel::ReadWrite, Some(100), Some("older-name"))
+            );
+            assert!(
+                changes
+                    .iter()
+                    .all(|c| matches!(c, KeyGrantChange::Converted { merged: true, .. }))
+            );
+            assert_eq!(changes.len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_grant_to_a_key_nobody_holds_is_dropped() {
+        let acl = vec![
+            grant(
+                Principal::AccessKey { access_key: "ghost".into() },
+                AccessLevel::ReadWrite,
+                None,
+                None,
+            ),
+            grant(Principal::Uid { uid: 2000 }, AccessLevel::ReadOnly, None, None),
+        ];
+        let (out, changes) = convert_access_key_grants(&acl, owner_of);
+        assert_eq!(changes, vec![KeyGrantChange::Orphaned { access_key: "ghost".into() }]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].principal, Principal::Uid { uid: 2000 });
+    }
+
+    #[test]
+    fn an_acl_without_key_grants_is_unchanged() {
+        let acl = vec![
+            grant(Principal::Uid { uid: 2000 }, AccessLevel::ReadOnly, Some(3), Some("n-a")),
+            grant(Principal::GroupName { name: "team".into() }, AccessLevel::ReadWrite, None, None),
+        ];
+        let (out, changes) = convert_access_key_grants(&acl, owner_of);
+        assert!(changes.is_empty());
+        let key = |e: &AclEntry| principal_key(&e.principal);
+        assert_eq!(
+            out.iter().map(key).collect::<Vec<_>>(),
+            normalize_acl(acl).iter().map(key).collect::<Vec<_>>()
+        );
+    }
 
     fn ak(s: &str) -> Principal {
         Principal::AccessKey { access_key: s.to_string() }
