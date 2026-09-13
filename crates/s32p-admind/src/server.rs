@@ -129,9 +129,11 @@ async fn not_found() -> impl IntoResponse {
 
 /// Serve until `shutdown` resolves, then stop accepting.
 ///
-/// In-flight connections are left to finish on their own: this phase serves
-/// reads only, so there is nothing a half-finished request could have committed.
-/// A mutation-carrying phase wants a drain with a deadline here, which is what
+/// In-flight connections are **not** drained. Returning ends `block_on` in
+/// `main`, and dropping the runtime cancels every connection task at its next
+/// await, so a request half-way through is cut off. Acceptable while this
+/// service serves reads only — a cancelled read leaves nothing half-written — but
+/// a mutation-carrying phase needs a drain with a deadline here, which is what
 /// the proxy's `shutdown_grace_period_secs` does.
 ///
 /// Returns only on shutdown. No accept error ends the loop: an error that did

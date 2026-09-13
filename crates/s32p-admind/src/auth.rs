@@ -23,13 +23,35 @@
 //!
 //! # What an unauthenticated caller can learn
 //!
-//! Nothing about which access keys exist. An unknown key and a wrong secret
-//! answer the same code ([`ErrorCode::InvalidCredentials`]) *and cost the same
-//! work*: an unknown key is verified against [`DECOY_SECRET`] rather than
-//! refused before the HMAC. And a skewed clock answers `request_expired`
+//! From the response, nothing about which access keys exist. An unknown key and
+//! a wrong secret answer the same code ([`ErrorCode::InvalidCredentials`]), and
+//! an unknown key is verified against [`DECOY_SECRET`] rather than refused
+//! before the HMAC, so this process takes the same steps for both. That is not a
+//! latency guarantee: the directory lookup dominates the time, and a document
+//! that exists may take measurably longer to fetch than one that does not. And a
+//! skewed clock answers `request_expired`
 //! whether or not the key exists — the skew check does not depend on the
 //! secret, so reporting it only for real keys would turn the one actionable
 //! authentication error into an existence oracle.
+//!
+//! # Replay across listeners
+//!
+//! `Host` is not checked, and the proxy's S3 listener accepts the same
+//! credentials under the same service name, so a header-signed request is valid
+//! on both for the length of the skew window. What keeps that from mattering
+//! today is worth knowing before any of it changes:
+//!
+//! - A replay needs the signed request itself, which TLS on both listeners keeps
+//!   between the client and the endpoint it chose.
+//! - The paths overlap only partly. Every route here is under `/v1/`; with
+//!   path-style S3 addressing that is a bucket named `v1`, which cannot exist
+//!   (bucket names are 3–63 characters). With **virtual-hosted** addressing they
+//!   do overlap: an object key starting `v1/` produces exactly such a path, and
+//!   the proxy reads a request carrying this service's `Host` as addressing a
+//!   bucket whenever that hostname ends in one of its `virtual_hosted_suffixes`.
+//!
+//! Pinning `Host` to this service's configured name closes both directions, and
+//! is required before the first endpoint that mutates (companion §8.1).
 
 use std::{sync::Arc, time::Duration};
 
@@ -95,9 +117,10 @@ pub const LOOKUP_WAIT: Duration = Duration::from_secs(2);
 const SIGV4_SERVICE: &str = "s3";
 
 /// Verified against when the access key does not exist, so that an unknown key
-/// costs what a wrong secret costs. Without it "no such key" returns before the
-/// HMAC work and "wrong secret" after it, and the latency difference tells
-/// anyone who can reach this socket which keys exist.
+/// takes the same steps here as a wrong secret. Without it "no such key" would
+/// return before the HMAC and "wrong secret" after it — a difference in this
+/// process's own work. It does not equalise latency, which is dominated by the
+/// directory lookup before it.
 const DECOY_SECRET: &str = "s32p-admind-decoy-secret-not-a-credential";
 
 /// Who is asking. Inserted into the request for handlers, and into the response

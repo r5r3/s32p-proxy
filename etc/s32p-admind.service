@@ -40,7 +40,8 @@ LimitCORE=0
 Restart=on-failure
 RestartSec=5s
 
-# SIGTERM stops the accept loop; in-flight requests finish on their own.
+# SIGTERM stops the accept loop and the process exits; in-flight requests are
+# cut off rather than drained (reads only for now, so nothing is half-written).
 TimeoutStopSec=30s
 
 [Install]
