@@ -28,6 +28,7 @@ from s32p_test.clients import S3Client, discover
 from s32p_test.clients.base import Endpoint
 from s32p_test.clients.capabilities import Capability
 from s32p_test.directory import Bucket, Grant, User
+from s32p_test.openbao import OpenBaoServer
 from s32p_test.proxy import ProxyHarness
 
 
@@ -722,6 +723,30 @@ def acl_bucket(proxy_harness):
         _wipe_bucket_contents(data_dir)
         return name, BackendFs(root=data_dir)
     return lease
+
+
+# ------------------------------------------------------------------- OpenBao
+#
+# Session-scoped and shared: the OpenBao backend tests and the `s32p-admind`
+# authentication tests both need a directory, and a dev server per module would
+# only add startup time. Each consumer isolates itself with its own KV prefix.
+
+
+@pytest.fixture(scope="session")
+def openbao_server(tmp_path_factory):
+    bao = shutil.which(os.environ.get("S32P_BAO_BIN", "bao"))
+    if bao is None:
+        pytest.skip(
+            "openbao backend tests need the `bao` binary on PATH "
+            "(set S32P_BAO_BIN to override); none found"
+        )
+    work = tmp_path_factory.mktemp("openbao")
+    srv = OpenBaoServer(bao_bin=bao, work_dir=work)
+    srv.start()
+    try:
+        yield srv
+    finally:
+        srv.stop()
 
 
 # ------------------------------------------------------------------- TLS harness

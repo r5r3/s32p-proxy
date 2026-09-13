@@ -15,6 +15,11 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tower::Service;
 
+use crate::{
+    auth::{self, AuthState, Authenticated},
+    source_filter::SourceFilter,
+};
+
 /// The peer's real address, taken from the accepted socket and injected into
 /// every request.
 ///
@@ -25,14 +30,22 @@ use tower::Service;
 #[derive(Clone, Copy, Debug)]
 pub struct PeerAddr(pub SocketAddr);
 
-/// The routes this service serves. Phase 2 has no surface yet — everything
-/// answers the error contract's `not_found`, which is also how an unknown path
-/// is answered once there are real routes.
-pub fn router() -> Router {
-    Router::new().fallback(not_found).layer(axum::middleware::from_fn(log_request))
+/// The routes this service serves. There are none yet: an authenticated request
+/// to any path answers the error contract's `not_found`, which is also how an
+/// unknown path is answered once there are real routes.
+pub fn router(auth_state: AuthState) -> Router {
+    Router::new()
+        .fallback(not_found)
+        // Over every route, the fallback included: an unauthenticated caller is
+        // told it is unauthenticated, not which paths exist.
+        .layer(axum::middleware::from_fn_with_state(auth_state, auth::authenticate))
+        // Outermost, so the line is written for every request — including the
+        // ones authentication refuses, which are the ones worth tracing.
+        .layer(axum::middleware::from_fn(log_request))
 }
 
-/// One line per request, carrying the peer address.
+/// One line per request, carrying the peer address and, once authentication has
+/// succeeded, who the caller is.
 ///
 /// At `info`, unlike the proxy's per-request logging: this service answers a
 /// handful of requests a minute from a web UI backend and a CLI, so a request
@@ -41,11 +54,10 @@ pub fn router() -> Router {
 /// is the accepted socket's address and never a client-supplied header.
 ///
 /// This is **not** the audit trail. Companion §8.3 requires a structured event
-/// per mutation naming the actor's uid and access key; this line predates
-/// authentication in the request's lifetime and cannot name either. The two are
-/// complementary: this one records every request including the ones that never
-/// authenticated, which is exactly what a rejected source or a bad signature
-/// leaves behind.
+/// per mutation, written when the mutation happens; this line is written for
+/// every request, including the ones that never authenticated — which is
+/// exactly what a bad signature leaves behind. `uid` and `access_key` are `-`
+/// for those.
 async fn log_request(request: Request<axum::body::Body>, next: axum::middleware::Next) -> Response {
     let peer = request.extensions().get::<PeerAddr>().map(|p| p.0);
     let method = request.method().clone();
@@ -58,19 +70,26 @@ async fn log_request(request: Request<axum::body::Body>, next: axum::middleware:
     // and an operator greps this line for a bare address. A missing peer means
     // the accept loop did not set one, which is worth seeing rather than hiding.
     let peer = peer.map(|p| p.to_string()).unwrap_or_else(|| "unknown".to_string());
+    let who = response.extensions().get::<Authenticated>();
+    let uid = who.map_or_else(|| "-".to_string(), |w| w.uid.to_string());
+    let access_key = who.map_or_else(|| "-".to_string(), |w| w.access_key.clone());
+    let user = who.map_or_else(|| "-".to_string(), |w| w.username.clone());
     tracing::info!(
         peer = %peer,
         method = %method,
         path = %path,
         status = response.status().as_u16(),
+        uid = %uid,
+        access_key = %access_key,
+        user = %user,
         duration_ms = started.elapsed().as_millis(),
         "request"
     );
     response
 }
 
-/// Answers anything that is not a route. `log_request` has already recorded the
-/// peer and the path, so there is nothing to add here.
+/// Answers an authenticated request for anything that is not a route.
+/// `log_request` records the peer, the path and the caller.
 async fn not_found() -> impl IntoResponse {
     let body = ApiError::new(ErrorCode::NotFound);
     (body.http_status(), axum::Json(body))
@@ -85,6 +104,7 @@ async fn not_found() -> impl IntoResponse {
 pub async fn serve(
     listener: TcpListener,
     tls: Arc<rustls::ServerConfig>,
+    sources: SourceFilter,
     app: Router,
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<()> {
@@ -99,6 +119,15 @@ pub async fn serve(
                 return Ok(());
             }
         };
+
+        // Before the handshake: see `source_filter`. At `debug`, because there is
+        // no request to log and a refused source that could make this service
+        // write a line per connection would have a log-flooding lever.
+        if !sources.allows(peer.ip()) {
+            tracing::debug!(peer = %peer, "connection refused by allowed_source_cidrs");
+            drop(stream);
+            continue;
+        }
 
         let acceptor = acceptor.clone();
         let app = app.clone();
@@ -156,30 +185,4 @@ pub async fn shutdown_signal() {
         _ = int.recv() => "SIGINT",
     };
     tracing::info!(signal = which, "shutdown requested");
-}
-
-#[cfg(test)]
-mod tests {
-    use tower::ServiceExt;
-
-    use super::*;
-
-    #[tokio::test]
-    async fn an_unknown_path_answers_the_error_contract() {
-        // Not an invented health route: the fallback *is* the answer to an
-        // unknown path once there are real routes, so testing it now tests
-        // something that stays. What it pins is that the body is the shared
-        // `ApiError` envelope rather than axum's own empty 404.
-        let mut request = Request::builder().uri("/nope").body(axum::body::Body::empty()).unwrap();
-        // What `serve` attaches per connection.
-        request
-            .extensions_mut()
-            .insert(PeerAddr("10.0.0.7:40000".parse::<SocketAddr>().unwrap()));
-
-        let response = router().oneshot(request).await.expect("the router is infallible");
-
-        assert_eq!(response.status(), http::StatusCode::NOT_FOUND);
-        let body = axum::body::to_bytes(response.into_body(), 256).await.unwrap();
-        assert_eq!(&body[..], br#"{"error":"not_found"}"#);
-    }
 }

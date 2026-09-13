@@ -7,11 +7,8 @@ no uid switching to arrange — a temp directory, a YAML file and a process.
 
 from __future__ import annotations
 
-import socket
-import ssl
 import subprocess
 import time
-from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,44 +16,19 @@ import yaml
 
 from .paths import admind_binary
 
-
-def _alloc_port(host: str = "127.0.0.1") -> int:
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
-        s.bind((host, 0))
-        return s.getsockname()[1]
-
-
-def _tls_port_open(host: str, port: int, timeout: float = 0.25) -> bool:
-    """Liveness probe that completes a handshake.
-
-    A bare TCP connect against a TLS listener is accepted and then hits EOF
-    mid-handshake, which the server logs — noise that reads like a fault in
-    every failed test's log tail.
-    """
-    try:
-        with closing(socket.create_connection((host, port), timeout=timeout)) as raw:
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-            tls = ctx.wrap_socket(raw, server_hostname=host)
-            try:
-                tls.unwrap()
-            except OSError:
-                pass
-            finally:
-                tls.close()
-        return True
-    except OSError:
-        return False
+# Written after the socket is bound, so seeing it means the port accepts.
+# Readiness is read from the log rather than probed with a connection because a
+# source filter may, correctly, refuse the probe.
+READY_MARKER = "s32p-admind listening"
 
 
 class AdmindStartupFailed(RuntimeError):
-    """`admind` exited before it was listening. Carries its stderr."""
+    """`admind` exited before it was listening. Carries its log."""
 
-    def __init__(self, rc: int, stderr: str):
-        super().__init__(f"s32p-admind exited with {rc} before listening:\n{stderr.strip()}")
+    def __init__(self, rc: int, log: str):
+        super().__init__(f"s32p-admind exited with {rc} before listening:\n{log.strip()}")
         self.rc = rc
-        self.stderr = stderr
+        self.log = log
 
 
 @dataclass
@@ -64,13 +36,23 @@ class AdmindHarness:
     session_dir: Path
     cert: Path
     key: Path
-    openbao_address: str = "https://127.0.0.1:1"  # unused until phase 2.3
+    # A real directory is only needed by requests that get as far as a lookup;
+    # the defaults describe one that is never contacted.
+    openbao_address: str = "https://127.0.0.1:1"
+    openbao_prefix: str = "s32p"
+    role_id_file: Path | None = None
+    secret_id_file: Path | None = None
     allowed_source_cidrs: tuple[str, ...] = ()
     extra_config: dict | None = None
     host: str = "127.0.0.1"
 
     def __post_init__(self) -> None:
-        self.port = _alloc_port(self.host)
+        import socket
+        from contextlib import closing
+
+        with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
+            s.bind((self.host, 0))
+            self.port = s.getsockname()[1]
         self.proc: subprocess.Popen | None = None
         self.config_path = self.session_dir / "admind.yaml"
         self.log_path = self.session_dir / "admind.log"
@@ -80,13 +62,16 @@ class AdmindHarness:
         return f"https://{self.host}:{self.port}"
 
     def write_config(self) -> Path:
-        """Write the config and the AppRole files it insists on at startup."""
-        creds = self.session_dir / "creds"
-        creds.mkdir(parents=True, exist_ok=True)
-        role_id, secret_id = creds / "role-id", creds / "secret-id"
-        for f, text in ((role_id, "test-role-id"), (secret_id, "test-secret-id")):
-            f.write_text(text)
-            f.chmod(0o600)
+        """Write the config. Without real AppRole files, writes placeholders at
+        mode 0600, since `admind` checks the files exist and are private."""
+        role_id, secret_id = self.role_id_file, self.secret_id_file
+        if role_id is None or secret_id is None:
+            creds = self.session_dir / "creds"
+            creds.mkdir(parents=True, exist_ok=True)
+            role_id, secret_id = creds / "role-id", creds / "secret-id"
+            for f, text in ((role_id, "test-role-id"), (secret_id, "test-secret-id")):
+                f.write_text(text)
+                f.chmod(0o600)
 
         cfg: dict = {
             "bind": f"{self.host}:{self.port}",
@@ -96,7 +81,7 @@ class AdmindHarness:
                 "role_id_file": str(role_id),
                 "secret_id_file": str(secret_id),
                 "kv_mount": "secret",
-                "prefix": "s32p",
+                "prefix": self.openbao_prefix,
             },
         }
         if self.allowed_source_cidrs:
@@ -120,7 +105,7 @@ class AdmindHarness:
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
                 raise AdmindStartupFailed(self.proc.returncode, self.log_tail())
-            if _tls_port_open(self.host, self.port):
+            if READY_MARKER in self.log_tail(lines=200):
                 return
             time.sleep(0.05)
 
@@ -139,8 +124,8 @@ class AdmindHarness:
 
         `write_config=False` keeps whatever is on disk, for a test that has
         already written the config and then broken something about it. Rewriting
-        would undo the change, since `write_config` also (re)creates the AppRole
-        files at mode 0600.
+        would undo the change, since `write_config` also (re)creates placeholder
+        AppRole files at mode 0600.
         """
         if write_config:
             self.write_config()

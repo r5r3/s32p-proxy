@@ -14,6 +14,9 @@ aws-credential-types = "1.2"
 aws-smithy-runtime-api = "1.9"
 
 constant_time_eq = "0.5"
+# SHA-256 of a request body, for listeners where the body is part of the
+# signature (`verify_payload_matches`). Already in the tree through aws-sigv4.
+sha2 = "0.11"
 time = { workspace = true }
 
 # shared classifier parses query params

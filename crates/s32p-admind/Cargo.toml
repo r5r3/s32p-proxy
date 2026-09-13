@@ -28,6 +28,9 @@ tokio-rustls = { workspace = true }
 tower = { workspace = true }
 
 s32p-api = { path = "../s32p-api" }
+# The directory, read uncached: this service answers at human request rates and
+# its answers must not lag a mutation (companion §6.2).
+s32p-directory = { path = "../s32p-directory" }
 s32p-support = { path = "../s32p-support" }
 
 [dev-dependencies]

@@ -11,8 +11,9 @@ conveniences:
 * **Secrets must not be group- or world-readable**, checked at startup rather
   than on first use, so a bad deployment fails visibly instead of at 3am.
 
-The route table arrives in 2.3; until then every path answers the shared error
-contract's `not_found`, which is also what an unknown path answers afterwards.
+Nothing here needs a directory: every request in this file is refused on its
+shape before a lookup would happen. Signed requests, which do reach OpenBao,
+are in `test_admind_auth.py`.
 """
 
 from __future__ import annotations
@@ -52,13 +53,14 @@ def _get(
         conn.close()
 
 
-def test_an_unknown_path_answers_the_error_contract(admind, tls_material):
+def test_an_unsigned_request_is_refused_with_the_error_contract(admind, tls_material):
     """Every response body on this service is a code, never prose: the SPA owns
-    all user-visible text (web UI design §6.3)."""
+    all user-visible text (web UI design §6.3). And an unauthenticated caller is
+    told only that — not whether the path it asked for exists."""
     cert, _ = tls_material
     status, body = _get(admind, "/v1/nope", cert=str(cert))
-    assert status == 404
-    assert json.loads(body) == {"error": "not_found"}
+    assert status == 401
+    assert json.loads(body) == {"error": "invalid_credentials"}
 
 
 def test_the_request_log_names_the_peer(admind, tls_material):
@@ -73,12 +75,13 @@ def test_the_request_log_names_the_peer(admind, tls_material):
     """
     cert, _ = tls_material
     status, _ = _get(admind, "/v1/nope", cert=str(cert), headers={"X-Forwarded-For": "10.9.9.9"})
-    assert status == 404
+    assert status == 401
 
     log = admind.log_tail()
     assert "peer=127.0.0.1:" in log, f"the peer address should be logged: {log}"
     assert "path=/v1/nope" in log, log
-    assert "status=404" in log, log
+    assert "status=401" in log, log
+    assert "uid=- access_key=-" in log, f"an unauthenticated line names no caller: {log}"
     assert "10.9.9.9" not in log, f"a client-supplied address must never be used: {log}"
 
 
@@ -113,6 +116,51 @@ def test_a_plaintext_request_is_not_served(admind):
             conn.getresponse()
     finally:
         conn.close()
+
+
+def test_a_source_outside_the_allowed_networks_gets_no_handshake(tmp_path_factory, tls_material):
+    """`allowed_source_cidrs` is enforced before the TLS handshake.
+
+    Not a 403: a response would make a refused source pay for a handshake first,
+    and its status would tell a scanner it was refused by address rather than by
+    credential. The connection simply closes, and no request is logged because
+    there never was one.
+    """
+    cert, key = tls_material
+    h = AdmindHarness(
+        session_dir=tmp_path_factory.mktemp("admind-cidr-refused"),
+        cert=cert,
+        key=key,
+        allowed_source_cidrs=("192.0.2.0/24",),  # TEST-NET-1: never loopback
+    )
+    h.start()
+    try:
+        ctx = ssl.create_default_context(cafile=str(cert))
+        with socket.create_connection((h.host, h.port), timeout=10) as raw:
+            with pytest.raises((ssl.SSLError, OSError)):
+                ctx.wrap_socket(raw, server_hostname=h.host)
+        assert "path=" not in h.log_tail(), f"no request should have been served: {h.log_tail()}"
+    finally:
+        h.stop()
+
+
+def test_a_source_inside_the_allowed_networks_is_served(tmp_path_factory, tls_material):
+    """The counterpart, so the refusal above is the filter and not a broken
+    listener."""
+    cert, key = tls_material
+    h = AdmindHarness(
+        session_dir=tmp_path_factory.mktemp("admind-cidr-allowed"),
+        cert=cert,
+        key=key,
+        allowed_source_cidrs=("127.0.0.0/8",),
+    )
+    h.start()
+    try:
+        status, body = _get(h, "/v1/nope", cert=str(cert))
+        assert status == 401
+        assert json.loads(body) == {"error": "invalid_credentials"}
+    finally:
+        h.stop()
 
 
 def test_a_group_readable_tls_key_is_refused(tmp_path_factory, tls_material):

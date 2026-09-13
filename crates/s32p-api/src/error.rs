@@ -26,6 +26,15 @@ pub enum ErrorCode {
     /// exist, to anyone who can reach it — and once the CLI runs on login nodes,
     /// that is every user on the cluster (companion §8.1).
     InvalidCredentials,
+    /// The signature is otherwise acceptable but its `x-amz-date` is more than
+    /// 15 minutes from the server's clock.
+    ///
+    /// Distinct from [`Self::InvalidCredentials`] because it is the one
+    /// authentication failure with a cause the user can act on — their clock —
+    /// and it discloses nothing they did not send: the request carried its own
+    /// timestamp. Folding it in would turn "fix your clock" into "your
+    /// credentials are wrong", which sends people to rotate a key that works.
+    RequestExpired,
     /// The request could not be understood: malformed JSON, a missing field, a
     /// path parameter that is not of the expected shape.
     MalformedRequest,
@@ -54,6 +63,7 @@ impl ErrorCode {
     /// variant is added.
     pub const ALL: &'static [ErrorCode] = &[
         ErrorCode::InvalidCredentials,
+        ErrorCode::RequestExpired,
         ErrorCode::MalformedRequest,
         ErrorCode::UnsignedPayload,
         ErrorCode::BodyHashMismatch,
@@ -66,6 +76,7 @@ impl ErrorCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             ErrorCode::InvalidCredentials => "invalid_credentials",
+            ErrorCode::RequestExpired => "request_expired",
             ErrorCode::MalformedRequest => "malformed_request",
             ErrorCode::UnsignedPayload => "unsigned_payload",
             ErrorCode::BodyHashMismatch => "body_hash_mismatch",
@@ -83,7 +94,7 @@ impl ErrorCode {
     /// codes share a status, and the code is the part clients branch on.
     pub const fn http_status(self) -> StatusCode {
         match self {
-            ErrorCode::InvalidCredentials => StatusCode::UNAUTHORIZED,
+            ErrorCode::InvalidCredentials | ErrorCode::RequestExpired => StatusCode::UNAUTHORIZED,
             ErrorCode::MalformedRequest
             | ErrorCode::UnsignedPayload
             | ErrorCode::BodyHashMismatch => StatusCode::BAD_REQUEST,
@@ -197,6 +208,7 @@ mod tests {
         for &code in ErrorCode::ALL {
             match code {
                 ErrorCode::InvalidCredentials
+                | ErrorCode::RequestExpired
                 | ErrorCode::MalformedRequest
                 | ErrorCode::UnsignedPayload
                 | ErrorCode::BodyHashMismatch
@@ -204,7 +216,7 @@ mod tests {
                 | ErrorCode::Internal => {}
             }
         }
-        assert_eq!(ErrorCode::ALL.len(), 6, "a new variant belongs in ALL too");
+        assert_eq!(ErrorCode::ALL.len(), 7, "a new variant belongs in ALL too");
 
         // No duplicates, and no two variants sharing a wire form.
         let mut seen: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();

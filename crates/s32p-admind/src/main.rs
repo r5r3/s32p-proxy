@@ -5,13 +5,19 @@
 //! on its own TLS socket (§8.1); it has no plaintext listener and no option to
 //! ask for one.
 
+mod auth;
 mod config;
 mod server;
+mod source_filter;
 mod tls;
 
-use anyhow::{Context, Result};
+use std::{path::Path, sync::Arc};
+
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use config::AdmindConfig;
+use s32p_directory::{Directory, openbao::OpenBaoDirectory};
+use source_filter::SourceFilter;
 
 #[derive(Parser, Debug)]
 #[command(name = "s32p-admind", about = "s32p admin HTTP service")]
@@ -79,6 +85,8 @@ fn main() -> Result<()> {
     // outage with no obvious cause.
     cfg.check_secret_files()?;
     let tls = tls::server_config(&cfg.tls)?;
+    let directory = open_directory(&cfg.openbao)?;
+    let sources = SourceFilter::new(cfg.allowed_source_cidrs.clone());
 
     if cfg.allowed_source_cidrs.is_empty() {
         tracing::warn!(
@@ -104,6 +112,38 @@ fn main() -> Result<()> {
                 "s32p-admind listening (TLS only)"
             );
 
-            server::serve(listener, tls, server::router(), server::shutdown_signal()).await
+            let app = server::router(auth::AuthState { directory });
+            server::serve(listener, tls, sources, app, server::shutdown_signal()).await
         })
+}
+
+/// The OpenBao directory, with the **write** role, uncached.
+///
+/// Built before the listener opens so a missing or empty AppRole file stops
+/// startup. Nothing here talks to OpenBao yet — the client logs in lazily, on
+/// the first lookup — so an unreachable directory is reported per request as
+/// `internal`, not as a refusal to start; this service should come up and say
+/// what is wrong rather than restart-loop while OpenBao is down.
+fn open_directory(cfg: &config::OpenBaoConfig) -> Result<Arc<dyn Directory>> {
+    let read = |what: &str, path: &Path| -> Result<String> {
+        let value = std::fs::read_to_string(path)
+            .with_context(|| format!("read {what} {}", path.display()))?
+            .trim()
+            .to_string();
+        if value.is_empty() {
+            bail!("{what} {} is empty", path.display());
+        }
+        Ok(value)
+    };
+
+    let directory = OpenBaoDirectory::new(
+        cfg.address.clone(),
+        cfg.approle_mount.clone(),
+        read("openbao.role_id_file", &cfg.role_id_file)?,
+        read("openbao.secret_id_file", &cfg.secret_id_file)?,
+        cfg.kv_mount.clone(),
+        cfg.prefix.clone(),
+    )
+    .context("build the OpenBao directory client")?;
+    Ok(Arc::new(directory))
 }

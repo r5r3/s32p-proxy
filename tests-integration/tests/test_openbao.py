@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import os
 import pwd
-import shutil
 import uuid
 
 import boto3
@@ -42,7 +41,6 @@ from s32p_test.directory import (
     User,
     openbao_setup,
 )
-from s32p_test.openbao import OpenBaoServer
 from s32p_test.proxy import ProxyHarness
 
 pytestmark = pytest.mark.requires_openbao
@@ -57,23 +55,6 @@ OB_BUCKET = "openbao-bucket"
 # that is not ours, not a second real account: this one has no passwd entry and
 # needs none.
 OB_OTHER_UID = 525252
-
-
-@pytest.fixture(scope="session")
-def openbao_server(tmp_path_factory):
-    bao = shutil.which(os.environ.get("S32P_BAO_BIN", "bao"))
-    if bao is None:
-        pytest.skip(
-            "openbao backend tests need the `bao` binary on PATH "
-            "(set S32P_BAO_BIN to override); none found"
-        )
-    work = tmp_path_factory.mktemp("openbao")
-    srv = OpenBaoServer(bao_bin=bao, work_dir=work)
-    srv.start()
-    try:
-        yield srv
-    finally:
-        srv.stop()
 
 
 @pytest.fixture(scope="session")

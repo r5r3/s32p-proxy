@@ -127,7 +127,8 @@ fn one_hour_in_the_past_is_rejected() {
     );
     let err = res.expect_err("an hour-old signature must be rejected by the skew gate");
     assert!(
-        err.to_string().contains("request time skewed"),
+        err.downcast_ref::<s32p_support::RequestTimeSkewed>().is_some()
+            && err.to_string().contains("request time skewed"),
         "expected the skew marker in the error, got: {err}"
     );
 }
@@ -149,7 +150,8 @@ fn one_hour_in_the_future_is_rejected() {
     );
     let err = res.expect_err("a future-dated signature must be rejected by the skew gate");
     assert!(
-        err.to_string().contains("request time skewed"),
+        err.downcast_ref::<s32p_support::RequestTimeSkewed>().is_some()
+            && err.to_string().contains("request time skewed"),
         "expected the skew marker in the error, got: {err}"
     );
 }
@@ -200,7 +202,8 @@ fn just_outside_window_is_rejected() {
     );
     let err = res.expect_err("16m-old signature must be rejected at the 15m gate");
     assert!(
-        err.to_string().contains("request time skewed"),
+        err.downcast_ref::<s32p_support::RequestTimeSkewed>().is_some()
+            && err.to_string().contains("request time skewed"),
         "expected the skew marker in the error, got: {err}"
     );
 }

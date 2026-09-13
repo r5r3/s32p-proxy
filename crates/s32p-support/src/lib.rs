@@ -84,6 +84,127 @@ pub struct PresignedSigV4Auth {
 /// constant and `verify_sigv4_request_any` always passes it.
 pub const HEADER_SIGV4_MAX_SKEW: Duration = Duration::from_secs(15 * 60);
 
+/// A header-signed request whose `x-amz-date` lies outside
+/// [`HEADER_SIGV4_MAX_SKEW`] of the server's clock.
+///
+/// A type rather than only a message, so a caller can tell a wrong clock from a
+/// wrong signature without matching on text — the two have different fixes, and
+/// an API that reports error *codes* needs to know which it has. The `Display`
+/// form keeps the literal `request time skewed` marker that existing callers
+/// still match on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestTimeSkewed {
+    pub skew_secs: u64,
+    pub max_secs:  u64,
+}
+
+impl std::fmt::Display for RequestTimeSkewed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "request time skewed: |now - x-amz-date| = {}s exceeds max {}s",
+            self.skew_secs, self.max_secs
+        )
+    }
+}
+
+impl std::error::Error for RequestTimeSkewed {}
+
+/// Why a request body is not covered by its SigV4 signature.
+///
+/// For listeners where the body **is** the operation — an admin API whose
+/// `POST` carries the share or the registration — rather than the S3 data path,
+/// where `UNSIGNED-PAYLOAD` and streaming uploads are legitimate and
+/// [`verify_sigv4_request_any`] accepts them without reading the body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignedPayloadError {
+    /// `x-amz-content-sha256` is absent.
+    Missing,
+    /// `UNSIGNED-PAYLOAD` or a `STREAMING-*` mode: the signature does not extend
+    /// over the body. Carries the value, for the log.
+    Unsigned(String),
+    /// Present, but not a 64-character lowercase hex SHA-256.
+    Malformed,
+    /// Not listed in `SignedHeaders`. The value would then be unauthenticated,
+    /// and a body matching it would prove nothing.
+    NotSigned,
+    /// The body does not hash to the signed value.
+    Mismatch,
+}
+
+impl std::fmt::Display for SignedPayloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => f.write_str("missing x-amz-content-sha256"),
+            Self::Unsigned(v) => write!(f, "payload is not signed (x-amz-content-sha256: {v})"),
+            Self::Malformed => f.write_str("x-amz-content-sha256 is not a lowercase hex SHA-256"),
+            Self::NotSigned => f.write_str("x-amz-content-sha256 is not in SignedHeaders"),
+            Self::Mismatch => f.write_str("body does not match x-amz-content-sha256"),
+        }
+    }
+}
+
+impl std::error::Error for SignedPayloadError {}
+
+/// Check that a request *declares* a signed payload, before anything is looked
+/// up or verified: `x-amz-content-sha256` is present, is a real hex digest
+/// rather than `UNSIGNED-PAYLOAD` or a streaming mode, and is itself among the
+/// signed headers. Returns the declared digest.
+///
+/// Split from [`verify_payload_matches`] because the two belong at different
+/// points: this one is a cheap shape check that should refuse a request before
+/// it costs a directory lookup, and the comparison is only meaningful once the
+/// signature over the declared value has been verified.
+pub fn check_signed_payload_header<'h>(
+    headers: &'h HeaderMap,
+    signed_headers: &str,
+) -> std::result::Result<&'h str, SignedPayloadError> {
+    let value = headers
+        .get("x-amz-content-sha256")
+        .ok_or(SignedPayloadError::Missing)?
+        .to_str()
+        .map_err(|_| SignedPayloadError::Malformed)?
+        .trim();
+
+    if value == "UNSIGNED-PAYLOAD" || value.starts_with("STREAMING-") {
+        return Err(SignedPayloadError::Unsigned(value.to_string()));
+    }
+    // Lowercase only: it is what SigV4 specifies and every SDK sends, and
+    // accepting a second spelling would make "the same digest" two strings.
+    if value.len() != 64 || !value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(SignedPayloadError::Malformed);
+    }
+    if !signed_headers
+        .split(';')
+        .any(|h| h.trim().eq_ignore_ascii_case("x-amz-content-sha256"))
+    {
+        return Err(SignedPayloadError::NotSigned);
+    }
+    Ok(value)
+}
+
+/// Compare a body against the digest the signature covered.
+///
+/// Call only after the signature has been verified: until then the digest is a
+/// value the client chose, and matching it proves nothing.
+pub fn verify_payload_matches(
+    declared_hex: &str,
+    body: &[u8],
+) -> std::result::Result<(), SignedPayloadError> {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(body);
+    let mut hex = String::with_capacity(64);
+    for byte in digest.iter() {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    if constant_time_eq(hex.as_bytes(), declared_hex.as_bytes()) {
+        Ok(())
+    } else {
+        Err(SignedPayloadError::Mismatch)
+    }
+}
+
 /// Upper bound on `X-Amz-Expires` accepted on presigned URLs. Matches the
 /// AWS S3 hard cap of 7 days (604800 seconds). Without this cap a client
 /// can sign a URL with an arbitrary `u64` and have it remain valid for
@@ -723,11 +844,9 @@ pub fn verify_sigv4_header_only(
             _ => Duration::ZERO,
         };
         if skew > max {
-            return Err(anyhow!(
-                "request time skewed: |now - x-amz-date| = {}s exceeds max {}s",
-                skew.as_secs(),
-                max.as_secs()
-            ));
+            return Err(
+                RequestTimeSkewed { skew_secs: skew.as_secs(), max_secs: max.as_secs() }.into()
+            );
         }
     }
 
