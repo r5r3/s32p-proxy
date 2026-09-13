@@ -333,6 +333,11 @@ class AwsCliClient(S3Client):
 
     # ----- multipart -----
 
+    # An upload ID is passed as `--upload-id=<id>`, never as a separate argument:
+    # aws-cli's parser reads a value that starts with `-` as the next option and
+    # fails with "expected one argument". Upload IDs are opaque, so a client must
+    # not depend on what their first character is.
+
     def create_multipart(self, bucket: str, key: str) -> str:
         result = self._run(
             "create-multipart-upload", "--bucket", bucket, "--key", key
@@ -347,7 +352,7 @@ class AwsCliClient(S3Client):
                 "upload-part",
                 "--bucket", bucket,
                 "--key", key,
-                "--upload-id", upload_id,
+                f"--upload-id={upload_id}",
                 "--part-number", str(part_number),
                 "--body", str(body_path),
             ) or {}
@@ -369,7 +374,7 @@ class AwsCliClient(S3Client):
             "upload-part-copy",
             "--bucket", dst_bucket,
             "--key", dst_key,
-            "--upload-id", upload_id,
+            f"--upload-id={upload_id}",
             "--part-number", str(part_number),
             "--copy-source", f"{src_bucket}/{src_key}",
         ]
@@ -394,7 +399,7 @@ class AwsCliClient(S3Client):
             "complete-multipart-upload",
             "--bucket", bucket,
             "--key", key,
-            "--upload-id", upload_id,
+            f"--upload-id={upload_id}",
             "--multipart-upload", parts_doc,
         ) or {}
         return PutResult(etag=result["ETag"].strip('"'))
@@ -404,7 +409,7 @@ class AwsCliClient(S3Client):
             "abort-multipart-upload",
             "--bucket", bucket,
             "--key", key,
-            "--upload-id", upload_id,
+            f"--upload-id={upload_id}",
         )
 
     # ----- presign -----

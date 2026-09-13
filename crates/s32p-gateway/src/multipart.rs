@@ -11,7 +11,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use http::{Request, StatusCode, request::Parts};
 use hyper::body::Incoming;
 use s32p_support::{
@@ -137,6 +136,7 @@ fn sanitize_upload_id(upload_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// A new upload ID: 20 random bytes, in the form [`upload_id_from`] gives them.
 fn gen_upload_id() -> String {
     let mut buf = [0u8; 20];
 
@@ -144,7 +144,7 @@ fn gen_upload_id() -> String {
     {
         let rc = unsafe { libc::getrandom(buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
         if rc == buf.len() as isize {
-            return URL_SAFE_NO_PAD.encode(buf);
+            return upload_id_from(&buf);
         }
     }
 
@@ -155,7 +155,25 @@ fn gen_upload_id() -> String {
     fallback[8..16].copy_from_slice(&now.subsec_nanos().to_le_bytes());
     fallback[16..24].copy_from_slice(&n.to_le_bytes());
     fallback[24..32].copy_from_slice(&(std::process::id() as u64).to_le_bytes());
-    URL_SAFE_NO_PAD.encode(fallback)
+    upload_id_from(&fallback)
+}
+
+/// The printable form of an upload ID: lowercase hex.
+///
+/// Not URL-safe base64, which this replaced. The ID reaches command lines
+/// (`aws s3api upload-part --upload-id …`) and names a directory under the
+/// multipart root, and one base64 ID in 64 starts with `-` — which aws-cli, like
+/// most command-line tools, reads as an option. Hex has no `-` at all. IDs are
+/// opaque to clients and to `sanitize_upload_id`, so an upload created under the
+/// old encoding still completes.
+fn upload_id_from(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut id = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(id, "{b:02x}");
+    }
+    id
 }
 
 fn lock_exclusive(path: &Path) -> Result<std::fs::File> {
@@ -2341,5 +2359,16 @@ mod tests {
         assert!(in_range(MAX_PARTS_PER_UPLOAD));
         assert!(!in_range(MAX_PARTS_PER_UPLOAD + 1));
         assert!(!in_range(u32::MAX));
+    }
+
+    #[test]
+    fn an_upload_id_never_starts_with_a_dash() {
+        // 0xF8 is a first byte whose URL-safe base64 — the encoding this
+        // replaced — begins with `-`, which aws-cli reads as an option.
+        let id = upload_id_from(&[0xF8; 20]);
+        assert!(!id.starts_with('-'), "{id}");
+        assert_eq!(id.len(), 40, "{id}");
+        assert!(id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "{id}");
+        assert!(!gen_upload_id().starts_with('-'));
     }
 }
