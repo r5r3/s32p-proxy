@@ -1,7 +1,8 @@
 //! Name resolution for one caller's visible bucket set.
 //!
 //! Both directory backends (YAML, OpenBao) gather the same raw material — the
-//! bucket documents the caller's access key and groups are granted on — and
+//! bucket documents the caller's access key, uid and groups are granted on, or
+//! for a person's view (`PersonDirectory`) the uid and groups alone — and
 //! then have to answer the same question: *which bucket does each name refer
 //! to for this caller?* This module is that answer, shared so the two backends
 //! cannot drift.
@@ -99,14 +100,17 @@ pub enum NameSource {
     Grant { principal: Principal },
 }
 
-/// Who is asking. Everything here is already in hand when a backend resolves a
-/// caller — `uid` from their `UserDoc`, `aliases` from their [`AliasDoc`] — so
-/// assembling it costs no extra backend read.
+/// Who is asking: one access key, or a person. Everything here is already in
+/// hand when a backend resolves a caller — `uid` from their `UserDoc` or the
+/// passwd database, `aliases` from their [`AliasDoc`] — so assembling it costs
+/// no extra backend read.
 ///
 /// [`AliasDoc`]: crate::directory::types::AliasDoc
 #[derive(Clone, Copy, Debug)]
 pub struct Caller<'a> {
-    pub access_key: &'a str,
+    /// The key in use, for the key's view. `None` for the person's view, in
+    /// which no access-key grant matches (companion §15 Q9).
+    pub access_key: Option<&'a str>,
     pub uid:        u32,
     /// `bucket_id` -> local name. Empty is the common case.
     pub aliases:    &'a BTreeMap<String, String>,
@@ -156,7 +160,7 @@ pub struct Shadowed {
     pub name_source: NameSource,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Resolved {
     /// Sorted by name. Names are unique.
     pub views:    Vec<BucketView>,
@@ -173,9 +177,13 @@ pub struct Resolved {
 /// the oldest grant really is when they became the incumbent. The name is not
 /// aggregated: it comes from the single best-ranked matching entry, since a
 /// bucket can only appear under one name.
+///
+/// `access_key` is the key in use, or `None` for a person's view — in which an
+/// access-key entry matches nothing and so contributes neither access, age nor
+/// name (companion §15 Q9).
 pub fn effective_grant(
     bucket: &BucketDoc,
-    access_key: &str,
+    access_key: Option<&str>,
     uid: u32,
     group_names: &HashSet<String>,
 ) -> Option<Grant> {
@@ -217,13 +225,15 @@ pub fn effective_grant(
 /// Which rank an ACL entry grants this caller, or `None` if it does not match.
 fn grant_rank(
     e: &AclEntry,
-    access_key: &str,
+    access_key: Option<&str>,
     uid: u32,
     group_names: &HashSet<String>,
 ) -> Option<NameRank> {
     match &e.principal {
         Principal::Uid { uid: u } if *u == uid => Some(NameRank::DirectGrant),
-        Principal::AccessKey { access_key: ak } if ak == access_key => Some(NameRank::DirectGrant),
+        Principal::AccessKey { access_key: ak } if Some(ak.as_str()) == access_key => {
+            Some(NameRank::DirectGrant)
+        }
         Principal::GroupName { name } if group_names.contains(name) => Some(NameRank::GroupGrant),
         _ => None,
     }
@@ -312,7 +322,8 @@ pub fn resolve_visible(caller: &Caller<'_>, candidates: Vec<Candidate>) -> Resol
         match holder_of_name.get(&name) {
             Some(winner) => {
                 tracing::warn!(
-                    access_key = caller.access_key,
+                    access_key = caller.access_key.unwrap_or("-"),
+                    uid = caller.uid,
                     bucket_name = name.as_str(),
                     name_rank = ?rank,
                     shadowed_bucket_id = c.bucket.id.as_str(),
@@ -437,7 +448,7 @@ mod tests {
     const NO_ALIASES: &BTreeMap<String, String> = &BTreeMap::new();
 
     fn caller(uid: u32) -> Caller<'static> {
-        Caller { access_key: "alice", uid, aliases: NO_ALIASES }
+        Caller { access_key: Some("alice"), uid, aliases: NO_ALIASES }
     }
     fn groups(names: &[&str]) -> HashSet<String> {
         names.iter().map(|s| s.to_string()).collect()
@@ -566,7 +577,7 @@ mod tests {
     fn an_alias_outranks_every_share_and_renames_the_bucket() {
         let aliases: BTreeMap<String, String> =
             [("b-far".to_string(), "data".to_string())].into_iter().collect();
-        let c = Caller { access_key: "alice", uid: 1000, aliases: &aliases };
+        let c = Caller { access_key: Some("alice"), uid: 1000, aliases: &aliases };
 
         // b-far is aliased to "data"; b-near is *shared as* "data" and older.
         let far = cand_ranked(
@@ -591,7 +602,7 @@ mod tests {
         // Rank 0 beats rank 1, so the owner still sees their canonical name.
         let aliases: BTreeMap<String, String> =
             [("mine".to_string(), "nickname".to_string())].into_iter().collect();
-        let c = Caller { access_key: "alice", uid: 1000, aliases: &aliases };
+        let c = Caller { access_key: Some("alice"), uid: 1000, aliases: &aliases };
         let r =
             resolve_visible(&c, vec![cand(owned("mine", "canonical", 1000, None, vec![]), None)]);
         assert_eq!(names(&r), vec!["canonical"]);
@@ -646,13 +657,13 @@ mod tests {
                 entry(uid(2000), AccessLevel::ReadWrite, None),           // not the caller
             ],
         );
-        let g = effective_grant(&b, "alice", 1000, &groups(&["physics"])).unwrap();
+        let g = effective_grant(&b, Some("alice"), 1000, &groups(&["physics"])).unwrap();
         assert_eq!(g.access, AccessLevel::ReadWrite);
         assert_eq!(g.created_at, Some(100));
         // A direct access-key grant matched, so the name source is rank 2 even
         // though the group grant is older and carries the access level.
         assert_eq!(g.rank, NameRank::DirectGrant);
-        assert_eq!(effective_grant(&b, "carol", 3000, &HashSet::new()), None);
+        assert_eq!(effective_grant(&b, Some("carol"), 3000, &HashSet::new()), None);
     }
 
     #[test]
@@ -666,19 +677,19 @@ mod tests {
                 entry(grp("g"), AccessLevel::ReadOnly, None),
             ],
         );
-        let g = effective_grant(&b, "alice", 1000, &groups(&["g"])).unwrap();
+        let g = effective_grant(&b, Some("alice"), 1000, &groups(&["g"])).unwrap();
         assert_eq!((g.access, g.created_at), (AccessLevel::ReadOnly, None));
     }
 
     #[test]
     fn a_uid_principal_matches_the_caller_by_uid() {
         let b = bucket("b", "data", None, vec![shared(uid(1000), Some(5), "shared-name")]);
-        let g = effective_grant(&b, "alice-ci", 1000, &HashSet::new()).unwrap();
+        let g = effective_grant(&b, Some("alice-ci"), 1000, &HashSet::new()).unwrap();
         assert_eq!(g.rank, NameRank::DirectGrant);
         assert_eq!(g.share_as.as_deref(), Some("shared-name"));
         // The same grant is invisible to a different uid, whatever the key is
         // called.
-        assert_eq!(effective_grant(&b, "alice-ci", 1001, &HashSet::new()), None);
+        assert_eq!(effective_grant(&b, Some("alice-ci"), 1001, &HashSet::new()), None);
     }
 
     #[test]
@@ -687,7 +698,7 @@ mod tests {
         // uid and not a key.
         let b = bucket("b", "data", None, vec![entry(uid(1000), AccessLevel::ReadWrite, None)]);
         for key in ["alice", "alice-ci"] {
-            assert!(effective_grant(&b, key, 1000, &HashSet::new()).is_some());
+            assert!(effective_grant(&b, Some(key), 1000, &HashSet::new()).is_some());
         }
     }
 
@@ -702,7 +713,7 @@ mod tests {
                 shared(uid(1000), Some(900), "direct-name"),
             ],
         );
-        let g = effective_grant(&b, "alice", 1000, &groups(&["physics"])).unwrap();
+        let g = effective_grant(&b, Some("alice"), 1000, &groups(&["physics"])).unwrap();
         assert_eq!(g.rank, NameRank::DirectGrant);
         assert_eq!(g.share_as.as_deref(), Some("direct-name"));
         assert_eq!(g.created_at, Some(1), "age still aggregates over every match");
@@ -716,14 +727,18 @@ mod tests {
         let z = shared(uid(1000), Some(7), "zzz");
         let g1 = effective_grant(
             &bucket("b", "c", None, vec![a.clone(), z.clone()]),
-            "alice",
+            Some("alice"),
             1000,
             &HashSet::new(),
         )
         .unwrap();
-        let g2 =
-            effective_grant(&bucket("b", "c", None, vec![z, a]), "alice", 1000, &HashSet::new())
-                .unwrap();
+        let g2 = effective_grant(
+            &bucket("b", "c", None, vec![z, a]),
+            Some("alice"),
+            1000,
+            &HashSet::new(),
+        )
+        .unwrap();
         assert_eq!(g1.share_as, g2.share_as);
         assert_eq!(g1.share_as.as_deref(), Some("aaa"));
     }
@@ -742,7 +757,7 @@ mod tests {
                 shared(uid(1000), Some(200), "nice-name"),
             ],
         );
-        let g = effective_grant(&b, "alice", 1000, &HashSet::new()).unwrap();
+        let g = effective_grant(&b, Some("alice"), 1000, &HashSet::new()).unwrap();
         assert_eq!(g.share_as.as_deref(), Some("nice-name"));
         // Both grants still count towards access, which is a separate question.
         assert_eq!(g.access, AccessLevel::ReadWrite);
@@ -761,7 +776,7 @@ mod tests {
                 shared(uid(1000), Some(7), "nice-name"),
             ],
         );
-        let g = effective_grant(&b, "alice", 1000, &HashSet::new()).unwrap();
+        let g = effective_grant(&b, Some("alice"), 1000, &HashSet::new()).unwrap();
         assert_eq!(g.share_as.as_deref(), Some("nice-name"));
     }
 
@@ -778,7 +793,7 @@ mod tests {
                 shared(uid(1000), Some(5), "n-m"),
             ],
         );
-        let g = effective_grant(&b, "alice", 1000, &HashSet::new()).unwrap();
+        let g = effective_grant(&b, Some("alice"), 1000, &HashSet::new()).unwrap();
         assert_eq!(g.share_as.as_deref(), Some("n-m"));
     }
 
@@ -796,8 +811,8 @@ mod tests {
                 shared(uid(1000), Some(200), "nice-name"),
             ],
         );
-        let with_that_key = effective_grant(&b, "alice-key", 1000, &HashSet::new()).unwrap();
-        let with_another = effective_grant(&b, "other-key", 1000, &HashSet::new()).unwrap();
+        let with_that_key = effective_grant(&b, Some("alice-key"), 1000, &HashSet::new()).unwrap();
+        let with_another = effective_grant(&b, Some("other-key"), 1000, &HashSet::new()).unwrap();
         assert_eq!(with_that_key.share_as, with_another.share_as);
         assert_eq!(with_that_key.share_as.as_deref(), Some("nice-name"));
     }
@@ -816,7 +831,7 @@ mod tests {
                 shared(uid(1000), Some(900), "nice-name"),
             ],
         );
-        let g = effective_grant(&b, "alice", 1000, &HashSet::new()).unwrap();
+        let g = effective_grant(&b, Some("alice"), 1000, &HashSet::new()).unwrap();
         assert_eq!(g.share_as.as_deref(), Some("nice-name"));
         assert_eq!(g.created_at, Some(100), "incumbency must still date from the oldest grant");
 
@@ -828,7 +843,7 @@ mod tests {
             None,
             vec![entry(uid(1000), AccessLevel::ReadOnly, Some(500))],
         );
-        let rg = effective_grant(&rival, "alice", 1000, &HashSet::new()).unwrap();
+        let rg = effective_grant(&rival, Some("alice"), 1000, &HashSet::new()).unwrap();
         let r = resolve_visible(
             &caller(1000),
             vec![Candidate { bucket: rival, grant: rg }, Candidate { bucket: b, grant: g }],
@@ -847,7 +862,33 @@ mod tests {
             None,
             vec![shared(ak("alice"), Some(900), "newer"), shared(uid(1000), Some(5), "older")],
         );
-        let g = effective_grant(&b, "alice", 1000, &HashSet::new()).unwrap();
+        let g = effective_grant(&b, Some("alice"), 1000, &HashSet::new()).unwrap();
         assert_eq!(g.share_as.as_deref(), Some("older"));
+    }
+
+    /* ------------------------ the person's view ------------------------ */
+
+    #[test]
+    fn without_an_access_key_no_access_key_entry_matches() {
+        // The person's view (companion §15 Q9): an access-key grant belongs to
+        // one key, so it takes no part.
+        let only_key =
+            bucket("k", "data", None, vec![entry(ak("alice"), AccessLevel::ReadWrite, None)]);
+        assert_eq!(effective_grant(&only_key, None, 1000, &HashSet::new()), None);
+        assert!(effective_grant(&only_key, Some("alice"), 1000, &HashSet::new()).is_some());
+
+        // Beside a uid grant it contributes nothing either: not the access
+        // level, not the age.
+        let both = bucket(
+            "b",
+            "data",
+            None,
+            vec![
+                entry(ak("alice"), AccessLevel::ReadWrite, Some(1)),
+                entry(uid(1000), AccessLevel::ReadOnly, Some(500)),
+            ],
+        );
+        let g = effective_grant(&both, None, 1000, &HashSet::new()).unwrap();
+        assert_eq!((g.access, g.created_at), (AccessLevel::ReadOnly, Some(500)));
     }
 }

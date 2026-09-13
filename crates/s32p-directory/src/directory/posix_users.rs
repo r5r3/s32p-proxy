@@ -13,11 +13,31 @@ pub struct PosixIds {
     pub gid: u32,
 }
 
+/// A passwd entry, as far as this crate needs one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PosixAccount {
+    /// The canonical `pw_name`.
+    pub username: String,
+    pub uid:      u32,
+    /// The primary gid, which `getgrouplist` needs beside the name.
+    pub gid:      u32,
+}
+
 /// Resolve a Unix user name from a uid via `getpwuid_r`.
 ///
 /// Returns `Ok(None)` if no passwd entry exists for the uid (common case after
 /// `getpwuid_r` returns 0 with a NULL result pointer).
 pub fn username_for_uid(uid: u32) -> Result<Option<String>> {
+    Ok(account_for_uid(uid)?.map(|a| a.username))
+}
+
+/// The passwd entry for a uid via `getpwuid_r`: its canonical name and primary
+/// gid.
+///
+/// `Ok(None)` if there is no entry, `Err` if the lookup itself failed (NSS
+/// unavailable). Callers must keep the two apart: the first means the person
+/// does not exist here, the second is transient.
+pub fn account_for_uid(uid: u32) -> Result<Option<PosixAccount>> {
     let mut buf_size: usize = 4096;
 
     loop {
@@ -38,8 +58,12 @@ pub fn username_for_uid(uid: u32) -> Result<Option<String>> {
                 if result.is_null() || pwd.pw_name.is_null() {
                     return Ok(None);
                 }
-                let cstr = CStr::from_ptr(pwd.pw_name);
-                return Ok(Some(cstr.to_string_lossy().into_owned()));
+                let username = CStr::from_ptr(pwd.pw_name).to_string_lossy().into_owned();
+                return Ok(Some(PosixAccount {
+                    username,
+                    uid: pwd.pw_uid as u32,
+                    gid: pwd.pw_gid as u32,
+                }));
             }
 
             if rc == libc::ERANGE && buf_size < (1 << 20) {

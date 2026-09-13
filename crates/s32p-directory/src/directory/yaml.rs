@@ -7,10 +7,11 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 
 use crate::directory::{
-    BucketDoc, Directory, Principal, UserDoc,
+    BucketDoc, Directory, PersonDirectory, Principal, UserDoc,
     file::{DirectoryFileV1, parse_directory_yaml_str},
     layout::normalize_acl,
     posix_groups::groups_for_user,
+    posix_users::account_for_uid,
     resolve::{Caller, Candidate, Resolved, effective_grant, resolve_visible},
 };
 
@@ -151,6 +152,53 @@ impl YamlDirectory {
     }
 }
 
+impl YamlDirectory {
+    /// One resolution for either view: the key's when `access_key` is set, the
+    /// person's when it is not. The only difference is whether the access-key
+    /// index and access-key grants take part — which is what keeps the two views
+    /// equal for a key no access-key grant names.
+    fn resolve_for(
+        &self,
+        access_key: Option<&str>,
+        uid: u32,
+        username: &str,
+        gid: u32,
+    ) -> Result<Resolved> {
+        let groups = groups_for_user(username, gid)?;
+        let group_set: HashSet<String> = groups.into_iter().collect();
+
+        let mut ids: HashSet<String> = HashSet::new();
+        if let Some(v) = access_key.and_then(|ak| self.index_access_key.get(ak)) {
+            ids.extend(v.iter().cloned());
+        }
+        for g in &group_set {
+            if let Some(v) = self.index_group.get(g) {
+                ids.extend(v.iter().cloned());
+            }
+        }
+        if let Some(v) = self.index_uid_grant.get(&uid) {
+            ids.extend(v.iter().cloned());
+        }
+
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for id in ids {
+            let Some(bucket) = self.buckets.get(&id) else { continue };
+            let Some(grant) = effective_grant(bucket, access_key, uid, &group_set) else {
+                continue;
+            };
+            candidates.push(Candidate { bucket: bucket.clone(), grant });
+        }
+
+        static NO_ALIASES: BTreeMap<String, String> = BTreeMap::new();
+        let aliases = self.aliases.get(&uid).unwrap_or(&NO_ALIASES);
+        let caller = Caller { access_key, uid, aliases };
+
+        // Name collisions hide the lower-priority claim instead of failing the
+        // lookup; see `resolve` for the rules and the reasons.
+        Ok(resolve_visible(&caller, candidates))
+    }
+}
+
 #[async_trait]
 impl Directory for YamlDirectory {
     async fn user_by_access_key(&self, access_key: &str) -> Result<Option<UserDoc>> {
@@ -161,39 +209,17 @@ impl Directory for YamlDirectory {
         let Some(user) = self.users.get(access_key) else {
             return Ok(Resolved::default());
         };
+        self.resolve_for(Some(access_key), user.uid, &user.username, user.gid)
+    }
+}
 
-        let groups = groups_for_user(&user.username, user.gid)?;
-        let group_set: HashSet<String> = groups.into_iter().collect();
-
-        let mut ids: HashSet<String> = HashSet::new();
-        if let Some(v) = self.index_access_key.get(access_key) {
-            ids.extend(v.iter().cloned());
-        }
-        for g in &group_set {
-            if let Some(v) = self.index_group.get(g) {
-                ids.extend(v.iter().cloned());
-            }
-        }
-        if let Some(v) = self.index_uid_grant.get(&user.uid) {
-            ids.extend(v.iter().cloned());
-        }
-
-        let mut candidates: Vec<Candidate> = Vec::new();
-        for id in ids {
-            let Some(bucket) = self.buckets.get(&id) else { continue };
-            let Some(grant) = effective_grant(bucket, access_key, user.uid, &group_set) else {
-                continue;
-            };
-            candidates.push(Candidate { bucket: bucket.clone(), grant });
-        }
-
-        static NO_ALIASES: BTreeMap<String, String> = BTreeMap::new();
-        let aliases = self.aliases.get(&user.uid).unwrap_or(&NO_ALIASES);
-        let caller = Caller { access_key, uid: user.uid, aliases };
-
-        // Name collisions hide the lower-priority claim instead of failing the
-        // lookup; see `resolve` for the rules and the reasons.
-        Ok(resolve_visible(&caller, candidates))
+#[async_trait]
+impl PersonDirectory for YamlDirectory {
+    async fn buckets_for_uid(&self, uid: u32) -> Result<Option<Resolved>> {
+        let Some(account) = account_for_uid(uid)? else {
+            return Ok(None);
+        };
+        self.resolve_for(None, uid, &account.username, account.gid).map(Some)
     }
 }
 
@@ -227,6 +253,76 @@ mod tests {
 
     fn my_uid() -> u32 {
         unsafe { libc::getuid() }
+    }
+
+    /// A group the running user belongs to whose name a grant can carry.
+    fn a_grantable_group_of_mine() -> String {
+        let me = username_for_uid(my_uid()).expect("getpwuid_r").expect("own uid resolves");
+        groups_for_user(&me, unsafe { libc::getgid() })
+            .expect("getgrouplist")
+            .into_iter()
+            .find(|g| crate::directory::layout::validate_group_name(g).is_ok())
+            .expect("the test user is in at least one group a grant can name")
+    }
+
+    #[tokio::test]
+    async fn the_person_view_equals_the_view_of_a_key_no_access_key_grant_names() {
+        // Companion §6.1's invariant, over everything that decides a view: an
+        // owned bucket, a uid share under a name of its own, a group share that
+        // loses its name to the owned bucket, and an alias.
+        let uid = my_uid();
+        let group = a_grantable_group_of_mine();
+        let d = dir_for_me_with_aliases(
+            &format!(
+                "  - id: mine\n    name: data\n    data_path: /m\n    owner_uid: {uid}\n    created_at: 5\n    acl: [{{principal: {{type: uid, uid: {uid}}}, access: read_write, created_at: 5}}]\n\
+                 \x20 - id: shared\n    name: proj\n    data_path: /s\n    acl: [{{principal: {{type: uid, uid: {uid}}}, access: read_only, share_as: from-bob}}]\n\
+                 \x20 - id: team\n    name: data\n    data_path: /t\n    created_at: 1\n    acl: [{{principal: {{type: group_name, name: \"{group}\"}}, access: read_only, created_at: 1}}]\n\
+                 \x20 - id: renamed\n    name: orig\n    data_path: /r\n    acl: [{{principal: {{type: group_name, name: \"{group}\"}}, access: read_only}}]\n"
+            ),
+            "      renamed: my-name\n",
+        );
+
+        let key = d.buckets_for_access_key("me").await.unwrap();
+        let person = d
+            .buckets_for_uid(uid)
+            .await
+            .unwrap()
+            .expect("the running uid has a passwd entry");
+
+        assert_eq!(key.views.len(), 3, "the fixture must resolve three buckets: {key:?}");
+        assert_eq!(key.shadowed.len(), 1, "the fixture must include a conflict: {key:?}");
+        assert_eq!(person, key);
+    }
+
+    #[tokio::test]
+    async fn an_access_key_grant_reaches_the_key_and_not_the_person() {
+        // Retired, and honoured on the S3 path until converted (companion
+        // §15 Q9). Two ways it could leak into the person's view, both covered:
+        // `legacy` is reached only through the access-key index, and `both` is
+        // reached by uid but also carries an access-key grant — which must add
+        // neither its write access nor its name.
+        let uid = my_uid();
+        let (d, _) = dir_for_me(&format!(
+            "  - id: legacy\n    name: old-grant\n    data_path: /l\n    acl: [{{principal: {{type: access_key, access_key: me}}, access: read_only}}]\n\
+             \x20 - id: both\n    name: canonical\n    data_path: /b\n    acl: [{{principal: {{type: uid, uid: {uid}}}, access: read_only}}, {{principal: {{type: access_key, access_key: me}}, access: read_write, share_as: key-name}}]\n"
+        ));
+
+        let key = d.buckets_for_access_key("me").await.unwrap();
+        assert_eq!(key.views.len(), 2, "the key sees both buckets: {key:?}");
+
+        let person = d.buckets_for_uid(uid).await.unwrap().expect("passwd entry");
+        assert!(person.shadowed.is_empty(), "{person:?}");
+        assert_eq!(person.views.len(), 1, "only the uid grant reaches the person: {person:?}");
+        let both = &person.views[0];
+        assert_eq!(both.bucket_id, "both");
+        assert_eq!(both.access, crate::directory::AccessLevel::ReadOnly);
+        assert_eq!(both.bucket_name, "canonical");
+    }
+
+    #[tokio::test]
+    async fn a_uid_without_a_passwd_entry_has_no_view() {
+        let (d, _) = dir_for_me("  []\n");
+        assert!(d.buckets_for_uid(3_999_999_999).await.unwrap().is_none());
     }
 
     #[tokio::test]

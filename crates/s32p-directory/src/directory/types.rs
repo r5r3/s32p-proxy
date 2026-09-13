@@ -88,7 +88,7 @@ pub enum AccessLevel {
     ReadWrite,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BucketView {
     pub bucket_id:   String,
     pub bucket_name: String,

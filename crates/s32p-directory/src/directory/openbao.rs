@@ -7,9 +7,10 @@ use s32p_support::utils::trim_slashes;
 
 use crate::{
     directory::{
-        AliasDoc, BucketDoc, Directory, UserDoc,
+        AliasDoc, BucketDoc, Directory, PersonDirectory, UserDoc,
         layout::{DirectoryLayout, IndexDoc, validate_access_key, validate_group_name},
         posix_groups::groups_for_user,
+        posix_users::account_for_uid,
         resolve::{Caller, Candidate, Resolved, effective_grant, resolve_visible},
     },
     openbao_client::{OpenBaoClient, build_openbao_http_client},
@@ -63,8 +64,35 @@ impl Directory for OpenBaoDirectory {
         let Some(user) = self.user_by_access_key(access_key).await? else {
             return Ok(Resolved::default());
         };
+        self.resolve_for(Some(access_key), user.uid, &user.username, user.gid).await
+    }
+}
 
-        let groups = groups_for_user(&user.username, user.gid)?;
+#[async_trait]
+impl PersonDirectory for OpenBaoDirectory {
+    async fn buckets_for_uid(&self, uid: u32) -> Result<Option<Resolved>> {
+        // Before any request: a uid the host does not know costs no directory
+        // read at all.
+        let Some(account) = account_for_uid(uid)? else {
+            return Ok(None);
+        };
+        self.resolve_for(None, uid, &account.username, account.gid).await.map(Some)
+    }
+}
+
+impl OpenBaoDirectory {
+    /// One resolution for either view: the key's when `access_key` is set, the
+    /// person's when it is not. The only difference is whether the access-key
+    /// index and access-key grants take part — which is what keeps the two views
+    /// equal for a key no access-key grant names.
+    async fn resolve_for(
+        &self,
+        access_key: Option<&str>,
+        uid: u32,
+        username: &str,
+        gid: u32,
+    ) -> Result<Resolved> {
+        let groups = groups_for_user(username, gid)?;
         let group_set: HashSet<String> = groups.into_iter().collect();
 
         // Two stages, each fanned out concurrently, because a cold resolution
@@ -88,7 +116,9 @@ impl Directory for OpenBaoDirectory {
 
         // Stage 1: every index this caller could be named in, plus their
         // aliases. All independent of each other.
-        let index_paths: Vec<String> = std::iter::once(self.layout.idx_access_key(access_key))
+        let index_paths: Vec<String> = access_key
+            .map(|ak| self.layout.idx_access_key(ak))
+            .into_iter()
             // Only groups a grant could name. NSS may report others, such as
             // `DOMAIN\group`: they can hold no grant, so reading their index is a
             // round trip for nothing, on a path the KV client would refuse.
@@ -99,7 +129,7 @@ impl Directory for OpenBaoDirectory {
                     .map(|g| self.layout.idx_group(g)),
             )
             // Grants addressed to the person rather than to this key.
-            .chain(std::iter::once(self.layout.idx_uid_grant(user.uid)))
+            .chain(std::iter::once(self.layout.idx_uid_grant(uid)))
             .collect();
 
         let indices = stream::iter(index_paths.into_iter().map(|path| async move {
@@ -113,7 +143,7 @@ impl Directory for OpenBaoDirectory {
         // on its own schedule and put a round trip back on a path that has
         // none. A user with no aliases is the common case and costs one read of
         // a missing key.
-        let alias_path = self.layout.aliases(user.uid);
+        let alias_path = self.layout.aliases(uid);
         let aliases = self.client.kv2_read_opt::<AliasDoc>(&self.kv_mount, &alias_path);
 
         let (indices, aliases) = tokio::try_join!(indices, aliases)?;
@@ -137,14 +167,14 @@ impl Directory for OpenBaoDirectory {
         for bucket in docs.into_iter().flatten() {
             // `flatten` already dropped the stale index entries (a bucket id
             // with no document).
-            let Some(grant) = effective_grant(&bucket, access_key, user.uid, &group_set) else {
+            let Some(grant) = effective_grant(&bucket, access_key, uid, &group_set) else {
                 continue; // stale provisioning
             };
             candidates.push(Candidate { bucket, grant });
         }
 
         let aliases = aliases.map(|d| d.names).unwrap_or_default();
-        let caller = Caller { access_key, uid: user.uid, aliases: &aliases };
+        let caller = Caller { access_key, uid, aliases: &aliases };
 
         // Name collisions hide the lower-priority claim instead of failing the
         // lookup; see `resolve` for the rules and the reasons.
@@ -186,5 +216,14 @@ mod tests {
         // The counterpart: a well-formed key does go to the server, so the
         // `None`s above are the check and not an unreachable server.
         assert!(dir.user_by_access_key("KEY").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_uid_without_a_passwd_entry_is_nobody_without_a_request() {
+        // The server is unreachable, so a request would be an `Err`: `None`
+        // proves the passwd check came first.
+        let nobody = 3_999_999_999;
+        assert!(crate::directory::posix_users::account_for_uid(nobody).unwrap().is_none());
+        assert!(unreachable().buckets_for_uid(nobody).await.expect("no request").is_none());
     }
 }

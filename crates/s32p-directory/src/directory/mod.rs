@@ -36,3 +36,25 @@ pub trait Directory: Send + Sync {
     /// the user — costs no extra backend read. See `resolve`.
     async fn buckets_for_access_key(&self, access_key: &str) -> Result<Resolved>;
 }
+
+/// A **person's** view: every bucket a uid can see, whichever of their
+/// credentials is asking (companion §6.1).
+///
+/// A trait of its own rather than a method on [`Directory`]. The data path
+/// resolves per access key and never asks for this, and the admin service that
+/// does reads uncached — so the caching decorator does not implement it, and
+/// cannot be handed to a caller that needs it.
+///
+/// It differs from [`Directory::buckets_for_access_key`] in exactly two ways. No
+/// access-key grant matches, because those belong to one key and are retired
+/// (companion §15 Q9). And the name and groups come from the host's passwd
+/// database, since a uid has no document of its own. For a key that no
+/// access-key grant names, the two views are equal, names and conflicts
+/// included.
+#[async_trait]
+pub trait PersonDirectory: Send + Sync {
+    /// `Ok(None)` if the uid has no passwd entry: a person who does not exist on
+    /// this host is refused, not handed an empty list. `Err` if the passwd or
+    /// group lookup itself failed.
+    async fn buckets_for_uid(&self, uid: u32) -> Result<Option<Resolved>>;
+}
