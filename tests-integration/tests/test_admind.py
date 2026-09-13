@@ -35,6 +35,9 @@ from s32p_test.admind import AdmindHarness
 # are all this value.
 MAX_CONNECTIONS = 256
 SLOW_CLIENT_TIMEOUT_SECS = 10
+# `auth::MAX_CONCURRENT_LOOKUPS` and `auth::LOOKUP_WAIT`.
+MAX_CONCURRENT_LOOKUPS = 16
+LOOKUP_WAIT_SECS = 2
 
 
 @pytest.fixture
@@ -250,8 +253,8 @@ def test_connections_beyond_the_cap_wait_for_a_slot(admind, tls_material):
     assert status == 401, "a slot should be free again once the held connections end"
 
 
-def _read_response_head(sock: ssl.SSLSocket) -> bytes:
-    """One complete response from a blocking socket; returns its head."""
+def _read_response(sock: ssl.SSLSocket) -> tuple[bytes, bytes]:
+    """One complete response from a blocking socket, as `(head, body)`."""
     buf = b""
     while b"\r\n\r\n" not in buf:
         chunk = sock.recv(4096)
@@ -263,13 +266,13 @@ def _read_response_head(sock: ssl.SSLSocket) -> bytes:
         chunk = sock.recv(4096)
         assert chunk, f"connection closed mid-body: {buf!r}"
         rest += chunk
-    return head
+    return head, rest
 
 
-def _stalled_body_request(host: str) -> bytes:
-    """The head of a request shaped well enough to get as far as reading its
-    body, declaring 100 bytes of it. The signature is wrong, which does not
-    matter: the body is read before the signature is checked."""
+def _shaped_request(host: str, *, content_length: int) -> bytes:
+    """The head of a request shaped well enough to pass every check made before
+    the directory lookup, reading the body it declares included. The signature
+    is wrong, which does not matter: it is checked after both."""
     stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ")
     auth = (
         f"AWS4-HMAC-SHA256 Credential=ANYKEY/{stamp[:8]}/us-east-1/s3/aws4_request, "
@@ -281,7 +284,7 @@ def _stalled_body_request(host: str) -> bytes:
         f"Authorization: {auth}\r\n"
         f"X-Amz-Date: {stamp}\r\n"
         f"X-Amz-Content-SHA256: {'0' * 64}\r\n"
-        "Content-Length: 100\r\n\r\n"
+        f"Content-Length: {content_length}\r\n\r\n"
     ).encode()
 
 
@@ -310,10 +313,10 @@ def test_a_client_that_stops_sending_is_disconnected(admind, tls_material):
 
     probes["keep-alive"] = tls()
     probes["keep-alive"].sendall(b"GET /v1/nope HTTP/1.1\r\nHost: admind\r\n\r\n")
-    assert _read_response_head(probes["keep-alive"]).startswith(b"HTTP/1.1 401")
+    assert _read_response(probes["keep-alive"])[0].startswith(b"HTTP/1.1 401")
 
     probes["body"] = tls()
-    probes["body"].sendall(_stalled_body_request(admind.host) + b"x" * 10)
+    probes["body"].sendall(_shaped_request(admind.host, content_length=100) + b"x" * 10)
 
     closed_at: dict[str, float] = {}
     received: dict[str, bytes] = {name: b"" for name in probes}
@@ -349,6 +352,57 @@ def test_a_client_that_stops_sending_is_disconnected(admind, tls_material):
         )
     assert received["body"].startswith(b"HTTP/1.1 400"), received["body"]
     assert b'{"error":"malformed_request"}' in received["body"], received["body"]
+
+
+def test_lookups_beyond_the_cap_are_refused_as_overloaded(tmp_path_factory, tls_material):
+    """At most `MAX_CONCURRENT_LOOKUPS` authentication lookups reach the
+    directory at once; the next request waits `LOOKUP_WAIT` and is refused.
+
+    None of these requests carries a valid credential, and that is the point:
+    authentication reads the key's document before it can check a signature, so
+    nothing keyed on the caller could bound them. The directory accepts
+    connections and never answers, like an OpenBao that has stalled.
+    """
+    cert, key = tls_material
+    # Listening, never accepting: the kernel completes the connection and the
+    # TLS handshake to OpenBao waits for a reply that does not come.
+    stalled_openbao = socket.create_server(("127.0.0.1", 0))
+    h = AdmindHarness(
+        session_dir=tmp_path_factory.mktemp("admind-lookup-cap"),
+        cert=cert,
+        key=key,
+        openbao_address=f"https://127.0.0.1:{stalled_openbao.getsockname()[1]}",
+    )
+    h.start()
+    ctx = ssl.create_default_context(cafile=str(cert))
+    held: list[ssl.SSLSocket] = []
+
+    def send() -> ssl.SSLSocket:
+        raw = socket.create_connection((h.host, h.port), timeout=15)
+        s = ctx.wrap_socket(raw, server_hostname=h.host)
+        s.sendall(_shaped_request(h.host, content_length=0))
+        held.append(s)
+        return s
+
+    try:
+        for _ in range(MAX_CONCURRENT_LOOKUPS):
+            send()
+        time.sleep(0.5)  # for every one of them to be waiting on the directory
+
+        started = time.monotonic()
+        head, body = _read_response(send())
+        waited = time.monotonic() - started
+
+        assert head.startswith(b"HTTP/1.1 503"), head
+        assert json.loads(body) == {"error": "overloaded"}
+        assert LOOKUP_WAIT_SECS * 0.75 <= waited < LOOKUP_WAIT_SECS + 3, (
+            f"refused after {waited:.1f}s; expected about {LOOKUP_WAIT_SECS}s"
+        )
+    finally:
+        for s in held:
+            s.close()
+        h.stop()
+        stalled_openbao.close()
 
 
 def test_a_group_readable_tls_key_is_refused(tmp_path_factory, tls_material):

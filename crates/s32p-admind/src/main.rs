@@ -112,7 +112,7 @@ fn main() -> Result<()> {
                 "s32p-admind listening (TLS only)"
             );
 
-            let app = server::router(auth::AuthState { directory });
+            let app = server::router(auth::AuthState::new(directory));
             server::serve(listener, tls, sources, app, server::shutdown_signal()).await
         })
 }

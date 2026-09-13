@@ -14,7 +14,8 @@
 //! 1. `Authorization` parses, and its scope names service `s3`;
 //! 2. the payload is declared signed — a hex digest, itself a signed header;
 //! 3. the body is read, bounded by [`MAX_BODY_BYTES`];
-//! 4. the access key is looked up and the signature verified;
+//! 4. the access key is looked up — at most [`MAX_CONCURRENT_LOOKUPS`] at once —
+//!    and the signature verified;
 //! 5. the body is compared with the declared digest.
 //!
 //! The body is read before the caller is known because the signature covers its
@@ -44,6 +45,7 @@ use s32p_support::{
     HEADER_SIGV4_MAX_SKEW, RequestTimeSkewed, SignedPayloadError, check_signed_payload_header,
     parse_authorization, verify_payload_matches, verify_sigv4_header_only,
 };
+use tokio::sync::Semaphore;
 
 /// The largest request body accepted, in bytes.
 ///
@@ -59,6 +61,28 @@ pub const MAX_BODY_BYTES: usize = 64 * 1024;
 /// read here, so this is where a client trickling a body it declared is cut
 /// off. Without it, one byte a minute holds a connection slot indefinitely.
 pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Directory lookups authentication may have in flight at once, across every
+/// caller.
+///
+/// Authentication has to read the key's document before the signature can be
+/// checked, so every request with a well-formed `Authorization` header — an
+/// unknown key included — costs an OpenBao read, and that OpenBao is the one
+/// the proxy's data path depends on. No limit keyed on the caller can bound
+/// that: the uid is known only after the read, and every user of a login node
+/// shares its source address. This cap bounds it whoever is sending
+/// (companion §8.3). Sixteen is the bound one resolution's fan-out already
+/// holds itself to against OpenBao.
+///
+/// It protects the directory, not this service: a flood still crowds out
+/// legitimate callers for as long as it lasts.
+pub const MAX_CONCURRENT_LOOKUPS: usize = 16;
+
+/// How long a request waits for a lookup slot before it is refused as
+/// `overloaded`. Long enough to absorb a burst — a page issues its calls
+/// concurrently — and short enough that a flood turns into quick refusals
+/// rather than connections held open.
+pub const LOOKUP_WAIT: Duration = Duration::from_secs(2);
 
 /// The SigV4 service every client signs for.
 ///
@@ -93,6 +117,15 @@ pub struct AuthState {
     /// Uncached: this service answers at human request rates, and a cached
     /// answer could lag a mutation it has just made (companion §6.2).
     pub directory: Arc<dyn Directory>,
+    /// The slots of [`MAX_CONCURRENT_LOOKUPS`]. Shared by every clone of the
+    /// state, so the cap is process-wide rather than per connection.
+    lookups:       Arc<Semaphore>,
+}
+
+impl AuthState {
+    pub fn new(directory: Arc<dyn Directory>) -> Self {
+        Self { directory, lookups: Arc::new(Semaphore::new(MAX_CONCURRENT_LOOKUPS)) }
+    }
 }
 
 pub async fn authenticate(
@@ -140,16 +173,26 @@ pub async fn authenticate(
             }
         };
 
-    // 4. The caller.
-    let user = match state.directory.user_by_access_key(&auth.access_key).await {
-        Ok(u) => u,
-        Err(e) => {
-            tracing::warn!(
-                access_key = %auth.access_key,
-                error = %format!("{e:#}"),
-                "directory lookup failed during authentication"
-            );
-            return reply(ErrorCode::Internal);
+    // 4. The caller, in one of a bounded number of lookup slots. The slot is
+    //    held for the lookup alone and given back before anything else.
+    let user = {
+        let _slot = match tokio::time::timeout(LOOKUP_WAIT, state.lookups.acquire()).await {
+            Ok(slot) => slot.expect("the semaphore is never closed"),
+            Err(_) => {
+                let reason = format!("no directory lookup slot within {LOOKUP_WAIT:?}");
+                return refuse(ErrorCode::Overloaded, Some(&auth.access_key), &reason);
+            }
+        };
+        match state.directory.user_by_access_key(&auth.access_key).await {
+            Ok(u) => u,
+            Err(e) => {
+                tracing::warn!(
+                    access_key = %auth.access_key,
+                    error = %format!("{e:#}"),
+                    "directory lookup failed during authentication"
+                );
+                return reply(ErrorCode::Internal);
+            }
         }
     };
     let secret = user.as_ref().map_or(DECOY_SECRET, |u| u.secret_key.as_str());
@@ -231,7 +274,28 @@ mod tests {
         let yaml = "version: 1\nusers:\n  - access_key: KNOWNKEY\n    secret_key: known-secret\n    \
                     username: someone\n    uid: 4242\n    gid: 4242\nbuckets: []\n";
         let dir = s32p_directory::yaml::YamlDirectory::from_str(yaml).expect("test directory");
-        crate::server::router(AuthState { directory: Arc::new(dir) })
+        crate::server::router(AuthState::new(Arc::new(dir)))
+    }
+
+    /// A directory whose lookups never return: an OpenBao that has stopped
+    /// answering.
+    struct Stalled;
+
+    #[async_trait::async_trait]
+    impl Directory for Stalled {
+        async fn user_by_access_key(
+            &self,
+            _: &str,
+        ) -> anyhow::Result<Option<s32p_directory::UserDoc>> {
+            std::future::pending().await
+        }
+
+        async fn buckets_for_access_key(
+            &self,
+            _: &str,
+        ) -> anyhow::Result<s32p_directory::Resolved> {
+            std::future::pending().await
+        }
     }
 
     fn amz_now() -> (String, String) {
@@ -271,7 +335,13 @@ mod tests {
     }
 
     async fn answer(request: Request<Body>) -> (StatusCode, String) {
-        let response = app().oneshot(request).await.expect("the router is infallible");
+        answer_with(app(), request).await
+    }
+
+    /// For tests that need state shared across requests: every router built by
+    /// `app()` has lookup slots of its own.
+    async fn answer_with(router: axum::Router, request: Request<Body>) -> (StatusCode, String) {
+        let response = router.oneshot(request).await.expect("the router is infallible");
         let status = response.status();
         let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
         (status, String::from_utf8(body.to_vec()).unwrap())
@@ -348,5 +418,43 @@ mod tests {
         .await
         .expect("a stalled body must be cut off, not waited for");
         assert_eq!(answered, (StatusCode::BAD_REQUEST, code("malformed_request")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_beyond_the_cap_is_refused_as_overloaded() {
+        let state = AuthState::new(Arc::new(Stalled));
+        let router = crate::server::router(state.clone());
+        let request = || shaped("ANYKEY", "s3", amz_now(), Some(EMPTY_SHA256), vec![]);
+
+        for _ in 0..MAX_CONCURRENT_LOOKUPS {
+            let (r, req) = (router.clone(), request());
+            tokio::spawn(async move { answer_with(r, req).await });
+        }
+        // Until every slot is held by a lookup that will never finish. Bounded,
+        // so a slot that is not held across the lookup fails here, not hangs.
+        for _ in 0..100_000 {
+            if state.lookups.available_permits() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(state.lookups.available_permits(), 0, "the stalled lookups must hold the slots");
+
+        let answered = tokio::time::timeout(LOOKUP_WAIT * 2, answer_with(router, request()))
+            .await
+            .expect("a request beyond the cap must be refused, not queued indefinitely");
+        assert_eq!(answered, (StatusCode::SERVICE_UNAVAILABLE, code("overloaded")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_lookup_gives_its_slot_back() {
+        let router = app();
+        for _ in 0..MAX_CONCURRENT_LOOKUPS * 2 {
+            let r = shaped("NOSUCHKEY", "s3", amz_now(), Some(EMPTY_SHA256), vec![]);
+            assert_eq!(
+                answer_with(router.clone(), r).await,
+                (StatusCode::UNAUTHORIZED, code("invalid_credentials"))
+            );
+        }
     }
 }

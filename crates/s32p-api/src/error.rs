@@ -54,6 +54,14 @@ pub enum ErrorCode {
     /// Something failed on the server. The response says nothing more; the
     /// details are in the service's log and audit event.
     Internal,
+    /// The service is at its limit for work that reaches the directory, and
+    /// refused the request rather than queue it further.
+    ///
+    /// **Not about this client**: nothing it sent was wrong, and a retry after a
+    /// moment may succeed. Distinct from a throttle aimed at one caller, which
+    /// would be a code of its own — a client cannot act on "you are sending too
+    /// much" and "everyone is" the same way (companion §8.3).
+    Overloaded,
 }
 
 impl ErrorCode {
@@ -69,6 +77,7 @@ impl ErrorCode {
         ErrorCode::BodyHashMismatch,
         ErrorCode::NotFound,
         ErrorCode::Internal,
+        ErrorCode::Overloaded,
     ];
 
     /// The wire form — the same string serde produces, and the key the SPA's
@@ -82,6 +91,7 @@ impl ErrorCode {
             ErrorCode::BodyHashMismatch => "body_hash_mismatch",
             ErrorCode::NotFound => "not_found",
             ErrorCode::Internal => "internal",
+            ErrorCode::Overloaded => "overloaded",
         }
     }
 
@@ -100,6 +110,7 @@ impl ErrorCode {
             | ErrorCode::BodyHashMismatch => StatusCode::BAD_REQUEST,
             ErrorCode::NotFound => StatusCode::NOT_FOUND,
             ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 }
@@ -213,10 +224,11 @@ mod tests {
                 | ErrorCode::UnsignedPayload
                 | ErrorCode::BodyHashMismatch
                 | ErrorCode::NotFound
-                | ErrorCode::Internal => {}
+                | ErrorCode::Internal
+                | ErrorCode::Overloaded => {}
             }
         }
-        assert_eq!(ErrorCode::ALL.len(), 7, "a new variant belongs in ALL too");
+        assert_eq!(ErrorCode::ALL.len(), 8, "a new variant belongs in ALL too");
 
         // No duplicates, and no two variants sharing a wire form.
         let mut seen: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();

@@ -38,4 +38,6 @@ tempfile = "3"
 # A request body that never arrives, and a paused clock to time it out against
 # without waiting the timeout out.
 futures-util = "0.3"
+# A directory whose lookups never return, for the lookup cap.
+async-trait = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
