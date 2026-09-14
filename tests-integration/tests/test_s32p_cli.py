@@ -369,3 +369,110 @@ def test_an_unusable_address_is_refused_before_the_secret_is_read(world):
     assert run.returncode == 1, run.stdout
     assert "must use https" in run.stderr, run.stderr
     assert "no secret" not in run.stderr, run.stderr
+
+
+# ---------------------------------------------------------------------------
+# `s32p keys`
+# ---------------------------------------------------------------------------
+
+
+def _keys(world, home: Path, *args: str, stdin: str = "") -> subprocess.CompletedProcess[str]:
+    return s32p("--config", str(world.site), "keys", *args, stdin=stdin, home=home)
+
+
+def _listed(world, home: Path) -> dict[str, dict]:
+    run = s32p("--config", str(world.site), "--json", "keys", stdin="", home=home)
+    assert run.returncode == 0, run.stderr
+    return {k["access_key"]: k for k in json.loads(run.stdout)["keys"]}
+
+
+def _scope_cell(world, home: Path, key: str) -> str:
+    run = _keys(world, home)
+    assert run.returncode == 0, run.stderr
+    [row] = [r for r in _cells(run.stdout) if r[0] == key]
+    return row[-1]
+
+
+def _secret_shown(run: subprocess.CompletedProcess[str]) -> str:
+    assert run.returncode == 0, run.stderr
+    found = re.search(r"^secret key: (\S+)$", run.stdout, re.MULTILINE)
+    assert found, run.stdout
+    return found.group(1)
+
+
+def _signs(world, access_key: str, secret: str) -> bool:
+    run = s32p(
+        "--config", str(world.site), "--access-key", access_key, "buckets", stdin=secret + "\n"
+    )
+    return run.returncode == 0
+
+
+def test_a_key_is_created_scoped_rotated_and_deleted_with_a_login(world, tmp_path):
+    assert _login(world, tmp_path).returncode == 0
+    name = f"{world.me.pw_name}-cli"
+
+    created = _keys(world, tmp_path, "create", "cli", stdin=PASSWORD + "\n")
+    secret = _secret_shown(created)
+    assert created.stdout.startswith(f"Created key {name}.\n"), created.stdout
+    assert PASSWORD not in created.stdout + created.stderr
+    assert _signs(world, name, secret), "the secret printed is the key's"
+    assert _scope_cell(world, tmp_path, name) == "all buckets"
+
+    # By the name `s32p buckets` shows, and the bucket a conflict hides by its id.
+    scoped = _keys(world, tmp_path, "scope", name, "data", "cli-clash")
+    assert scoped.returncode == 0, scoped.stderr
+    assert scoped.stdout.startswith(
+        f"Key {name} now reaches cli-clash (hidden), data."
+    ), scoped.stdout
+    assert _listed(world, tmp_path)[name]["scope"] == ["cli-clash", "cli-mine"]
+    assert _scope_cell(world, tmp_path, name) == "cli-clash (hidden), data"
+
+    # A shown bucket's id is not its name.
+    unknown = _keys(world, tmp_path, "scope", name, "cli-mine", "nope")
+    assert unknown.returncode == 1, unknown.stdout
+    assert 'no bucket named "cli-mine", "nope"' in unknown.stderr, unknown.stderr
+    assert _listed(world, tmp_path)[name]["scope"] == ["cli-clash", "cli-mine"], "unchanged"
+
+    unscoped = _keys(world, tmp_path, "scope", name, "--all")
+    assert unscoped.returncode == 0, unscoped.stderr
+    assert "scope" not in _listed(world, tmp_path)[name]
+
+    rotated = _keys(world, tmp_path, "rotate", name, stdin=PASSWORD + "\n")
+    new_secret = _secret_shown(rotated)
+    assert rotated.stdout.startswith(f"New secret for key {name}.\n"), rotated.stdout
+    assert new_secret != secret
+    assert _signs(world, name, new_secret) and not _signs(world, name, secret)
+
+    deleted = _keys(world, tmp_path, "rm", name, stdin=PASSWORD + "\n")
+    assert (deleted.returncode, deleted.stdout) == (
+        0, f"Deleted key {name}. S3 stops accepting it within 30 seconds.\n"
+    ), deleted.stderr
+    assert name not in _listed(world, tmp_path)
+    assert not _signs(world, name, new_secret)
+
+
+def test_a_change_to_a_key_is_refused_before_the_password_is_read(world, tmp_path):
+    """Nothing on stdin: had `s32p` read the password first, it would say none was
+    given. Each refusal names its reason instead."""
+    with_key = s32p(
+        "--config", str(world.site), "--access-key", KEY, "keys", "rm", KEY, stdin=""
+    )
+    assert with_key.returncode == 1, with_key.stdout
+    assert "changing a key needs your login" in with_key.stderr, with_key.stderr
+
+    assert _login(world, tmp_path).returncode == 0
+    for args, said in [
+        (("rm", "no-such-key"), 'you have no key named "no-such-key"'),
+        (("rotate", "../buckets"), "cannot be a key's name"),
+        (("create", "a b"), "that suffix cannot name a key"),
+        (("scope", KEY, "nope"), 'no bucket named "nope"'),
+    ]:
+        run = _keys(world, tmp_path, *args)
+        assert run.returncode == 1, (args, run.stdout)
+        assert said in run.stderr and "no secret" not in run.stderr, (args, run.stderr)
+
+    wrong = _keys(world, tmp_path, "create", "cli-wrong", stdin="not-the-password\n")
+    assert wrong.returncode == 1, wrong.stdout
+    assert wrong.stderr.startswith("s32p: the password is wrong (invalid_password"), wrong.stderr
+    assert "not-the-password" not in wrong.stderr
+    assert f"{world.me.pw_name}-cli-wrong" not in _listed(world, tmp_path)

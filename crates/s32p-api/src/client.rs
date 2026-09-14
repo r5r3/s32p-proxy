@@ -17,10 +17,16 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use http::{Method, Request, StatusCode, Uri};
-use serde::de::DeserializeOwned;
+use http::{HeaderValue, Method, Request, StatusCode, Uri};
+use serde::{Serialize, de::DeserializeOwned};
 
-use crate::{ApiError, BucketsResponse, ConflictsResponse, LoginRequest, LoginResponse, paths};
+use crate::{
+    ApiError, BucketsResponse, ConflictsResponse, LoginRequest, LoginResponse,
+    credentials::{
+        CreateKeyRequest, IssuedKey, KeyView, KeysResponse, PasswordRequest, ScopeRequest,
+    },
+    paths,
+};
 
 /// The region in the SigV4 scope. `admind` does not check it, but a scope needs
 /// one, and this is the value S3 signers default to.
@@ -193,6 +199,69 @@ impl Client {
         decode_no_content(status, &body)
     }
 
+    /// `GET /v1/credentials/self`: the caller's keys, never a secret.
+    pub async fn keys(&self, credentials: &Credentials) -> Result<KeysResponse, ClientError> {
+        self.get(credentials, paths::CREDENTIALS_SELF).await
+    }
+
+    /// `POST /v1/credentials`: a new key and its secret, if the password is
+    /// right.
+    ///
+    /// Signed with a portal token. Allowed [`LOGIN_TIMEOUT`], as is every call
+    /// carrying a password: it is checked as at login, after the same delay.
+    pub async fn create_key(
+        &self,
+        token: &Credentials,
+        create: &CreateKeyRequest,
+    ) -> Result<IssuedKey, ClientError> {
+        let request = self.with_password(token, Method::POST, paths::CREDENTIALS, create)?;
+        let (status, body) = self.send(request).await?;
+        decode(status, &body)
+    }
+
+    /// `POST /v1/credentials/{access_key}/rotate`: a new secret for one of the
+    /// caller's keys. Like [`Self::create_key`].
+    pub async fn rotate_key(
+        &self,
+        token: &Credentials,
+        access_key: &str,
+        password: &PasswordRequest,
+    ) -> Result<IssuedKey, ClientError> {
+        let path = paths::credential_rotate(access_key);
+        let request = self.with_password(token, Method::POST, &path, password)?;
+        let (status, body) = self.send(request).await?;
+        decode(status, &body)
+    }
+
+    /// `DELETE /v1/credentials/{access_key}`: one of the caller's keys gone. Like
+    /// [`Self::create_key`].
+    pub async fn delete_key(
+        &self,
+        token: &Credentials,
+        access_key: &str,
+        password: &PasswordRequest,
+    ) -> Result<(), ClientError> {
+        let path = paths::credential(access_key);
+        let request = self.with_password(token, Method::DELETE, &path, password)?;
+        let (status, body) = self.send(request).await?;
+        decode_no_content(status, &body)
+    }
+
+    /// `PUT /v1/credentials/{access_key}/scope`: one of the caller's keys
+    /// confined to some of their buckets, or given all of them back. Signed with
+    /// a portal token; no password.
+    pub async fn set_key_scope(
+        &self,
+        token: &Credentials,
+        access_key: &str,
+        scope: &ScopeRequest,
+    ) -> Result<KeyView, ClientError> {
+        let path = paths::credential_scope(access_key);
+        let request = self.signed_json(token, Method::PUT, &path, scope)?;
+        let (status, body) = self.send(request).await?;
+        decode(status, &body)
+    }
+
     async fn get<T: DeserializeOwned>(
         &self,
         credentials: &Credentials,
@@ -224,6 +293,39 @@ impl Client {
             .map_err(|e| ClientError::InvalidConfig(format!("login request: {e}")))?;
         let mut request = reqwest::Request::try_from(request).map_err(ClientError::Transport)?;
         *request.timeout_mut() = Some(LOGIN_TIMEOUT);
+        Ok(request)
+    }
+
+    /// [`Self::signed_json`] for a request carrying a password, with the longer
+    /// timeout its check needs.
+    fn with_password<T: Serialize>(
+        &self,
+        token: &Credentials,
+        method: Method,
+        path: &str,
+        request: &T,
+    ) -> Result<reqwest::Request, ClientError> {
+        let mut request = self.signed_json(token, method, path, request)?;
+        *request.timeout_mut() = Some(LOGIN_TIMEOUT);
+        Ok(request)
+    }
+
+    /// A JSON request for `path`, signed now with `credentials`.
+    fn signed_json<T: Serialize>(
+        &self,
+        credentials: &Credentials,
+        method: Method,
+        path: &str,
+        request: &T,
+    ) -> Result<reqwest::Request, ClientError> {
+        // The error cannot carry a password: serialising strings does not fail.
+        let body = serde_json::to_vec(request)
+            .map_err(|e| ClientError::InvalidConfig(format!("request for {path}: {e}")))?;
+        let mut request = self.signed(credentials, method, path, body)?;
+        // Not a signed header, so it may follow the signature.
+        request
+            .headers_mut()
+            .insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
         Ok(request)
     }
 
@@ -443,6 +545,35 @@ mod tests {
             ),
             "{gone:?}"
         );
+    }
+
+    #[test]
+    fn a_key_change_is_signed_json_and_one_with_a_password_waits_as_long_as_a_login() {
+        let client = Client::new("https://admind.example", Trust::SystemRoots).unwrap();
+        let token = Credentials::new("ASIATOKEN", "token-secret");
+        let sent = |request: &reqwest::Request| {
+            request.body().and_then(|b| b.as_bytes()).expect("a buffered body").to_vec()
+        };
+
+        let password = PasswordRequest { password: "pw".into() };
+        let delete = client
+            .with_password(&token, Method::DELETE, &paths::credential("alice-ci"), &password)
+            .unwrap();
+        assert_eq!(delete.method(), Method::DELETE);
+        assert_eq!(delete.url().as_str(), "https://admind.example/v1/credentials/alice-ci");
+        let authorization = delete.headers()["authorization"].to_str().unwrap();
+        assert!(authorization.contains("Credential=ASIATOKEN/"), "{authorization}");
+        assert_eq!(delete.headers()["content-type"], "application/json");
+        assert_eq!(delete.timeout(), Some(&LOGIN_TIMEOUT));
+        assert_eq!(serde_json::from_slice::<PasswordRequest>(&sent(&delete)).unwrap(), password);
+
+        let unscope = ScopeRequest { bucket_ids: None };
+        let path = paths::credential_scope("alice-ci");
+        let scope = client.signed_json(&token, Method::PUT, &path, &unscope).unwrap();
+        assert_eq!(scope.method(), Method::PUT);
+        assert_eq!(scope.headers()["content-type"], "application/json");
+        assert_eq!(scope.timeout(), None, "no password: the client's own 30 seconds");
+        assert_eq!(sent(&scope), br#"{"bucket_ids":null}"#, "unscoping says so");
     }
 
     #[test]

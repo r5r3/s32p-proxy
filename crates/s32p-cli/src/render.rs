@@ -7,8 +7,8 @@ use std::path::Path;
 
 use anyhow::Result;
 use s32p_api::{
-    AccessLevel, BucketsResponse, ConflictEntry, ConflictsResponse, LoginResponse, NameSource,
-    Principal, UserRef,
+    AccessLevel, BucketsResponse, ConflictEntry, ConflictsResponse, IssuedKey, KeyView,
+    KeysResponse, LoginResponse, NameSource, Principal, UserRef,
 };
 use serde::Serialize;
 
@@ -61,6 +61,105 @@ pub fn logged_in(login: &LoginResponse, kept_in: &Path) -> String {
         duration(login.idle_timeout_secs),
         utc(login.expires_at_epoch_secs),
     )
+}
+
+/// Your keys: when each was made and last given a new secret, what it reaches,
+/// and how many you may hold. `seen` gives a scope's buckets their names;
+/// without it a scope shows its ids.
+pub fn keys(response: &KeysResponse, seen: Option<&BucketsResponse>) -> String {
+    if response.keys.is_empty() {
+        return format!(
+            "no keys; `s32p keys create` makes one (you may hold {})\n",
+            response.max_keys
+        );
+    }
+    let rows: Vec<Vec<String>> = response
+        .keys
+        .iter()
+        .map(|k| {
+            vec![
+                k.access_key.clone(),
+                date(k.created_at_epoch_secs),
+                date(k.rotated_at_epoch_secs),
+                reaches(k.scope.as_deref(), seen),
+            ]
+        })
+        .collect();
+    format!(
+        "{}\n{} of at most {} keys\n",
+        table(&["KEY", "CREATED", "ROTATED", "SCOPE"], &rows),
+        response.keys.len(),
+        response.max_keys
+    )
+}
+
+/// What a creation or a rotation sent: the key and its secret, which nothing
+/// shows again.
+pub fn issued(key: &IssuedKey, rotated: bool) -> String {
+    let (done, when) = if rotated {
+        (
+            "New secret for key",
+            "S3 accepts it, and stops accepting the old one, within 30 seconds: update every \
+             client that uses this key.",
+        )
+    } else {
+        ("Created key", "S3 accepts it within a few seconds.")
+    };
+    let access_key = printable(&key.access_key);
+    format!(
+        "{done} {access_key}.\n\naccess key: {access_key}\nsecret key: {}\n\nThe secret is shown \
+         only this once: keep it somewhere safe now. {when}\n",
+        printable(&key.secret_key)
+    )
+}
+
+pub fn deleted(access_key: &str) -> String {
+    format!("Deleted key {}. S3 stops accepting it within 30 seconds.\n", printable(access_key))
+}
+
+/// A scope just set, by the names of what it reaches.
+pub fn scoped(key: &KeyView, seen: &BucketsResponse) -> String {
+    let reaches = match key.scope.as_deref() {
+        None => "every bucket you can see".to_string(),
+        Some(ids) => reaches(Some(ids), Some(seen)),
+    };
+    format!(
+        "Key {} now reaches {}. S3 requests with it follow within about two minutes.\n",
+        printable(&key.access_key),
+        printable(&reaches)
+    )
+}
+
+/// A scope as a person reads it: the names of its buckets, the id of one a name
+/// conflict hides, and the id of one this person no longer sees, which the scope
+/// still names but no longer reaches.
+fn reaches(scope: Option<&[String]>, seen: Option<&BucketsResponse>) -> String {
+    let Some(ids) = scope else {
+        return "all buckets".to_string();
+    };
+    if ids.is_empty() {
+        return "no buckets".to_string();
+    }
+    let named = |id: &String| {
+        let Some(seen) = seen else {
+            return id.clone();
+        };
+        if let Some(shown) = seen.buckets.iter().find(|b| &b.bucket_id == id) {
+            shown.name.clone()
+        } else if seen.conflicts.iter().any(|c| &c.bucket_id == id) {
+            format!("{id} (hidden)")
+        } else {
+            format!("{id} (not visible)")
+        }
+    };
+    ids.iter().map(named).collect::<Vec<_>>().join(", ")
+}
+
+fn date(epoch_secs: Option<i64>) -> String {
+    match epoch_secs.and_then(|secs| u64::try_from(secs).ok()) {
+        Some(secs) => utc(secs),
+        None => "-".to_string(),
+    }
 }
 
 fn duration(secs: u64) -> String {
@@ -306,6 +405,70 @@ mod tests {
         assert_eq!(duration(60), "1 minute");
         assert_eq!(duration(600), "10 minutes");
         assert_eq!(duration(7200), "2 hours");
+    }
+
+    fn key(access_key: &str, scope: Option<&[&str]>) -> KeyView {
+        KeyView {
+            access_key:            access_key.into(),
+            // 1971-01-01 12:00 UTC.
+            created_at_epoch_secs: Some(365 * 86_400 + 12 * 3600),
+            rotated_at_epoch_secs: None,
+            scope:                 scope.map(|ids| ids.iter().map(|id| id.to_string()).collect()),
+        }
+    }
+
+    #[test]
+    fn the_key_table_shows_a_scope_by_the_names_you_see() {
+        let response = KeysResponse {
+            keys:     vec![
+                key("alice", None),
+                key("alice-ci", Some(&["b-2", "b-4", "b-gone"])),
+                key("alice-off", Some(&[])),
+            ],
+            max_keys: 5,
+        };
+        let text = keys(&response, Some(&sample()));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[0].split_whitespace().collect::<Vec<_>>(),
+            ["KEY", "CREATED", "ROTATED", "SCOPE"]
+        );
+        assert_eq!(column(lines[0], "CREATED"), column(lines[1], "1971-01-01 12:00 UTC"));
+        assert_eq!(column(lines[0], "ROTATED"), column(lines[1], "-  "));
+        assert!(lines[1].ends_with("all buckets"), "{:?}", lines[1]);
+        assert!(lines[2].ends_with("from-bob, b-4 (hidden), b-gone (not visible)"), "{text}");
+        assert!(lines[3].ends_with("no buckets"), "{:?}", lines[3]);
+        assert_eq!(&lines[4..], ["", "3 of at most 5 keys"]);
+
+        // Without the buckets, the ids.
+        assert!(keys(&response, None).contains("b-2, b-4, b-gone"));
+        let none = KeysResponse { keys: vec![], max_keys: 5 };
+        assert_eq!(keys(&none, None), "no keys; `s32p keys create` makes one (you may hold 5)\n");
+    }
+
+    #[test]
+    fn a_secret_is_shown_once_with_what_to_do_about_it() {
+        let issued_key = IssuedKey {
+            access_key:            "alice-ci".into(),
+            secret_key:            "the-secret".into(),
+            created_at_epoch_secs: Some(1),
+            rotated_at_epoch_secs: None,
+        };
+        let created = issued(&issued_key, false);
+        assert!(created.starts_with("Created key alice-ci.\n"), "{created}");
+        assert_eq!(created.matches("the-secret").count(), 1, "{created}");
+        assert!(created.contains("\nsecret key: the-secret\n"), "{created}");
+        let rotated = issued(&issued_key, true);
+        assert!(rotated.starts_with("New secret for key alice-ci.\n"), "{rotated}");
+        assert!(rotated.contains("update every client"), "{rotated}");
+    }
+
+    #[test]
+    fn a_scope_just_set_says_what_it_reaches() {
+        let unscoped = scoped(&key("alice-ci", None), &sample());
+        assert!(unscoped.starts_with("Key alice-ci now reaches every bucket you can see."));
+        let narrowed = scoped(&key("alice-ci", Some(&["b-1", "b-3"])), &sample());
+        assert!(narrowed.starts_with("Key alice-ci now reaches data, team."), "{narrowed}");
     }
 
     #[test]

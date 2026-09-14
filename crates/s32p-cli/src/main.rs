@@ -6,9 +6,11 @@
 //! service's address and CA ([`config`]). `s32p login` trades a password for a
 //! token, kept for the other commands to sign with ([`session`]); an access key
 //! given as a flag signs instead, its secret typed or piped ([`secret`]). A table
-//! or the service's JSON comes out ([`render`]).
+//! or the service's JSON comes out ([`render`]). `s32p keys` lists your keys with
+//! either, and changes them with the login only ([`keys`]).
 
 mod config;
+mod keys;
 mod render;
 mod secret;
 mod session;
@@ -17,7 +19,10 @@ use std::{path::PathBuf, process::ExitCode, time::SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
-use s32p_api::{Client, ClientError, Credentials, ErrorCode, LoginRequest};
+use s32p_api::{
+    Client, ClientError, CreateKeyRequest, Credentials, ErrorCode, LoginRequest, PasswordRequest,
+    ScopeRequest,
+};
 use session::StoredToken;
 use tokio::runtime::Runtime;
 
@@ -64,6 +69,36 @@ enum Command {
     Buckets,
     /// Only the buckets a name conflict hides
     Conflicts,
+    /// Your keys; with a subcommand, a change to one, which needs your login
+    Keys {
+        #[command(subcommand)]
+        change: Option<KeyChange>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum KeyChange {
+    /// Create a key and print its secret, once. Asks for your password
+    Create {
+        /// Name the key <username>-<suffix>; without one, it is named like your
+        /// username
+        suffix: Option<String>,
+    },
+    /// Give a key a new secret and print it, once. Asks for your password
+    Rotate { key: String },
+    /// Delete a key. Asks for your password
+    Rm { key: String },
+    /// Confine a key to some of your buckets, or give it every one back
+    Scope {
+        key:     String,
+        /// Buckets by the names `s32p buckets` shows; one a name conflict hides,
+        /// by its BUCKET ID
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        buckets: Vec<String>,
+        /// Every bucket you can see, as for a key without a scope
+        #[arg(long)]
+        all:     bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -124,7 +159,126 @@ fn run(cli: Cli) -> Result<()> {
             print!("{output}");
             Ok(())
         }
+        Command::Keys { change: None } => {
+            let signer = Signer::choose(cli.access_key, admin_url)?;
+            let credentials = signer.credentials();
+            let response =
+                runtime.block_on(client.keys(&credentials)).map_err(|e| signer.refused(e))?;
+            let output = if cli.json {
+                render::json(&response)?
+            } else {
+                // Names for a scope's bucket ids, asked for only when a key has one.
+                let seen = if response.keys.iter().any(|k| k.scope.is_some()) {
+                    let seen = runtime
+                        .block_on(client.buckets(&credentials))
+                        .map_err(|e| signer.refused(e))?;
+                    Some(seen)
+                } else {
+                    None
+                };
+                render::keys(&response, seen.as_ref())
+            };
+            print!("{output}");
+            Ok(())
+        }
+        Command::Keys { change: Some(change) } => {
+            login_only(cli.access_key.as_deref())?;
+            change_key(&client, &runtime, admin_url, change, cli.json)
+        }
     }
+}
+
+/// `s32p keys create|rotate|rm|scope`: a change to one of your keys, signed with
+/// your login.
+///
+/// Everything that can be refused without the password is refused before it is
+/// asked for: a name that cannot be a key, a key that is not one of yours, a
+/// scope naming a bucket you do not see.
+fn change_key(
+    client: &Client,
+    runtime: &Runtime,
+    admin_url: &str,
+    change: KeyChange,
+    json: bool,
+) -> Result<()> {
+    if json && matches!(change, KeyChange::Rm { .. }) {
+        bail!("--json has nothing to print for `s32p keys rm`");
+    }
+    let path = session::default_path()?;
+    let token = usable_token(session::load(&path)?, admin_url, SystemTime::now())?;
+    let username = token.username.clone();
+    let signer = Signer::Token { token, path };
+    let credentials = signer.credentials();
+    let refused = |e| signer.explained(e, Call::KeyChange);
+    let password_for = |doing: &str| secret::read(&format!("Password for {username} ({doing}): "));
+
+    let output = match change {
+        KeyChange::Create { suffix } => {
+            let name = keys::new_key_name(&username, suffix.as_deref())?;
+            let password = password_for(&format!("to create {name}"))?;
+            let issued = runtime
+                .block_on(client.create_key(&credentials, &CreateKeyRequest { suffix, password }))
+                .map_err(refused)?;
+            if json { render::json(&issued)? } else { render::issued(&issued, false) }
+        }
+        KeyChange::Rotate { key } => {
+            let key = own_key(client, runtime, &signer, &key)?;
+            let password = PasswordRequest { password: password_for(&format!("to rotate {key}"))? };
+            let issued = runtime
+                .block_on(client.rotate_key(&credentials, key, &password))
+                .map_err(refused)?;
+            if json { render::json(&issued)? } else { render::issued(&issued, true) }
+        }
+        KeyChange::Rm { key } => {
+            let key = own_key(client, runtime, &signer, &key)?;
+            let password = PasswordRequest { password: password_for(&format!("to delete {key}"))? };
+            runtime
+                .block_on(client.delete_key(&credentials, key, &password))
+                .map_err(refused)?;
+            render::deleted(key)
+        }
+        KeyChange::Scope { key, buckets, all } => {
+            let key = keys::key_name(&key)?;
+            let seen = runtime.block_on(client.buckets(&credentials)).map_err(refused)?;
+            let bucket_ids = if all { None } else { Some(keys::bucket_ids(&buckets, &seen)?) };
+            let scoped = runtime
+                .block_on(client.set_key_scope(&credentials, key, &ScopeRequest { bucket_ids }))
+                .map_err(refused)?;
+            if json { render::json(&scoped)? } else { render::scoped(&scoped, &seen) }
+        }
+    };
+    print!("{output}");
+    Ok(())
+}
+
+/// `key`, once the service lists it as one of yours: any other name is refused
+/// before a password is typed for it.
+fn own_key<'a>(
+    client: &Client,
+    runtime: &Runtime,
+    signer: &Signer,
+    key: &'a str,
+) -> Result<&'a str> {
+    let key = keys::key_name(key)?;
+    let listed = runtime
+        .block_on(client.keys(&signer.credentials()))
+        .map_err(|e| signer.explained(e, Call::KeyChange))?;
+    if !listed.keys.iter().any(|k| k.access_key == key) {
+        bail!("you have no key named {key:?}; `s32p keys` lists yours");
+    }
+    Ok(key)
+}
+
+/// A change to a key is signed with a login only — `admind` refuses an access
+/// key — so `--access-key` is refused before any secret is read for it.
+fn login_only(access_key: Option<&str>) -> Result<()> {
+    if access_key.is_some() {
+        bail!(
+            "changing a key needs your login, not an access key: run `s32p login`, and leave out \
+             --access-key"
+        );
+    }
+    Ok(())
 }
 
 /// `s32p login`: a password for a token, kept for the other commands.
@@ -183,7 +337,9 @@ fn logout(client: &Client, runtime: &Runtime, admin_url: &str) -> Result<()> {
 /// `--access-key` and `--json` belong to the commands that read.
 fn no_signing_flags(access_key: Option<&str>, json: bool, command: &str) -> Result<()> {
     if access_key.is_some() {
-        bail!("--access-key signs `buckets` and `conflicts`; `s32p {command}` does not use it");
+        bail!(
+            "--access-key signs `buckets`, `conflicts` and `keys`; `s32p {command}` does not use it"
+        );
     }
     if json {
         bail!("--json has nothing to print for `s32p {command}`");
@@ -227,21 +383,25 @@ impl Signer {
         }
     }
 
-    /// The error a call signed this way came back with, explained. A token the
-    /// service refuses as a credential is removed: it will never work again.
+    /// The error a read signed this way came back with, explained.
     fn refused(&self, error: ClientError) -> anyhow::Error {
-        match self {
-            Self::Key(_) => explain(error, Call::Key),
-            Self::Token { path, .. } => {
-                if matches!(&error, ClientError::Api(e) if e.error == ErrorCode::InvalidCredentials)
-                    && let Err(removing) = session::remove(path)
-                {
-                    return removing
-                        .context("your login has ended, and its file could not be removed");
-                }
-                explain(error, Call::Token)
-            }
+        let call = match self {
+            Self::Key(_) => Call::Key,
+            Self::Token { .. } => Call::Token,
+        };
+        self.explained(error, call)
+    }
+
+    /// The error a `call` signed this way came back with, explained. A token the
+    /// service refuses as a credential is removed: it will never work again.
+    fn explained(&self, error: ClientError, call: Call) -> anyhow::Error {
+        if let Self::Token { path, .. } = self
+            && matches!(&error, ClientError::Api(e) if e.error == ErrorCode::InvalidCredentials)
+            && let Err(removing) = session::remove(path)
+        {
+            return removing.context("your login has ended, and its file could not be removed");
         }
+        explain(error, call)
     }
 }
 
@@ -278,12 +438,15 @@ fn install_crypto_provider() {
 }
 
 /// Which kind of call failed. The same code means different things to a person
-/// logging in and to one whose key or login signed a read.
+/// logging in, to one whose key or login signed a read, and to one changing a
+/// key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Call {
     Login,
     Key,
     Token,
+    /// A change to a key, which only a login signs.
+    KeyChange,
 }
 
 /// What went wrong, as a sentence for the person at the terminal, with the
@@ -302,7 +465,7 @@ fn explain(error: ClientError, call: Call) -> anyhow::Error {
     let sentence = match (api.error, call) {
         (ErrorCode::InvalidCredentials, Call::Login) => "the username or password is wrong",
         (ErrorCode::InvalidCredentials, Call::Key) => "the access key or its secret is wrong",
-        (ErrorCode::InvalidCredentials, Call::Token) => {
+        (ErrorCode::InvalidCredentials, Call::Token | Call::KeyChange) => {
             "your login has ended — it went unused too long, or the service restarted; run \
              `s32p login` again"
         }
@@ -315,6 +478,19 @@ fn explain(error: ClientError, call: Call) -> anyhow::Error {
         }
         (ErrorCode::NotEntitled, Call::Token) => {
             "your account does not exist on the service's host"
+        }
+        // The password is checked again, and with it whether the account may
+        // still use the service.
+        (ErrorCode::NotEntitled, Call::KeyChange) => {
+            "your account may no longer change keys: it no longer exists on the service's host \
+             under this name, or no longer has access to the service"
+        }
+        (ErrorCode::NotFound, Call::KeyChange) => {
+            "you have no key by that name, or the service cannot change keys; `s32p keys` lists \
+             yours"
+        }
+        (ErrorCode::TooManyAttempts, Call::KeyChange) => {
+            "too many password attempts; wait a minute and try again"
         }
         (ErrorCode::RequestExpired, _) => {
             "this machine's clock is more than 15 minutes off the service's; correct it and try again"
@@ -400,6 +576,47 @@ mod tests {
     }
 
     #[test]
+    fn keys_lists_without_a_subcommand_and_a_scope_is_buckets_or_all() {
+        let parsed = |args: &[&str]| Cli::try_parse_from([&["s32p", "keys"][..], args].concat());
+        assert!(matches!(parsed(&[]).unwrap().command, Command::Keys { change: None }));
+        assert!(matches!(
+            parsed(&["create", "ci"]).unwrap().command,
+            Command::Keys { change: Some(KeyChange::Create { suffix: Some(ref s) }) } if s == "ci"
+        ));
+        assert!(matches!(
+            parsed(&["scope", "alice-ci", "data", "team"]).unwrap().command,
+            Command::Keys { change: Some(KeyChange::Scope { ref buckets, all: false, .. }) }
+                if buckets == &["data", "team"]
+        ));
+        assert!(matches!(
+            parsed(&["scope", "alice-ci", "--all"]).unwrap().command,
+            Command::Keys { change: Some(KeyChange::Scope { all: true, .. }) }
+        ));
+        assert!(parsed(&["scope", "alice-ci"]).is_err(), "no scope given is not an empty one");
+        assert!(parsed(&["scope", "alice-ci", "data", "--all"]).is_err());
+    }
+
+    #[test]
+    fn a_change_to_a_key_refuses_an_access_key() {
+        let refused = login_only(Some("K")).unwrap_err().to_string();
+        assert!(refused.contains("run `s32p login`"), "{refused}");
+        assert!(login_only(None).is_ok());
+    }
+
+    #[test]
+    fn a_change_to_a_key_is_explained_as_one() {
+        let sentence =
+            |code, call| explain(ClientError::Api(ApiError::new(code)), call).to_string();
+        for code in [ErrorCode::NotFound, ErrorCode::NotEntitled, ErrorCode::TooManyAttempts] {
+            assert_ne!(sentence(code, Call::KeyChange), sentence(code, Call::Token), "{code:?}");
+        }
+        assert!(sentence(ErrorCode::NotFound, Call::KeyChange).contains("no key by that name"));
+        assert!(
+            sentence(ErrorCode::InvalidCredentials, Call::KeyChange).contains("run `s32p login`")
+        );
+    }
+
+    #[test]
     fn login_and_logout_refuse_the_flags_that_belong_to_reads() {
         assert!(no_signing_flags(Some("K"), false, "login").is_err());
         assert!(no_signing_flags(None, true, "logout").is_err());
@@ -433,7 +650,7 @@ mod tests {
 
     #[test]
     fn every_code_gets_a_sentence_for_every_kind_of_call() {
-        for call in [Call::Login, Call::Key, Call::Token] {
+        for call in [Call::Login, Call::Key, Call::Token, Call::KeyChange] {
             for code in ErrorCode::ALL {
                 let shown = explain(ClientError::Api(ApiError::new(*code)), call).to_string();
                 assert!(shown.ends_with(&format!("({})", code.as_str())), "{call:?}: {shown}");
