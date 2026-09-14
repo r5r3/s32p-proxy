@@ -14,6 +14,38 @@ pub struct UserDoc {
     pub username:   String,
     pub uid:        u32,
     pub gid:        u32,
+    /// A person's key, or a service's credential (companion §10.1). Every
+    /// document written before the field is a person's key; the field is
+    /// written only for a service, so those documents stay exactly as they were.
+    #[serde(default, skip_serializing_if = "KeyKind::is_long_term")]
+    pub kind:       KeyKind,
+    /// Unix seconds at which the key was first stored. `None` on documents
+    /// written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
+    /// Unix seconds at which the secret last changed. `None` if it has not
+    /// changed since the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotated_at: Option<i64>,
+}
+
+/// What a key is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyKind {
+    /// A person's own key, which they may list, create, rotate and delete
+    /// themselves (companion §10.6).
+    #[default]
+    LongTerm,
+    /// A service's credential, such as the web UI backend's. An operator's to
+    /// manage: never listed or managed as one of a person's keys.
+    Service,
+}
+
+impl KeyKind {
+    pub fn is_long_term(&self) -> bool {
+        *self == KeyKind::LongTerm
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -132,4 +164,45 @@ pub fn now_unix() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BEFORE_THE_KEY_FIELDS: &str =
+        r#"{"access_key":"alice","secret_key":"s","username":"alice","uid":1000,"gid":1000}"#;
+
+    #[test]
+    fn a_document_from_before_the_key_fields_is_an_undated_persons_key() {
+        let doc: UserDoc = serde_json::from_str(BEFORE_THE_KEY_FIELDS).unwrap();
+        assert_eq!((doc.kind, doc.created_at, doc.rotated_at), (KeyKind::LongTerm, None, None));
+        assert_eq!(
+            serde_json::to_string(&doc).unwrap(),
+            BEFORE_THE_KEY_FIELDS,
+            "and it is written back exactly as it was"
+        );
+    }
+
+    #[test]
+    fn a_service_credential_and_its_dates_round_trip() {
+        let doc = UserDoc {
+            kind: KeyKind::Service,
+            created_at: Some(1_700_000_000),
+            rotated_at: Some(1_700_000_100),
+            ..serde_json::from_str(BEFORE_THE_KEY_FIELDS).unwrap()
+        };
+        let json = serde_json::to_value(&doc).unwrap();
+        assert_eq!(json["kind"], "service");
+        assert_eq!(
+            (json["created_at"].as_i64(), json["rotated_at"].as_i64()),
+            (Some(1_700_000_000), Some(1_700_000_100))
+        );
+
+        let back: UserDoc = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            (back.kind, back.created_at, back.rotated_at),
+            (KeyKind::Service, Some(1_700_000_000), Some(1_700_000_100))
+        );
+    }
 }

@@ -33,7 +33,6 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dashmap::DashMap;
 use rand::{RngCore, rngs::OsRng};
 
@@ -316,9 +315,7 @@ fn gen_access_key() -> String {
 }
 
 fn gen_secret_key() -> String {
-    let mut buf = [0u8; SECRET_KEY_RAND_BYTES];
-    OsRng.fill_bytes(&mut buf);
-    URL_SAFE_NO_PAD.encode(buf)
+    crate::keygen::random_url_safe(SECRET_KEY_RAND_BYTES)
 }
 
 #[cfg(test)]

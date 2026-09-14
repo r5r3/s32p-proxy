@@ -394,6 +394,9 @@ mod tests {
             username:   "alice".to_string(),
             uid:        1000,
             gid:        1000,
+            kind:       crate::KeyKind::LongTerm,
+            created_at: None,
+            rotated_at: None,
         }
     }
 

@@ -170,6 +170,10 @@ pub fn versity_iam_to_user_docs(
             username,
             uid: acct.user_id,
             gid: acct.group_id,
+            // An existing key moving in, whose creation date nobody recorded.
+            kind: s32p_directory::types::KeyKind::LongTerm,
+            created_at: None,
+            rotated_at: None,
         });
         report.imported.push(access_key);
     }

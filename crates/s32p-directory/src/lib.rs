@@ -15,8 +15,8 @@ pub use directory::{
     },
     layout,
     layout::{
-        DirectoryLayout, IndexDoc, check_owned_names_unique, inherit_acl_created_at, normalize_acl,
-        owned_name_conflicts, principal_key, validate_access_key, validate_acl,
+        DirectoryLayout, IndexDoc, KeyIndexDoc, check_owned_names_unique, inherit_acl_created_at,
+        normalize_acl, owned_name_conflicts, principal_key, validate_access_key, validate_acl,
         validate_bucket_name, validate_principal,
     },
     openbao, posix_groups, posix_users, resolve,
@@ -25,7 +25,10 @@ pub use directory::{
         resolve_in_memory, resolve_visible,
     },
     types,
-    types::{AccessLevel, AclEntry, AliasDoc, BucketDoc, BucketView, Principal, UserDoc, now_unix},
+    types::{
+        AccessLevel, AclEntry, AliasDoc, BucketDoc, BucketView, KeyKind, Principal, UserDoc,
+        now_unix,
+    },
     yaml,
 };
 // openbao client API

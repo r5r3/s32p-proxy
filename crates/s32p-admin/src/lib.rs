@@ -3,8 +3,8 @@ pub mod versity_iam;
 pub mod yaml;
 
 pub use openbao::{
-    AppRoleCredentials, NameIndexReport, OpenBaoAdmin, OpenBaoAuth, SetupResult, StaleClaim,
-    StaleReason,
+    AppRoleCredentials, KeyIndexReport, NameIndexReport, OpenBaoAdmin, OpenBaoAuth, SetupResult,
+    StaleClaim, StaleKeyEntry, StaleKeyReason, StaleReason,
 };
 pub use s32p_directory::types::{AccessLevel, AclEntry, BucketDoc, Principal, UserDoc};
 pub use yaml::{

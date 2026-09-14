@@ -1,12 +1,12 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, Result, anyhow};
 pub use s32p_directory::openbao_client::OpenBaoAuth;
 use s32p_directory::{
     DirectoryFileV1,
     directory::layout::{
-        DirectoryLayout, IndexDoc, NameClaimDoc, OPERATOR_NAMESPACE, check_owned_names_unique,
-        normalize_acl, principal_key, validate_bucket_name,
+        DirectoryLayout, IndexDoc, KeyIndexDoc, NameClaimDoc, OPERATOR_NAMESPACE,
+        check_owned_names_unique, normalize_acl, principal_key, validate_bucket_name,
     },
     now_unix,
     openbao_client::{CasOutcome, OpenBaoClient, build_openbao_http_client},
@@ -79,6 +79,105 @@ impl NameIndexReport {
     pub fn is_clean(&self) -> bool {
         self.missing.is_empty() && self.stale.is_empty()
     }
+}
+
+/// How often a change to a uid's key index is tried when another writer
+/// changed the index between the read and the write.
+const KEY_INDEX_ATTEMPTS: usize = 8;
+
+/// Why an entry in a uid's key index names no key of that uid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StaleKeyReason {
+    /// No key by that name exists.
+    Vanished,
+    /// The key exists and belongs to this uid instead.
+    OtherUid(u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaleKeyEntry {
+    pub uid:        u32,
+    pub access_key: String,
+    pub reason:     StaleKeyReason,
+}
+
+/// What one [`OpenBaoAdmin::reindex_keys`] pass found, and what it did about it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyIndexReport {
+    /// Keys their uid's index does not name, as `(uid, access_key)`. Added on a
+    /// write run. Only an interruption between the two writes of an older
+    /// build, or a directory written before the index, leaves one.
+    pub missing:         Vec<(u32, String)>,
+    pub entries_written: usize,
+    /// Entries naming no key of their uid. Removed on a write run.
+    pub stale:           Vec<StaleKeyEntry>,
+    pub entries_removed: usize,
+    /// Entries that look stale, in an index written within the grace period,
+    /// so they were left alone: a key being created has its entry before its
+    /// document.
+    pub too_young:       usize,
+}
+
+impl KeyIndexReport {
+    pub fn is_clean(&self) -> bool {
+        self.missing.is_empty() && self.stale.is_empty()
+    }
+}
+
+/// One uid's key index as stored.
+struct KeyIndexRow {
+    uid:         u32,
+    access_keys: Vec<String>,
+    /// When the index was last written, by the directory's clock.
+    written_at:  Option<i64>,
+}
+
+/// What the key index should gain and lose to agree with the key documents.
+///
+/// Pure, so the rules are tested without a directory. An entry's age is its
+/// index's: the directory keeps one time per document, the time of its latest
+/// write, and an entry is never younger than that — so an index untouched for
+/// the grace period holds no entry of a creation still in flight. An unknown
+/// age counts as too young.
+fn plan_key_index(
+    users: &[UserDoc],
+    rows: &[KeyIndexRow],
+    now: i64,
+    min_age_secs: i64,
+) -> KeyIndexReport {
+    let uid_of: HashMap<&str, u32> = users.iter().map(|u| (u.access_key.as_str(), u.uid)).collect();
+    let indexed: HashSet<(u32, &str)> = rows
+        .iter()
+        .flat_map(|row| row.access_keys.iter().map(move |key| (row.uid, key.as_str())))
+        .collect();
+
+    let mut report = KeyIndexReport::default();
+    for row in rows {
+        let old_enough = row.written_at.is_some_and(|at| now.saturating_sub(at) >= min_age_secs);
+        for key in &row.access_keys {
+            let reason = match uid_of.get(key.as_str()) {
+                Some(&uid) if uid == row.uid => continue,
+                Some(&uid) => StaleKeyReason::OtherUid(uid),
+                None => StaleKeyReason::Vanished,
+            };
+            if !old_enough {
+                report.too_young += 1;
+                continue;
+            }
+            report
+                .stale
+                .push(StaleKeyEntry { uid: row.uid, access_key: key.clone(), reason });
+        }
+    }
+    for user in users {
+        if !indexed.contains(&(user.uid, user.access_key.as_str())) {
+            report.missing.push((user.uid, user.access_key.clone()));
+        }
+    }
+
+    report.missing.sort();
+    report.stale.sort_by(|a, b| (a.uid, &a.access_key).cmp(&(b.uid, &b.access_key)));
+    report
 }
 
 /// One claim as the index holds it.
@@ -305,6 +404,71 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         Ok(())
     }
 
+    /* ----------------------------- Key index ----------------------------- */
+
+    /// Make `uid`'s key index name `access_key` (`present`) or not. `true` if
+    /// the index changed.
+    ///
+    /// With check-and-set: a person creating two keys at once, or an operator
+    /// and `admind` writing together, must not lose each other's entries — a key
+    /// its index does not name is missing from its owner's listing and from the
+    /// count `max_keys_per_user` is held to. An index left empty is written
+    /// empty rather than deleted, since a delete cannot be conditional on the
+    /// version.
+    async fn key_index_update(&self, uid: u32, access_key: &str, present: bool) -> Result<bool> {
+        let path = self.layout.idx_uid_keys(uid);
+        for _ in 0..KEY_INDEX_ATTEMPTS {
+            let (mut doc, version) =
+                match self.client.kv2_read_with_meta::<KeyIndexDoc>(&self.kv_mount, &path).await? {
+                    Some((doc, meta)) => (doc, meta.version),
+                    None => (KeyIndexDoc::default(), 0),
+                };
+            if doc.access_keys.iter().any(|k| k == access_key) == present {
+                return Ok(false);
+            }
+            if present {
+                doc.access_keys.push(access_key.to_string());
+                doc.access_keys.sort();
+            } else {
+                doc.access_keys.retain(|k| k != access_key);
+            }
+            match self.client.kv2_write_cas(&self.kv_mount, &path, &doc, version).await? {
+                CasOutcome::Written => return Ok(true),
+                CasOutcome::Conflict => continue,
+            }
+        }
+        Err(anyhow!(
+            "the key index of uid {uid} kept changing while {access_key} was being written to it; \
+             try again"
+        ))
+    }
+
+    /// Every uid's key index, with the time each was last written.
+    async fn list_key_index_rows(&self) -> Result<Vec<KeyIndexRow>> {
+        let mut out = Vec::new();
+        let Some(keys) = self.kv_list_opt(&self.layout.idx_uid_keys_root()).await? else {
+            return Ok(out);
+        };
+        for key in keys {
+            let Ok(uid) = key.parse::<u32>() else {
+                tracing::warn!(key = key.as_str(), "key index entry is not a uid; skipping it");
+                continue;
+            };
+            let path = self.layout.idx_uid_keys(uid);
+            // Listed but unreadable: deleted between the list and the read.
+            if let Some((doc, meta)) =
+                self.client.kv2_read_with_meta::<KeyIndexDoc>(&self.kv_mount, &path).await?
+            {
+                out.push(KeyIndexRow {
+                    uid,
+                    access_keys: doc.access_keys,
+                    written_at: meta.created_at,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     /* ----------------------------- Users ----------------------------- */
 
     pub async fn upsert_user(&self, mut user: UserDoc) -> Result<()> {
@@ -324,7 +488,31 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         // user can always be named by a grant. Rejects empty too.
         s32p_directory::validate_access_key(&user.access_key)?;
 
-        self.kv_put(&self.layout.user(&user.access_key), &user).await?;
+        let path = self.layout.user(&user.access_key);
+        let previous = self.kv_get_opt::<UserDoc>(&path).await?;
+        if let Some(prev) = &previous {
+            // A key is created once: re-adding or editing it keeps the date. A
+            // new secret is a rotation, whoever writes it.
+            user.created_at = prev.created_at.or(user.created_at);
+            user.rotated_at = if prev.secret_key != user.secret_key {
+                Some(now_unix())
+            } else {
+                user.rotated_at.or(prev.rotated_at)
+            };
+        }
+
+        // Before the document, so no key is ever stored where its owner's index
+        // cannot find it (`DirectoryLayout::idx_uid_keys`).
+        self.key_index_update(user.uid, &user.access_key, true).await?;
+        let (uid, access_key) = (user.uid, user.access_key.clone());
+        self.kv_put(&path, &user).await?;
+        // After it: until the document named another uid, the old one held the
+        // key.
+        if let Some(prev) = previous
+            && prev.uid != uid
+        {
+            self.key_index_update(prev.uid, &access_key, false).await?;
+        }
         Ok(())
     }
 
@@ -360,8 +548,13 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             }
         }
 
+        let stored = self.get_user(ak).await?;
         self.kv_delete_metadata(&self.layout.user(ak)).await?;
         self.kv_delete_metadata(&self.layout.idx_access_key(ak)).await?;
+        // After the document, like every removal from the key index.
+        if let Some(stored) = stored {
+            self.key_index_update(stored.uid, ak, false).await?;
+        }
         Ok(())
     }
 
@@ -886,6 +1079,50 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         Ok(report)
     }
 
+    /// Make the key index agree with the key documents: every key named in its
+    /// uid's index, and no entry naming anything else.
+    ///
+    /// `users` is every key document, listed by the caller. Stale entries are
+    /// removed only from an index older than `min_age_secs` (see
+    /// `plan_key_index`), and each is re-read first, so a key created since the
+    /// listing keeps its entry. That leaves one window — a key created between
+    /// that re-read and the removal — whose entry the next run puts back.
+    ///
+    /// Idempotent, and safe to run against a live directory.
+    pub async fn reindex_keys(
+        &self,
+        users: &[UserDoc],
+        write: bool,
+        min_age_secs: i64,
+    ) -> Result<KeyIndexReport> {
+        let rows = self.list_key_index_rows().await?;
+        let mut report = plan_key_index(users, &rows, now_unix(), min_age_secs);
+        if !write {
+            return Ok(report);
+        }
+
+        let mut stale = Vec::new();
+        for entry in std::mem::take(&mut report.stale) {
+            let exists_now = s32p_directory::validate_access_key(&entry.access_key).is_ok()
+                && self.get_user(&entry.access_key).await?.is_some_and(|u| u.uid == entry.uid);
+            if exists_now {
+                continue;
+            }
+            if self.key_index_update(entry.uid, &entry.access_key, false).await? {
+                report.entries_removed += 1;
+            }
+            stale.push(entry);
+        }
+        report.stale = stale;
+
+        for (uid, access_key) in &report.missing {
+            if self.key_index_update(*uid, access_key, true).await? {
+                report.entries_written += 1;
+            }
+        }
+        Ok(report)
+    }
+
     /* ----------------------------- Aliases ----------------------------- */
 
     pub async fn get_alias(&self, uid: u32) -> Result<AliasDoc> {
@@ -1164,5 +1401,79 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("read versity iam file {path}"))?;
         self.import_versity_iam_string(&text, filter, on_missing).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use s32p_directory::types::KeyKind;
+
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+    const HOUR: i64 = 3600;
+
+    fn key(access_key: &str, uid: u32) -> UserDoc {
+        UserDoc {
+            access_key: access_key.into(),
+            secret_key: "s".into(),
+            username: "someone".into(),
+            uid,
+            gid: uid,
+            kind: KeyKind::LongTerm,
+            created_at: None,
+            rotated_at: None,
+        }
+    }
+
+    fn row(uid: u32, keys: &[&str], written_at: Option<i64>) -> KeyIndexRow {
+        KeyIndexRow { uid, access_keys: keys.iter().map(|k| k.to_string()).collect(), written_at }
+    }
+
+    fn stale(uid: u32, access_key: &str, reason: StaleKeyReason) -> StaleKeyEntry {
+        StaleKeyEntry { uid, access_key: access_key.into(), reason }
+    }
+
+    #[test]
+    fn an_index_naming_every_key_of_its_uid_is_clean() {
+        let users = [key("alice", 1000), key("alice-ci", 1000), key("bob", 1001)];
+        let rows = [row(1000, &["alice", "alice-ci"], Some(NOW)), row(1001, &["bob"], Some(NOW))];
+        let report = plan_key_index(&users, &rows, NOW, HOUR);
+        assert!(report.is_clean(), "{report:?}");
+        assert_eq!(report.too_young, 0);
+    }
+
+    #[test]
+    fn a_key_its_uids_index_does_not_name_is_missing() {
+        // Never indexed, and indexed under the uid it used to have.
+        let users = [key("alice", 1000), key("moved", 1001)];
+        let rows = [row(1000, &["moved"], Some(NOW - 2 * HOUR))];
+        let report = plan_key_index(&users, &rows, NOW, HOUR);
+        assert_eq!(report.missing, [(1000, "alice".to_string()), (1001, "moved".to_string())]);
+        assert_eq!(report.stale, [stale(1000, "moved", StaleKeyReason::OtherUid(1001))]);
+    }
+
+    #[test]
+    fn an_entry_with_no_key_behind_it_is_stale_once_its_index_is_old_enough() {
+        let users = [key("alice", 1000)];
+        let old = [row(1000, &["alice", "ghost"], Some(NOW - HOUR))];
+        let report = plan_key_index(&users, &old, NOW, HOUR);
+        assert_eq!(report.stale, [stale(1000, "ghost", StaleKeyReason::Vanished)]);
+        assert_eq!(report.too_young, 0);
+
+        for written_at in [Some(NOW - HOUR + 1), None] {
+            let young = [row(1000, &["alice", "ghost"], written_at)];
+            let report = plan_key_index(&users, &young, NOW, HOUR);
+            assert!(report.stale.is_empty(), "{written_at:?}: a key may be being created");
+            assert_eq!(report.too_young, 1, "{written_at:?}");
+        }
+    }
+
+    #[test]
+    fn a_young_index_still_reports_what_it_is_missing() {
+        let users = [key("alice", 1000), key("alice-ci", 1000)];
+        let rows = [row(1000, &["alice"], Some(NOW))];
+        let report = plan_key_index(&users, &rows, NOW, HOUR);
+        assert_eq!(report.missing, [(1000, "alice-ci".to_string())]);
     }
 }

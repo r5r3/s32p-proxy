@@ -197,6 +197,25 @@ impl DirectoryLayout {
         self.join(&format!("index/uid_grant/{}", uid))
     }
 
+    /// The access keys one uid holds (companion §10.4): what a person's keys are
+    /// listed from, and counted from against `max_keys_per_user`. **Never read on
+    /// the S3 path** — nothing there asks which keys a uid holds.
+    ///
+    /// It may name too much, never too little. Every write adds a key's entry
+    /// before the key's document is written and removes it only after the
+    /// document is deleted, so an interruption leaves an entry with nothing
+    /// behind it, never a key its index does not name. A reader therefore drops
+    /// entries whose document is missing or names another uid, and
+    /// `s32p-ctl reindex-keys` prunes them.
+    pub fn idx_uid_keys(&self, uid: u32) -> String {
+        self.join(&format!("index/uid/{}", uid))
+    }
+
+    /// Every uid's key index, for a repair pass that has to enumerate them.
+    pub fn idx_uid_keys_root(&self) -> String {
+        self.join("index/uid")
+    }
+
     /// One document per user holding their local bucket names.
     pub fn aliases(&self, uid: u32) -> String {
         self.join(&format!("aliases/{}", uid))
@@ -241,6 +260,13 @@ impl DirectoryLayout {
 pub struct IndexDoc {
     #[serde(default)]
     pub bucket_ids: Vec<String>,
+}
+
+/// One uid's access keys, sorted. See [`DirectoryLayout::idx_uid_keys`].
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct KeyIndexDoc {
+    #[serde(default)]
+    pub access_keys: Vec<String>,
 }
 
 /// A claim on one canonical name: which bucket holds it. One document per
@@ -687,6 +713,18 @@ mod tests {
         assert!(l.idx_uid_grant(1000).starts_with(&l.index_root()));
         assert!(l.idx_name(Some(1000), "d").starts_with(&l.index_root()));
         assert!(l.aliases(1000).starts_with(&l.aliases_root()));
+    }
+
+    #[test]
+    fn a_key_index_is_its_own_tree_apart_from_uid_grants() {
+        let l = DirectoryLayout::new("s32p");
+        assert_eq!(l.idx_uid_keys(1000), "s32p/index/uid/1000");
+        let root = format!("{}/", l.idx_uid_keys_root());
+        assert!(l.idx_uid_keys(1000).starts_with(&root));
+        // Under `index`, so an `import --replace` clears it before rebuilding.
+        assert!(l.idx_uid_keys_root().starts_with(&l.index_root()));
+        // And a listing of it never meets a uid grant.
+        assert!(!l.idx_uid_grant(1000).starts_with(&root));
     }
 
     #[test]

@@ -55,6 +55,9 @@ pub mod secret_file;
 /// `s32p-admind`'s portal tokens.
 pub mod ephemeral;
 
+/// Random key material: the secrets of long-term keys and ephemeral credentials.
+pub mod keygen;
+
 /// Signing a request the way `s32p-admind` verifies one: the client half of its
 /// authentication, next to the verifier below.
 pub mod signing;

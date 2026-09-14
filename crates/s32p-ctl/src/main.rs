@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use s32p_admin::{
-    OpenBaoAdmin, StaleReason,
+    OpenBaoAdmin, StaleKeyReason, StaleReason,
     yaml::{
         DirectoryFileV1, load_directory_yaml_file, parse_directory_yaml_str,
         render_directory_yaml_string, save_directory_yaml_file,
@@ -19,7 +19,7 @@ use s32p_directory::{
         posix_users::{account_for_uid, ids_for_username},
         resolve::{Caller, Resolved, resolve_in_memory},
     },
-    types::{AccessLevel, AclEntry, AliasDoc, BucketDoc, Principal, UserDoc},
+    types::{AccessLevel, AclEntry, AliasDoc, BucketDoc, KeyKind, Principal, UserDoc},
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -191,6 +191,18 @@ enum Cmd {
     /// is safe to run against a live directory.
     ReindexNames(ReindexNamesArgs),
 
+    /// Check that every uid's key index names exactly that uid's keys.
+    ///
+    /// The index (`index/uid/<uid>`) is what a person's keys are listed from and
+    /// counted from against `max_keys_per_user`. A key's entry is added before
+    /// its document is written and removed after it is deleted, so an
+    /// interruption leaves an entry with no key behind it; a directory written
+    /// before the index has keys with no entry. `--write` repairs both.
+    ///
+    /// Reports by default, exits 2 when anything it did not repair remains, and
+    /// is safe to run against a live directory. OpenBao only.
+    ReindexKeys(ReindexKeysArgs),
+
     /// Convert grants that name an access key into grants that name the key's
     /// owner, by uid.
     ///
@@ -262,6 +274,23 @@ struct ReindexNamesArgs {
     /// document looks exactly like an abandoned claim, so removing a fresh one
     /// could hand its name to somebody else. An hour is far longer than the two
     /// writes take and far shorter than anyone waits to reuse a name.
+    #[arg(long, default_value_t = 3600)]
+    min_age_secs: i64,
+}
+
+#[derive(Args, Debug)]
+struct ReindexKeysArgs {
+    /// Repair the index instead of only reporting: add the missing entries and
+    /// remove the ones no key backs.
+    #[arg(long)]
+    write: bool,
+
+    /// How long ago an index must have been written before `--write` removes an
+    /// entry from it, in seconds.
+    ///
+    /// A key being created has its entry before its document, so a fresh entry
+    /// with nothing behind it may be a creation in flight, and removing it would
+    /// hide that key from its owner's listing and count.
     #[arg(long, default_value_t = 3600)]
     min_age_secs: i64,
 }
@@ -648,6 +677,11 @@ struct UserAddArgs {
     /// Numeric gid. Defaults to the gid in `--username`'s passwd entry.
     #[arg(long)]
     gid: Option<u32>,
+
+    /// A service's credential, such as the web UI backend's, rather than a
+    /// person's key: never listed or managed as one of that account's keys.
+    #[arg(long)]
+    service: bool,
 }
 
 /// Fill in the fields `user add` can derive from `--username`, so creating a
@@ -689,24 +723,25 @@ fn resolve_user_add(args: UserAddArgs) -> Result<(UserDoc, Option<String>)> {
     let (secret_key, generated) = match args.secret_key {
         Some(s) => (s, None),
         None => {
-            let s = gen_secret_key();
+            let s = s32p_support::keygen::secret_key();
             (s.clone(), Some(s))
         }
     };
 
-    Ok((UserDoc { access_key, secret_key, username, uid, gid }, generated))
-}
-
-/// Fresh secret for a `user add` without `--secret-key`: 32 CSPRNG bytes →
-/// 43-char URL-safe base64. Same shape and source as the proxy's ephemeral
-/// session secrets — `OsRng`, not the thread RNG, since this gates SigV4.
-fn gen_secret_key() -> String {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use rand::RngCore;
-
-    let mut buf = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut buf);
-    URL_SAFE_NO_PAD.encode(buf)
+    let kind = if args.service { KeyKind::Service } else { KeyKind::LongTerm };
+    let user = UserDoc {
+        access_key,
+        secret_key,
+        username,
+        uid,
+        gid,
+        kind,
+        // For a key that already exists, the stored date is kept
+        // (`OpenBaoAdmin::upsert_user`).
+        created_at: Some(s32p_directory::now_unix()),
+        rotated_at: None,
+    };
+    Ok((user, generated))
 }
 
 #[derive(Args, Debug)]
@@ -714,8 +749,9 @@ struct UserRmArgs {
     #[arg(long)]
     access_key: String,
 
-    /// Remove this access_key from bucket ACLs (best-effort)
-    #[arg(long, default_value_t = true)]
+    /// Remove this access_key from bucket ACLs (best-effort): `true` or `false`.
+    /// Takes a value, since a flag defaulting to true could never be turned off.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     cleanup_acls: bool,
 }
 
@@ -2141,6 +2177,46 @@ async fn async_main() -> Result<()> {
             }
         }
 
+        Cmd::ReindexKeys(args) => {
+            // Self-service keys need OpenBao (companion §10.2), and so does their
+            // index: a yaml directory is one file with nothing to keep in step.
+            let Backend::Openbao = backend else {
+                return Err(anyhow!(
+                    "reindex-keys needs --backend openbao: a yaml directory has no key index"
+                ));
+            };
+            let admin = openbao_admin(&openbao).await?;
+            let users = admin.list_users().await?;
+            let report = admin.reindex_keys(&users, args.write, args.min_age_secs).await?;
+
+            for e in &report.stale {
+                let why = match e.reason {
+                    StaleKeyReason::Vanished => "no key by that name exists".to_string(),
+                    StaleKeyReason::OtherUid(uid) => format!("the key belongs to uid {uid}"),
+                };
+                let verb = if args.write { "removed" } else { "stale" };
+                println!("{verb} entry {} in the key index of uid {}: {why}", e.access_key, e.uid);
+            }
+            for (uid, access_key) in &report.missing {
+                let verb = if args.write { "indexed" } else { "missing from the key index:" };
+                println!("{verb} {access_key} (uid {uid})");
+            }
+            if report.too_young > 0 {
+                println!(
+                    "{} entr(ies) look stale but their index was written within {}s, so they were \
+                     left alone: a key being created looks the same. Re-run later.",
+                    report.too_young, args.min_age_secs
+                );
+            }
+            if args.write {
+                println!("entries written: {}", report.entries_written);
+                println!("entries removed: {}", report.entries_removed);
+            }
+            if !args.write && !report.is_clean() {
+                std::process::exit(2);
+            }
+        }
+
         Cmd::ConvertKeyGrants(args) => {
             let grants: usize = match backend {
                 Backend::Openbao => {
@@ -2494,6 +2570,9 @@ mod tests {
             username:   "alice".into(),
             uid:        1001,
             gid:        2002,
+            kind:       KeyKind::LongTerm,
+            created_at: Some(1_700_000_000),
+            rotated_at: None,
         }
     }
     fn edit(username: Option<&str>, uid: Option<u32>, gid: Option<u32>) -> UserEditArgs {
@@ -2572,7 +2651,21 @@ mod tests {
             // build host's passwd database.
             uid:        Some(1001),
             gid:        Some(2002),
+            service:    false,
         }
+    }
+
+    #[test]
+    fn a_new_key_is_dated_and_a_persons_unless_it_is_a_service() {
+        let before = s32p_directory::now_unix();
+        let (user, _) = resolve_user_add(args("alice")).expect("resolve");
+        assert_eq!(user.kind, KeyKind::LongTerm);
+        assert!(user.created_at.is_some_and(|at| at >= before), "{:?}", user.created_at);
+        assert_eq!(user.rotated_at, None);
+
+        let (service, _) =
+            resolve_user_add(UserAddArgs { service: true, ..args("webui") }).expect("resolve");
+        assert_eq!(service.kind, KeyKind::Service);
     }
 
     #[test]

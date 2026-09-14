@@ -1401,6 +1401,9 @@ mod tests {
             username:   "alice".to_string(),
             uid:        1000,
             gid:        1000,
+            kind:       s32p_directory::KeyKind::LongTerm,
+            created_at: None,
+            rotated_at: None,
         }
     }
 

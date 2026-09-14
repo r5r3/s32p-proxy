@@ -25,6 +25,7 @@ from __future__ import annotations
 import os
 import pwd
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import boto3
 import pytest
@@ -640,3 +641,188 @@ def test_a_fresh_claim_is_never_mistaken_for_a_leaked_one(claim_dir, openbao_ser
     with pytest.raises(CtlError) as exc:
         claim_dir.set_owner("c-racer", OWNER)
     assert "already used by bucket c-not-yet-written" in exc.value.stderr
+
+
+# ---------------------------------------------------------------------------
+# The key index: which access keys a uid holds
+# ---------------------------------------------------------------------------
+#
+# `index/uid/<uid>` is what a person's keys are listed from and counted from
+# against `max_keys_per_user` (companion §10.4). It may name too much but never
+# too little: every write adds a key's entry before its document and removes it
+# after, and readers drop entries with nothing behind them. These check that
+# `s32p-ctl`'s write paths keep it, and that `reindex-keys` repairs what an
+# interruption, or a directory written before the index, leaves behind. The
+# `claim_dir` fixture is simply a fresh prefix under the admin AppRole.
+
+
+def _kv(server, d, kind: str, rel: str) -> str:
+    return f"{server.address}/v1/secret/{kind}/{d.test_prefix}/{rel}"
+
+
+def _kv_get(server, d, rel: str) -> dict | None:
+    r = requests.get(
+        _kv(server, d, "data", rel), headers={"X-Vault-Token": server.root_token}, timeout=5
+    )
+    if r.status_code == 404:
+        return None
+    r.raise_for_status()
+    return r.json()["data"]["data"]
+
+
+def _kv_put(server, d, rel: str, data: dict) -> None:
+    """Write a document directly, bypassing every guard."""
+    r = requests.post(
+        _kv(server, d, "data", rel),
+        headers={"X-Vault-Token": server.root_token},
+        json={"data": data},
+        timeout=5,
+    )
+    r.raise_for_status()
+
+
+def _kv_drop(server, d, rel: str) -> None:
+    r = requests.delete(
+        _kv(server, d, "metadata", rel), headers={"X-Vault-Token": server.root_token}, timeout=5
+    )
+    r.raise_for_status()
+
+
+def _key_index(server, d, uid: int) -> list[str] | None:
+    doc = _kv_get(server, d, f"index/uid/{uid}")
+    return None if doc is None else doc["access_keys"]
+
+
+def _key(d, access_key: str, uid: int, secret: str = "first-secret") -> User:
+    # uid and gid given, so no passwd entry is needed.
+    return d.add_user(User(
+        access_key=access_key, secret_key=secret, username="keyholder", uid=uid, gid=uid
+    ))
+
+
+def test_a_key_is_indexed_under_its_uid_until_it_is_removed(claim_dir, openbao_server):
+    _key(claim_dir, "k-one", OWNER)
+    _key(claim_dir, "k-two", OWNER)
+    _key(claim_dir, "k-other", OTHER_OWNER)
+    assert _key_index(openbao_server, claim_dir, OWNER) == ["k-one", "k-two"]
+    assert _key_index(openbao_server, claim_dir, OTHER_OWNER) == ["k-other"]
+
+    claim_dir.rm_user("k-one")
+    assert _key_index(openbao_server, claim_dir, OWNER) == ["k-two"]
+    claim_dir.rm_user("k-two")
+    assert _key_index(openbao_server, claim_dir, OWNER) == []
+
+    rc, out = claim_dir.reindex_keys()
+    assert rc == 0, out
+
+
+def test_keys_added_at_once_are_all_indexed(claim_dir, openbao_server):
+    """Writers adding keys for one uid read the same index. Without
+    check-and-set the later write drops the earlier key's entry, and that key is
+    missing from its owner's listing and from the `max_keys_per_user` count.
+    Six at once stays under the number of attempts a writer makes."""
+    keys = [f"k-burst-{i}" for i in range(6)]
+    with ThreadPoolExecutor(max_workers=len(keys)) as pool:
+        list(pool.map(lambda k: _key(claim_dir, k, OWNER), keys))
+    assert _key_index(openbao_server, claim_dir, OWNER) == sorted(keys)
+
+
+def test_a_key_given_another_uid_moves_to_that_uids_index(claim_dir, openbao_server):
+    _key(claim_dir, "k-mover", OWNER)
+    # `--force`: the test's username has no passwd entry, which `user edit`
+    # otherwise refuses as a recycled account would be.
+    claim_dir._run("user", "edit", "--access-key", "k-mover", "--uid", str(OTHER_OWNER), "--force")
+    assert _key_index(openbao_server, claim_dir, OWNER) == []
+    assert _key_index(openbao_server, claim_dir, OTHER_OWNER) == ["k-mover"]
+
+
+def test_a_key_records_when_it_was_created_and_when_its_secret_changed(
+    claim_dir, openbao_server
+):
+    _key(claim_dir, "k-dated", OWNER)
+    first = _kv_get(openbao_server, claim_dir, "users/k-dated")
+    assert isinstance(first["created_at"], int), first
+    # A person's key is written without `kind`, as documents always were.
+    assert "rotated_at" not in first and "kind" not in first, first
+    # Backdated, so a re-add that stamped the date again could not match it by
+    # landing in the same second.
+    created = 1_600_000_000
+    _kv_put(openbao_server, claim_dir, "users/k-dated", {**first, "created_at": created})
+
+    _key(claim_dir, "k-dated", OWNER)  # the same secret again: nothing rotated
+    again = _kv_get(openbao_server, claim_dir, "users/k-dated")
+    assert again["created_at"] == created and "rotated_at" not in again, again
+
+    _key(claim_dir, "k-dated", OWNER, secret="second-secret")
+    rotated = _kv_get(openbao_server, claim_dir, "users/k-dated")
+    assert rotated["created_at"] == created, "created once"
+    assert rotated["rotated_at"] >= first["created_at"], rotated
+
+    claim_dir._run(
+        "user", "add", "--service",
+        "--access-key", "k-service", "--secret-key", "service-secret",
+        "--username", "webui", "--uid", str(OWNER), "--gid", str(OWNER),
+    )
+    assert _kv_get(openbao_server, claim_dir, "users/k-service")["kind"] == "service"
+    assert "k-service" in _key_index(openbao_server, claim_dir, OWNER)
+
+
+def test_reindex_keys_indexes_a_directory_written_before_the_index(claim_dir, openbao_server):
+    _key(claim_dir, "k-old", OWNER)
+    _kv_drop(openbao_server, claim_dir, f"index/uid/{OWNER}")
+
+    rc, out = claim_dir.reindex_keys()
+    assert rc == 2, out
+    assert f"missing from the key index: k-old (uid {OWNER})" in out
+    assert _key_index(openbao_server, claim_dir, OWNER) is None, "a report writes nothing"
+
+    rc, out = claim_dir.reindex_keys(write=True)
+    assert rc == 0, out
+    assert "entries written: 1" in out
+    assert _key_index(openbao_server, claim_dir, OWNER) == ["k-old"]
+    assert claim_dir.reindex_keys() == (0, "")
+
+
+def test_a_leaked_index_entry_is_reported_and_then_removed(claim_dir, openbao_server):
+    _key(claim_dir, "k-real", OWNER)
+    _key(claim_dir, "k-elsewhere", OTHER_OWNER)
+    # What an interrupted creation leaves, and an entry naming another uid's key.
+    _kv_put(
+        openbao_server, claim_dir, f"index/uid/{OWNER}",
+        {"access_keys": ["k-elsewhere", "k-ghost", "k-real"]},
+    )
+
+    rc, out = claim_dir.reindex_keys(min_age_secs=0)
+    assert rc == 2, out
+    assert f"stale entry k-ghost in the key index of uid {OWNER}: no key by that name" in out
+    assert f"k-elsewhere in the key index of uid {OWNER}: the key belongs to uid {OTHER_OWNER}" in out
+
+    rc, out = claim_dir.reindex_keys(write=True, min_age_secs=0)
+    assert rc == 0, out
+    assert "entries removed: 2" in out
+    assert _key_index(openbao_server, claim_dir, OWNER) == ["k-real"]
+    assert _key_index(openbao_server, claim_dir, OTHER_OWNER) == ["k-elsewhere"]
+
+
+def test_a_fresh_index_entry_is_never_mistaken_for_a_leaked_one(claim_dir, openbao_server):
+    """A key being created has its entry before its document: removing that
+    entry would hide the key from its owner's listing and count."""
+    _kv_put(openbao_server, claim_dir, f"index/uid/{OWNER}", {"access_keys": ["k-in-flight"]})
+
+    rc, out = claim_dir.reindex_keys(write=True)  # default grace period
+    assert rc == 0, out
+    assert "entries removed: 0" in out
+    assert "left alone" in out
+    assert _key_index(openbao_server, claim_dir, OWNER) == ["k-in-flight"]
+
+
+def test_an_import_rebuilds_the_key_index(claim_dir, openbao_server, tmp_path):
+    _key(claim_dir, "k-exported", OWNER)
+    path = tmp_path / "directory.yaml"
+    claim_dir.export_yaml(path)
+    claim_dir.import_yaml(path, replace=True)
+    assert _key_index(openbao_server, claim_dir, OWNER) == ["k-exported"]
+    exported = yaml.safe_load(path.read_text())["users"]
+    assert exported[0]["created_at"] == _kv_get(
+        openbao_server, claim_dir, "users/k-exported"
+    )["created_at"], "an export carries the date, and an import keeps it"
