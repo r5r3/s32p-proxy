@@ -8,6 +8,7 @@
 mod api;
 mod auth;
 mod config;
+mod ldap;
 mod login;
 mod provider;
 mod ratelimit;
@@ -98,7 +99,7 @@ fn main() -> Result<()> {
     let directory = open_directory(&cfg.openbao)?;
     let sources = SourceFilter::new(cfg.allowed_source_cidrs.clone());
     let portal_tokens = Arc::new(tokens::PortalTokens::new(&cfg.auth.portal_tokens));
-    let login_provider = open_login_provider(&cfg.auth)?;
+    let login_provider = open_login_provider(&cfg)?;
     if login_provider.is_none() {
         tracing::info!("no login provider is configured: POST /v1/auth/login is not served");
     }
@@ -139,6 +140,7 @@ fn main() -> Result<()> {
                 auth: auth_state.clone(),
                 required_group,
                 never_login: Arc::from(cfg.auth.never_login.clone()),
+                accounts: login::account_of,
             });
             let app = server::router(auth_state, api::ApiState::new(directory), login);
             server::serve(listener, tls, sources, app, server::shutdown_signal()).await
@@ -146,26 +148,39 @@ fn main() -> Result<()> {
 }
 
 /// The login provider and the group login requires, or `None` when no provider
-/// is configured and login is not served.
+/// is configured and login is not served. The config holds a configured provider
+/// to a `required_group`, and to being the only one.
 ///
-/// The only provider so far is `static`, which exists only in a build with the
+/// `ldap` is the site's directory. `static` exists only in a build with the
 /// `static-auth` feature and announces itself at `warn`: passwords from a file
 /// belong in a test run, and an operator reading the log should not have to
 /// wonder.
 fn open_login_provider(
-    auth: &config::AuthConfig,
+    cfg: &AdmindConfig,
 ) -> Result<Option<(Arc<dyn provider::AuthProvider>, String)>> {
+    let Some(group) = cfg.auth.required_group.clone() else {
+        return Ok(None);
+    };
+    if let Some(ldap) = &cfg.ldap {
+        let provider = ldap::Ldap::new(ldap)?;
+        tracing::info!(
+            url = %ldap.url,
+            templates = ldap.user_dn_templates.len(),
+            account_filter = ldap.account_filter.is_some(),
+            "logins are checked against LDAP"
+        );
+        return Ok(Some((Arc::new(provider), group)));
+    }
     #[cfg(feature = "static-auth")]
-    if let (Some(path), Some(group)) = (&auth.static_users, &auth.required_group) {
+    if let Some(path) = &cfg.auth.static_users {
         let users = static_users::StaticUsers::load(path)?;
         tracing::warn!(
             file = %path.display(),
             "auth.static_users is set: logins are checked against passwords in a file. The \
              static provider exists for tests and development; do not run this build in production."
         );
-        return Ok(Some((Arc::new(users), group.clone())));
+        return Ok(Some((Arc::new(users), group)));
     }
-    let _ = auth;
     Ok(None)
 }
 

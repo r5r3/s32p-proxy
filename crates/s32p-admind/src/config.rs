@@ -39,6 +39,11 @@ pub struct AdmindConfig {
     /// the read-only one, and neither holds both (companion §10.8).
     pub openbao: OpenBaoConfig,
 
+    /// The LDAP login provider (companion §8.5; `crate::ldap`). Absent: logins
+    /// are not checked against a directory.
+    #[serde(default)]
+    pub ldap: Option<LdapConfig>,
+
     /// Logging in, its rate limits, and the credentials it issues (companion
     /// §8.3, §8.5, §10.3).
     #[serde(default)]
@@ -78,6 +83,108 @@ fn default_approle_mount() -> String {
     "approle".to_string()
 }
 
+/// What stands for the username in `ldap.user_dn_templates`.
+pub const USERNAME_PLACEHOLDER: &str = "{username}";
+
+/// The ceiling on `ldap.timeout_secs`. A login waits for the directory while
+/// holding its connection, and a client's timeout has to outlast every step.
+const MAX_LDAP_TIMEOUT_SECS: u64 = 30;
+
+fn default_ldap_timeout() -> u64 {
+    5
+}
+
+/// The site's directory, for checking passwords (companion §8.5).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LdapConfig {
+    /// `ldaps://host[:port]`, or `ldap://host[:port]` with `starttls: true`.
+    /// Plain LDAP is refused: the bind carries the password.
+    pub url: String,
+
+    /// StartTLS, on an `ldap://` URL.
+    #[serde(default)]
+    pub starttls: bool,
+
+    /// The DNs a user binds as, `{username}` standing for the escaped username:
+    /// `uid={username},ou=people,dc=example,dc=org`. Several for users under more
+    /// than one branch, tried in order until one binds.
+    pub user_dn_templates: Vec<String>,
+
+    /// PEM file of the CA that signed the directory's certificate, as an absolute
+    /// path. Absent: the system's roots.
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+
+    /// A filter the user's own entry must match once bound, such as
+    /// `(!(nsAccountLock=TRUE))`: for a directory that accepts a disabled
+    /// account's password. Checked by a search of that entry, as the user.
+    #[serde(default)]
+    pub account_filter: Option<String>,
+
+    /// How long connecting, and each operation, may take.
+    #[serde(default = "default_ldap_timeout")]
+    pub timeout_secs: u64,
+}
+
+impl LdapConfig {
+    fn validate(&self) -> Result<()> {
+        let Some((scheme, rest)) = self.url.split_once("://") else {
+            bail!("ldap.url {:?} is not a URL", self.url);
+        };
+        let authority = rest.strip_suffix('/').unwrap_or(rest);
+        if authority.is_empty() || authority.contains(['/', '?', '#', '@']) {
+            bail!("ldap.url {:?} must be scheme://host[:port] and nothing more", self.url);
+        }
+        match (scheme, self.starttls) {
+            ("ldaps", false) | ("ldap", true) => {}
+            ("ldaps", true) => {
+                bail!(
+                    "ldap.starttls is for ldap:// URLs; an ldaps:// connection is TLS from the start"
+                )
+            }
+            ("ldap", false) => bail!(
+                "ldap.url is plain ldap://, and the bind carries the password: use ldaps://, or \
+                 set ldap.starttls"
+            ),
+            _ => bail!("ldap.url {:?} must use ldaps:// or ldap://", self.url),
+        }
+
+        if self.user_dn_templates.is_empty() {
+            bail!("ldap.user_dn_templates must name at least one DN");
+        }
+        for template in &self.user_dn_templates {
+            if template.matches(USERNAME_PLACEHOLDER).count() != 1 {
+                bail!(
+                    "ldap.user_dn_templates entry {template:?} must contain \
+                     {USERNAME_PLACEHOLDER} exactly once"
+                );
+            }
+            if template.replace(USERNAME_PLACEHOLDER, "").contains(['{', '}']) {
+                bail!(
+                    "ldap.user_dn_templates entry {template:?} has a placeholder other than \
+                     {USERNAME_PLACEHOLDER}"
+                );
+            }
+        }
+
+        if let Some(filter) = &self.account_filter
+            && !(filter.starts_with('(') && filter.ends_with(')'))
+        {
+            bail!("ldap.account_filter {filter:?} must be a filter in parentheses");
+        }
+        if let Some(ca) = &self.ca_file
+            && !ca.is_absolute()
+        {
+            bail!("ldap.ca_file {} must be an absolute path", ca.display());
+        }
+        if !(1..=MAX_LDAP_TIMEOUT_SECS).contains(&self.timeout_secs) {
+            bail!("ldap.timeout_secs must be between 1 and {MAX_LDAP_TIMEOUT_SECS}");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthConfig {
@@ -108,8 +215,8 @@ pub struct AuthConfig {
 }
 
 impl AuthConfig {
-    /// Whether a login provider is configured, and so whether login is served.
-    pub fn login_enabled(&self) -> bool {
+    /// Whether the static login provider is configured.
+    pub fn static_users_set(&self) -> bool {
         #[cfg(feature = "static-auth")]
         {
             self.static_users.is_some()
@@ -216,6 +323,11 @@ impl AdmindConfig {
         Self::from_yaml_str(&text)
     }
 
+    /// Whether a login provider is configured, and so whether login is served.
+    pub fn login_enabled(&self) -> bool {
+        self.ldap.is_some() || self.auth.static_users_set()
+    }
+
     /// Checks that need no filesystem access, so they can be unit-tested and so
     /// a malformed config is refused before anything is opened.
     fn validate(&self) -> Result<()> {
@@ -287,7 +399,7 @@ impl AdmindConfig {
         if let Some(group) = &self.auth.required_group {
             validate_group_name(group).context("auth.required_group")?;
         }
-        if self.auth.login_enabled() && self.auth.required_group.is_none() {
+        if self.login_enabled() && self.auth.required_group.is_none() {
             bail!(
                 "auth.required_group must be set when a login provider is configured: login is \
                  gated, never open to every account the provider knows"
@@ -295,6 +407,13 @@ impl AdmindConfig {
         }
         if self.auth.never_login.iter().any(|name| name.trim().is_empty()) {
             bail!("auth.never_login must not contain an empty name");
+        }
+
+        if let Some(ldap) = &self.ldap {
+            ldap.validate()?;
+            if self.auth.static_users_set() {
+                bail!("configure one login provider, ldap or auth.static_users, not both");
+            }
         }
         Ok(())
     }
@@ -505,7 +624,7 @@ openbao:
         .expect("parse");
         assert_eq!(cfg.auth.required_group.as_deref(), Some("s3-users"));
         assert_eq!(cfg.auth.never_login, ["storage-admin", "s32p"]);
-        assert!(!cfg.auth.login_enabled(), "no provider, no login");
+        assert!(!cfg.login_enabled(), "no provider, no login");
 
         for (auth, named) in [
             ("required_group: \"s3 users\"", "auth.required_group"),
@@ -536,7 +655,86 @@ openbao:
 
         let with = format!("{without}  required_group: s3-users\n");
         let cfg = AdmindConfig::from_yaml_str(&with).expect("parse");
-        assert!(cfg.auth.login_enabled());
+        assert!(cfg.login_enabled());
+    }
+
+    #[cfg(feature = "static-auth")]
+    #[test]
+    fn two_login_providers_are_refused() {
+        let yaml = format!(
+            "{MINIMAL}{LDAP}auth:\n  required_group: s3-users\n  static_users: /etc/s32p/users.yaml\n"
+        );
+        let err = AdmindConfig::from_yaml_str(&yaml).expect_err("one provider");
+        assert!(format!("{err:#}").contains("not both"), "{err:#}");
+    }
+
+    const LDAP: &str = "ldap:\n  url: ldaps://ldap.example.org\n  user_dn_templates:\n    - \
+                        \"uid={username},ou=people,dc=example,dc=org\"\n";
+
+    #[test]
+    fn an_ldap_provider_is_read_and_needs_a_required_group() {
+        let without = format!("{MINIMAL}{LDAP}");
+        let err = AdmindConfig::from_yaml_str(&without).expect_err("login must be gated");
+        assert!(format!("{err:#}").contains("auth.required_group must be set"), "{err:#}");
+
+        let with = format!("{without}auth:\n  required_group: s3-users\n");
+        let cfg = AdmindConfig::from_yaml_str(&with).expect("parse");
+        assert!(cfg.login_enabled());
+        let ldap = cfg.ldap.expect("an ldap section");
+        assert_eq!(ldap.user_dn_templates, ["uid={username},ou=people,dc=example,dc=org"]);
+        assert_eq!((ldap.starttls, ldap.timeout_secs), (false, 5));
+        assert_eq!((ldap.ca_file, ldap.account_filter), (None, None));
+
+        let starttls = LDAP.replace(
+            "url: ldaps://ldap.example.org",
+            "url: ldap://ldap.example.org:389\n  starttls: true",
+        );
+        AdmindConfig::from_yaml_str(&format!(
+            "{MINIMAL}{starttls}auth:\n  required_group: s3-users\n"
+        ))
+        .expect("StartTLS on ldap:// is TLS too");
+    }
+
+    #[test]
+    fn an_ldap_setting_that_cannot_be_meant_is_refused() {
+        let url = "url: ldaps://ldap.example.org";
+        let template = "\"uid={username},ou=people,dc=example,dc=org\"";
+        for (from, to, named) in [
+            (url, "url: ldap://ldap.example.org", "plain ldap://"),
+            (
+                url,
+                "url: ldaps://ldap.example.org\n  starttls: true",
+                "ldap.starttls is for ldap://",
+            ),
+            (url, "url: https://ldap.example.org", "must use ldaps:// or ldap://"),
+            (url, "url: ldaps://ldap.example.org/dc=example", "nothing more"),
+            (url, "url: ldaps://admin@ldap.example.org", "nothing more"),
+            (template, "\"uid=fixed,ou=people\"", "exactly once"),
+            (template, "\"uid={username},cn={username}\"", "exactly once"),
+            (template, "\"uid={username},cn={uid}\"", "placeholder other than"),
+            (
+                url,
+                "url: ldaps://ldap.example.org\n  account_filter: nsAccountLock=TRUE",
+                "in parentheses",
+            ),
+            (url, "url: ldaps://ldap.example.org\n  ca_file: ca.pem", "absolute path"),
+            (url, "url: ldaps://ldap.example.org\n  timeout_secs: 0", "timeout_secs"),
+            (url, "url: ldaps://ldap.example.org\n  timeout_secs: 31", "timeout_secs"),
+            (url, "url: ldaps://ldap.example.org\n  bind_dn: cn=admin", "unknown field"),
+        ] {
+            let ldap = LDAP.replace(from, to);
+            assert_ne!(ldap, LDAP, "{from:?} must be in the fixture");
+            let yaml = format!("{MINIMAL}{ldap}auth:\n  required_group: s3-users\n");
+            let err = AdmindConfig::from_yaml_str(&yaml).expect_err(&format!("must refuse {to:?}"));
+            assert!(format!("{err:#}").contains(named), "{to:?}: {err:#}");
+        }
+
+        let none = LDAP.replace(&format!("\n    - {template}"), " []");
+        let err = AdmindConfig::from_yaml_str(&format!(
+            "{MINIMAL}{none}auth:\n  required_group: s3-users\n"
+        ))
+        .expect_err("no template");
+        assert!(format!("{err:#}").contains("at least one DN"), "{err:#}");
     }
 
     #[test]

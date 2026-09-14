@@ -162,6 +162,7 @@ async fn serve_with(pki: &Pki, login: bool) -> String {
             auth:           auth.clone(),
             required_group: "s3-users".into(),
             never_login:    Arc::from(Vec::new()),
+            accounts:       crate::login::account_of,
         }
     });
     let app = server::router(auth, ApiState::new(directory), login);

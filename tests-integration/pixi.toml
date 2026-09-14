@@ -37,6 +37,7 @@ mountpoint-s3 = ">=1.21.0,<2"       # FUSE mount of an S3 bucket; directory-buck
 rclone = ">=1.69,<2"                # FUSE mount of an S3 bucket via the generic S3 backend
 restic = ">=0.18,<1"                # backup tool driven against the proxy's S3 backend
 curl = ">=8.21.0,<9"
+ldaptor = ">=21.2.0,<22"
 
 [feature.dev.dependencies]
 ruff = "*"

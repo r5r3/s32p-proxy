@@ -55,6 +55,7 @@ tests-integration/
 │   ├── proxy.py                    # ProxyHarness — config gen, spawn, teardown
 │   ├── admind.py                   # AdmindHarness + send_signed for the admin API
 │   ├── tls.py                      # per-run test CA and server certificate
+│   ├── fake_ldap.py                # FakeLdapServer — records binds and searches (ldaptor)
 │   ├── directory.py                # Yaml/OpenBaoDirectory — wrap `s32p-ctl --backend …`
 │   ├── openbao.py                  # OpenBaoServer — ephemeral `bao server -dev`
 │   ├── backend_fs.py               # BackendFs — direct POSIX ops on a bucket
@@ -129,6 +130,7 @@ Defined in `pytest.ini`:
 | `slow` | Takes >5s; excluded from `pixi run test-fast`. |
 | `requires_lustre` | Needs Lustre + gateway built with `--features lustre`. |
 | `requires_openbao` | Covers the OpenBao directory backend. Auto-spawns its own `bao server -dev`; needs the `bao` binary on PATH (`S32P_BAO_BIN` to override), else skips. |
+| `requires_ldap` | Covers the LDAP login provider against a fake directory that records what `s32p-admind` sends (`s32p_test/fake_ldap.py`); skips without `ldaptor`. |
 | `requires_root` | Needs to run as root (CAP_SETUID for `restricted-exec --user`). |
 | `multi_uid_only` | Skipped unless `--mode=multi-uid`. |
 | `single_uid_only` | Skipped unless `--mode=single-uid`. |

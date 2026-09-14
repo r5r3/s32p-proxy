@@ -33,7 +33,9 @@
 //!    case-insensitively, since a directory may accept `Root`. **Before the
 //!    provider**, so that such an account's password is never tried here, and a
 //!    directory's lockout policy cannot be tripped for it through this endpoint;
-//! 6. the provider checks the password;
+//! 6. the provider checks the password. A directory answers with a username,
+//!    whose passwd account — canonical name, uid, groups — login looks up
+//!    ([`account_of`]); a username with none there is `403 not_entitled`;
 //! 7. the canonical username is checked against the same list, and uid 0
 //!    refused, whatever was typed;
 //! 8. a user outside `required_group` is `403 not_entitled`. Safe to tell apart:
@@ -78,11 +80,15 @@ use http::{
     header::{AUTHORIZATION, RETRY_AFTER},
 };
 use s32p_api::{ErrorCode, LoginRequest, LoginResponse, paths};
-use s32p_directory::directory::layout::validate_access_key;
+use s32p_directory::directory::{
+    layout::validate_access_key,
+    posix_groups::groups_for_user,
+    posix_users::{account_for_uid, ids_for_username},
+};
 
 use crate::{
     auth::{self, AuthState, Authenticated},
-    provider::{AuthProvider, Person},
+    provider::{AuthProvider, Identity, Person},
     ratelimit::{RateLimits, SourceKey, TooManyWaiting},
     server::PeerAddr,
     tokens::PortalTokens,
@@ -100,6 +106,9 @@ pub struct LoginState {
     pub auth:           AuthState,
     pub required_group: String,
     pub never_login:    Arc<[String]>,
+    /// The passwd account of a username a directory accepted: [`account_of`],
+    /// unless a test stands in for NSS.
+    pub accounts:       fn(&str) -> anyhow::Result<Option<Person>>,
 }
 
 impl LoginState {
@@ -234,8 +243,8 @@ async fn check(
         return Err((ErrorCode::InvalidCredentials, "never_login"));
     }
 
-    let person = match state.provider.authenticate(username, password).await {
-        Ok(Some(person)) => person,
+    let identity = match state.provider.authenticate(username, password).await {
+        Ok(Some(identity)) => identity,
         Ok(None) => return Err((ErrorCode::InvalidCredentials, "not authenticated")),
         Err(e) => {
             tracing::warn!(
@@ -244,6 +253,32 @@ async fn check(
                 "the login provider could not answer"
             );
             return Err((ErrorCode::Internal, "provider failed"));
+        }
+    };
+    let person = match identity {
+        Identity::Person(person) => person,
+        // On the blocking pool: NSS can stall while SSSD waits on its directory.
+        Identity::Username(name) => {
+            let (accounts, lookup) = (state.accounts, name.clone());
+            match tokio::task::spawn_blocking(move || accounts(&lookup)).await {
+                Ok(Ok(Some(person))) => person,
+                Ok(Ok(None)) => {
+                    event.username = Some(name);
+                    return Err((ErrorCode::NotEntitled, "no passwd account"));
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!(
+                        username = %name,
+                        error = %format!("{e:#}"),
+                        "the passwd lookup for a login failed"
+                    );
+                    return Err((ErrorCode::Internal, "passwd lookup failed"));
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "the passwd lookup for a login did not finish");
+                    return Err((ErrorCode::Internal, "passwd lookup failed"));
+                }
+            }
         }
     };
     event.username = Some(person.username.clone());
@@ -256,6 +291,33 @@ async fn check(
         return Err((ErrorCode::NotEntitled, "required_group"));
     }
     Ok(person)
+}
+
+/// The passwd account of a username a directory accepted: its canonical name,
+/// uid and groups, from the operating system.
+///
+/// Looked up as typed, then in lower case. A directory that accepted `Alice`
+/// accepted the one entry `alice` names, and NSS may compare case where the
+/// directory did not. Blocking, since NSS may wait on SSSD.
+pub fn account_of(username: &str) -> anyhow::Result<Option<Person>> {
+    for spelling in spellings(username) {
+        let Some(ids) = ids_for_username(&spelling)? else { continue };
+        let Some(account) = account_for_uid(ids.uid)? else { continue };
+        let groups = groups_for_user(&account.username, account.gid)?;
+        return Ok(Some(Person { username: account.username, uid: account.uid, groups }));
+    }
+    Ok(None)
+}
+
+/// The spellings of a username to look up in passwd, in order: as typed, then
+/// in lower case if that is different.
+fn spellings(username: &str) -> Vec<String> {
+    let lower = username.to_ascii_lowercase();
+    let mut spellings = vec![username.to_string()];
+    if lower != username {
+        spellings.push(lower);
+    }
+    spellings
 }
 
 async fn logout(
@@ -384,15 +446,17 @@ mod tests {
             &self,
             username: &str,
             password: &str,
-        ) -> anyhow::Result<Option<Person>> {
+        ) -> anyhow::Result<Option<Identity>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if self.down {
                 anyhow::bail!("the directory is unreachable");
             }
-            let person = |name: &str, uid: u32, groups: &[&str]| Person {
-                username: name.into(),
-                uid,
-                groups: groups.iter().map(|g| g.to_string()).collect(),
+            let person = |name: &str, uid: u32, groups: &[&str]| {
+                Identity::Person(Person {
+                    username: name.into(),
+                    uid,
+                    groups: groups.iter().map(|g| g.to_string()).collect(),
+                })
             };
             let found = match username {
                 // A directory that folds case, as LDAP may.
@@ -402,9 +466,25 @@ mod tests {
                 // Other spellings that turn out to be accounts that never log in.
                 "admin-alias" => person("storage-admin", 4545, &["s3-users"]),
                 "toor" => person("toor", 0, &["s3-users"]),
+                // As a directory answers: a username, for login to look up.
+                "Erin" | "erin" | "ghost" | "broken" => Identity::Username(username.to_string()),
                 _ => return Ok(None),
             };
             Ok((password == "right").then_some(found))
+        }
+    }
+
+    /// NSS as these tests see it: `erin` has an account under either spelling a
+    /// directory accepts, `ghost` has none, and `broken` cannot be looked up.
+    fn accounts(username: &str) -> anyhow::Result<Option<Person>> {
+        match username.to_ascii_lowercase().as_str() {
+            "erin" => Ok(Some(Person {
+                username: "erin".into(),
+                uid:      4646,
+                groups:   vec!["s3-users".into()],
+            })),
+            "broken" => anyhow::bail!("SSSD is not answering"),
+            _ => Ok(None),
         }
     }
 
@@ -430,12 +510,13 @@ mod tests {
         let provider = Arc::new(setup.provider);
         let auth = AuthState::new(dir.clone(), tokens.clone());
         let login = (!setup.no_login).then(|| LoginState {
-            provider:       provider.clone(),
-            tokens:         tokens.clone(),
-            limits:         Arc::new(RateLimits::new(&setup.limits)),
-            auth:           auth.clone(),
+            provider: provider.clone(),
+            tokens: tokens.clone(),
+            limits: Arc::new(RateLimits::new(&setup.limits)),
+            auth: auth.clone(),
             required_group: "s3-users".into(),
-            never_login:    Arc::from(vec!["storage-admin".to_string()]),
+            never_login: Arc::from(vec!["storage-admin".to_string()]),
+            accounts,
         });
         let router = crate::server::router(auth, ApiState::new(dir), login);
         Service { router, tokens, provider }
@@ -564,6 +645,49 @@ mod tests {
             assert_eq!(answer.0, StatusCode::UNAUTHORIZED, "{username:?} {password:?}");
         }
         assert_eq!(service.provider.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_username_a_directory_accepts_is_logged_in_as_its_system_account() {
+        let service = service();
+        let token = log_in(&service, "Erin").await;
+        assert_eq!(token.username, "erin", "passwd's spelling");
+        assert!(authenticates(&service, &token).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_directory_user_with_no_system_account_is_not_entitled() {
+        let service = service();
+        let answer = attempt(&service, "ghost", "right").await;
+        assert_eq!(answer, (StatusCode::FORBIDDEN, code(ErrorCode::NotEntitled)));
+        let answer = attempt(&service, "broken", "right").await;
+        assert_eq!(answer, (StatusCode::INTERNAL_SERVER_ERROR, code(ErrorCode::Internal)));
+    }
+
+    #[test]
+    fn a_username_is_looked_up_as_typed_then_in_lower_case() {
+        // Whatever this host's NSS does with case: the order is the provider's.
+        assert_eq!(spellings("Alice"), ["Alice", "alice"]);
+        assert_eq!(spellings("ALICE.SMITH"), ["ALICE.SMITH", "alice.smith"]);
+        assert_eq!(spellings("alice"), ["alice"], "one lookup when there is no other spelling");
+    }
+
+    #[test]
+    fn a_system_account_is_found_as_typed_and_in_lower_case() {
+        let uid = unsafe { libc::getuid() };
+        let name = s32p_directory::posix_users::username_for_uid(uid)
+            .unwrap()
+            .expect("own uid resolves");
+        let found = account_of(&name).unwrap().expect("own account");
+        assert_eq!((found.username.as_str(), found.uid), (name.as_str(), uid));
+        assert!(!found.groups.is_empty(), "the primary group at least");
+
+        if name == name.to_ascii_lowercase() && name != name.to_ascii_uppercase() {
+            let shouted =
+                account_of(&name.to_ascii_uppercase()).unwrap().expect("another spelling");
+            assert_eq!(shouted.username, name);
+        }
+        assert_eq!(account_of("no-such-user-s32p-test").unwrap(), None);
     }
 
     #[tokio::test(start_paused = true)]

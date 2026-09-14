@@ -28,7 +28,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::provider::{AuthProvider, Person};
+use crate::provider::{AuthProvider, Identity, Person};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,13 +100,13 @@ impl AuthProvider for StaticUsers {
     /// Exact, case-sensitive usernames: the file's spelling is the canonical one.
     /// Digests compared in constant time, so the comparison's timing says nothing
     /// about how much of a password was right.
-    async fn authenticate(&self, username: &str, password: &str) -> Result<Option<Person>> {
+    async fn authenticate(&self, username: &str, password: &str) -> Result<Option<Identity>> {
         let (expected, person) = match self.users.get(username) {
             Some((digest, person)) => (digest, Some(person)),
             None => (&DECOY_DIGEST, None),
         };
         let matches = constant_time_eq::constant_time_eq(&digest(password), expected);
-        Ok(person.filter(|_| matches).cloned())
+        Ok(person.filter(|_| matches).cloned().map(Identity::Person))
     }
 }
 
@@ -121,10 +121,14 @@ mod tests {
                         uid: 4343\n";
 
     async fn check(users: &StaticUsers, username: &str, password: &str) -> Option<Person> {
-        users
+        let identity = users
             .authenticate(username, password)
             .await
-            .expect("a static provider always answers")
+            .expect("a static provider always answers");
+        identity.map(|identity| match identity {
+            Identity::Person(person) => person,
+            Identity::Username(name) => panic!("the static provider names people, not {name}"),
+        })
     }
 
     #[tokio::test]

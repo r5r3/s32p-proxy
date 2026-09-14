@@ -1,0 +1,254 @@
+"""A fake LDAP server for the login tests.
+
+ldaptor's wire format, handling of its own, and a record of every request it
+received. Better than a real directory here (web UI design §5.4): the record
+shows what `admind` put on the wire, which is the only way to see two of §8.5's
+pitfalls closed — that an empty password is never sent at all, and which DN a
+username became.
+
+It is as permissive as real directories are, so that `admind`, not the server,
+has to be the one saying no. A bind with a DN and an empty password succeeds,
+as an RFC 4513 unauthenticated bind does on many servers; a locked account's
+password is accepted, with a password-policy control saying it is locked; DNs
+compare case-insensitively.
+
+`FakeLdapServer` runs it for a test, as `python -m s32p_test.fake_ldap CONFIG`.
+Twisted and ldaptor are imported only in that process, so this module imports
+without them.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+from contextlib import closing
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import IO, Any
+
+PASSWORD_POLICY_OID = "1.3.6.1.4.1.42.2.27.8.5.1"
+START_TLS_OID = "1.3.6.1.4.1.1466.20037"
+READY_MARKER = "fake-ldap ready"
+
+
+def ldaptor_available() -> bool:
+    return importlib.util.find_spec("ldaptor") is not None
+
+
+@dataclass
+class Entry:
+    dn: str
+    password: str
+    # passwordExpired (0), accountLocked (1) or changeAfterReset (2): sent with a
+    # successful bind, as a password-policy control, if the bind asks for one.
+    policy_error: int | None = None
+    attributes: dict[str, list[str]] = field(default_factory=dict)
+
+
+class FakeLdapServer:
+    """One fake directory on a loopback port: LDAPS, or plain LDAP that offers
+    StartTLS."""
+
+    def __init__(
+        self,
+        work_dir: Path,
+        *,
+        cert: Path,
+        key: Path,
+        entries: list[Entry],
+        starttls: bool = False,
+    ):
+        self.work_dir = Path(work_dir)
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.starttls = starttls
+        with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        self.record_path = self.work_dir / "requests.jsonl"
+        self.log_path = self.work_dir / "fake-ldap.log"
+        self.config_path = self.work_dir / "fake-ldap.json"
+        self.config_path.write_text(json.dumps({
+            "port": self.port,
+            "starttls": starttls,
+            "cert": str(cert),
+            "key": str(key),
+            "record": str(self.record_path),
+            "entries": [asdict(e) for e in entries],
+        }))
+        self._proc: subprocess.Popen | None = None
+        self._log: IO[bytes] | None = None
+
+    @property
+    def url(self) -> str:
+        scheme = "ldap" if self.starttls else "ldaps"
+        return f"{scheme}://127.0.0.1:{self.port}"
+
+    def start(self, timeout: float = 15.0) -> None:
+        self._log = self.log_path.open("wb")
+        self._proc = subprocess.Popen(
+            [sys.executable, "-m", "s32p_test.fake_ldap", str(self.config_path)],
+            cwd=Path(__file__).resolve().parents[1],
+            stdout=self._log,
+            stderr=subprocess.STDOUT,
+            env={**os.environ, "PYTHONUNBUFFERED": "1"},
+        )
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._proc.poll() is not None:
+                raise RuntimeError(f"the fake LDAP server exited:\n{self.log_tail()}")
+            if READY_MARKER in self.log_tail():
+                return
+            time.sleep(0.05)
+        self.stop()
+        raise TimeoutError(f"the fake LDAP server did not start:\n{self.log_tail()}")
+
+    def stop(self) -> None:
+        if self._proc is not None:
+            self._proc.terminate()
+            try:
+                self._proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                self._proc.wait()
+            self._proc = None
+        if self._log is not None:
+            self._log.close()
+            self._log = None
+
+    def log_tail(self) -> str:
+        try:
+            return self.log_path.read_text(errors="replace")[-4000:]
+        except OSError:
+            return "(no log)"
+
+    def requests(self) -> list[dict]:
+        """Every request received so far, in order."""
+        if not self.record_path.exists():
+            return []
+        return [json.loads(line) for line in self.record_path.read_text().splitlines()]
+
+    def binds(self) -> list[dict]:
+        return [r for r in self.requests() if r["op"] == "bind"]
+
+
+def _serve(config_path: str) -> None:
+    config = json.loads(Path(config_path).read_text())
+    with Path(config["record"]).open("a", buffering=1) as record:
+        _run(config, record)
+
+
+def _run(config: dict, record: IO[str]) -> None:
+    from ldaptor.protocols import pureldap  # type: ignore[import-untyped]
+    from ldaptor.protocols.ldap import ldapserver  # type: ignore[import-untyped]
+    from twisted.internet import protocol, ssl
+    from twisted.internet import reactor as twisted_reactor
+
+    reactor: Any = twisted_reactor
+    chain = Path(config["cert"]).read_bytes()
+    leaf = chain.split(b"-----END CERTIFICATE-----")[0] + b"-----END CERTIFICATE-----\n"
+    tls = ssl.PrivateCertificate.loadPEM(leaf + Path(config["key"]).read_bytes()).options()
+    entries = {e["dn"].lower(): e for e in config["entries"]}
+
+    def note(**fields) -> None:
+        record.write(json.dumps(fields) + "\n")
+
+    def text(value) -> str:
+        return value.decode() if isinstance(value, bytes) else (value or "")
+
+    def matches(entry: dict, filter) -> bool:
+        """The filter shapes an `account_filter` is written in, compared as
+        directories compare them: names and values without regard to case.
+        ldaptor's own matching mixes bytes and str on these."""
+        attributes = {
+            name.lower(): [v.lower() for v in values]
+            for name, values in entry["attributes"].items()
+        }
+        if isinstance(filter, pureldap.LDAPFilter_not):
+            return not matches(entry, filter.value)
+        if isinstance(filter, pureldap.LDAPFilter_and):
+            return all(matches(entry, f) for f in filter)
+        if isinstance(filter, pureldap.LDAPFilter_or):
+            return any(matches(entry, f) for f in filter)
+        if isinstance(filter, pureldap.LDAPFilter_present):
+            name = text(filter.value).lower()
+            return name == "objectclass" or name in attributes
+        if isinstance(filter, pureldap.LDAPFilter_equalityMatch):
+            name = text(filter.attributeDesc.value).lower()
+            return text(filter.assertionValue.value).lower() in attributes.get(name, [])
+        raise ValueError(f"the fake directory cannot match {type(filter).__name__}")
+
+    class Handler(ldapserver.BaseLDAPServer):
+        bound = None
+
+        def send(self, id, response, controls=None):
+            message = pureldap.LDAPMessage(response, controls=controls, id=id)
+            self.transport.write(message.toWire())
+
+        def handle(self, msg):
+            request = msg.value
+            controls = [text(c[0]) for c in (msg.controls or [])]
+            if isinstance(request, pureldap.LDAPBindRequest):
+                self.bind(msg.id, request, controls)
+            elif isinstance(request, pureldap.LDAPExtendedRequest):
+                name = text(request.requestName)
+                if name == START_TLS_OID and config["starttls"]:
+                    note(op="starttls")
+                    self.send(msg.id, pureldap.LDAPExtendedResponse(
+                        resultCode=0, responseName=START_TLS_OID.encode()
+                    ))
+                    self.transport.startTLS(tls)
+                else:
+                    self.send(msg.id, pureldap.LDAPExtendedResponse(
+                        resultCode=2, responseName=name.encode(), errorMessage=b"unsupported"
+                    ))
+            elif isinstance(request, pureldap.LDAPSearchRequest):
+                self.search(msg.id, request)
+            elif isinstance(request, pureldap.LDAPUnbindRequest):
+                self.transport.loseConnection()
+
+        def bind(self, id, request, controls):
+            dn = text(request.dn)
+            password = request.auth if isinstance(request.auth, bytes) else b""
+            note(op="bind", dn=dn, empty_password=password == b"", controls=controls)
+            if dn and password == b"":
+                # RFC 4513's unauthenticated bind, which many servers accept.
+                self.bound = None
+                return self.send(id, pureldap.LDAPBindResponse(resultCode=0))
+            entry = entries.get(dn.lower())
+            if entry is None or password != entry["password"].encode():
+                return self.send(id, pureldap.LDAPBindResponse(resultCode=49))
+            self.bound = entry
+            response_controls = None
+            if entry["policy_error"] is not None and PASSWORD_POLICY_OID in controls:
+                value = bytes([0x30, 0x03, 0x81, 0x01, entry["policy_error"]])
+                response_controls = [(PASSWORD_POLICY_OID.encode(), None, value)]
+            self.send(id, pureldap.LDAPBindResponse(resultCode=0), response_controls)
+
+        def search(self, id, request):
+            base = text(request.baseObject)
+            note(op="search", base=base)
+            entry = entries.get(base.lower())
+            # A user may read their own entry and no other.
+            if entry is None or entry is not self.bound:
+                return self.send(id, pureldap.LDAPSearchResultDone(resultCode=32))
+            if matches(entry, request.filter):
+                self.send(id, pureldap.LDAPSearchResultEntry(objectName=entry["dn"], attributes=[]))
+            self.send(id, pureldap.LDAPSearchResultDone(resultCode=0))
+
+    factory = protocol.ServerFactory()
+    factory.protocol = Handler
+    if config["starttls"]:
+        reactor.listenTCP(config["port"], factory, interface="127.0.0.1")
+    else:
+        reactor.listenSSL(config["port"], factory, tls, interface="127.0.0.1")
+    print(READY_MARKER, flush=True)
+    reactor.run()
+
+
+if __name__ == "__main__":
+    _serve(sys.argv[1])
