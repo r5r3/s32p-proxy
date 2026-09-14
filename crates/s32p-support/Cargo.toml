@@ -18,6 +18,10 @@ constant_time_eq = "0.5"
 # signature (`verify_payload_matches`). Already in the tree through aws-sigv4.
 sha2 = "0.11"
 time = { workspace = true }
+# ephemeral credentials: S3 Express sessions in the proxy, portal tokens in admind
+base64 = { workspace = true }
+dashmap = "6"
+rand = { workspace = true }
 
 # shared classifier parses query params
 url = { workspace = true }

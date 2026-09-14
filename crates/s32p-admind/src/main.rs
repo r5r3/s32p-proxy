@@ -11,6 +11,7 @@ mod config;
 mod server;
 mod source_filter;
 mod tls;
+mod tokens;
 
 #[cfg(test)]
 mod client_tests;
@@ -91,6 +92,7 @@ fn main() -> Result<()> {
     let tls = tls::server_config(&cfg.tls)?;
     let directory = open_directory(&cfg.openbao)?;
     let sources = SourceFilter::new(cfg.allowed_source_cidrs.clone());
+    let portal_tokens = Arc::new(tokens::PortalTokens::new(&cfg.auth.portal_tokens));
 
     if cfg.allowed_source_cidrs.is_empty() {
         tracing::warn!(
@@ -116,10 +118,12 @@ fn main() -> Result<()> {
                 "s32p-admind listening (TLS only)"
             );
 
+            tokens::spawn_sweeper(portal_tokens.clone());
+
             // One client under both traits: authentication looks keys up, the
             // routes resolve people (companion §6.1).
             let app = server::router(
-                auth::AuthState::new(directory.clone()),
+                auth::AuthState::new(directory.clone(), portal_tokens),
                 api::ApiState::new(directory),
             );
             server::serve(listener, tls, sources, app, server::shutdown_signal()).await

@@ -37,6 +37,12 @@ pub struct AdmindConfig {
     /// The directory backend. `admind` holds the **write** role; the proxy keeps
     /// the read-only one, and neither holds both (companion §10.8).
     pub openbao: OpenBaoConfig,
+
+    /// Logging in, and the credentials it issues (companion §8.5, §10.3). Only
+    /// the portal token limits so far; `required_group`, `never_login` and the
+    /// rate limits arrive with login itself.
+    #[serde(default)]
+    pub auth: AuthConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -72,6 +78,47 @@ fn default_approle_mount() -> String {
     "approle".to_string()
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthConfig {
+    #[serde(default)]
+    pub portal_tokens: PortalTokenConfig,
+}
+
+/// The ceiling on `auth.portal_tokens.absolute_max_secs`: longer than any
+/// session a person keeps open, and small enough that no clock arithmetic on it
+/// can overflow.
+const MAX_PORTAL_TOKEN_SECS: u64 = 30 * 24 * 3600;
+
+/// How long a portal token lives and how many there may be (companion §10.3).
+/// Every key is optional; an absent one takes the value §11 documents.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PortalTokenConfig {
+    /// Unused this long, a token expires. Each authenticated request with it
+    /// starts the count again.
+    pub idle_secs:         u64,
+    /// A token expires this long after login however much it is used: the
+    /// longest a stolen token can be used.
+    pub absolute_max_secs: u64,
+    /// Tokens one uid holds at once. A login beyond it retires that uid's oldest
+    /// token rather than being refused.
+    pub max_per_uid:       usize,
+    /// Tokens across every user. At the cap, login is refused.
+    pub max_active:        usize,
+}
+
+impl Default for PortalTokenConfig {
+    fn default() -> Self {
+        Self {
+            idle_secs:         3600,
+            absolute_max_secs: 43_200,
+            max_per_uid:       10,
+            max_active:        10_000,
+        }
+    }
+}
+
 impl AdmindConfig {
     pub fn from_yaml_str(s: &str) -> Result<Self> {
         let cfg: AdmindConfig = serde_yaml::from_str(s).context("parse admind config")?;
@@ -99,6 +146,37 @@ impl AdmindConfig {
         }
         if self.openbao.prefix.trim().is_empty() {
             bail!("openbao.prefix must not be empty");
+        }
+
+        let tokens = &self.auth.portal_tokens;
+        for (name, value) in [
+            ("idle_secs", tokens.idle_secs),
+            ("absolute_max_secs", tokens.absolute_max_secs),
+            ("max_per_uid", tokens.max_per_uid as u64),
+            ("max_active", tokens.max_active as u64),
+        ] {
+            if value == 0 {
+                bail!("auth.portal_tokens.{name} must be at least 1");
+            }
+        }
+        if tokens.absolute_max_secs > MAX_PORTAL_TOKEN_SECS {
+            bail!(
+                "auth.portal_tokens.absolute_max_secs must not exceed {MAX_PORTAL_TOKEN_SECS} (30 days)"
+            );
+        }
+        if tokens.idle_secs > tokens.absolute_max_secs {
+            bail!(
+                "auth.portal_tokens.idle_secs ({}) must not exceed absolute_max_secs ({})",
+                tokens.idle_secs,
+                tokens.absolute_max_secs
+            );
+        }
+        if tokens.max_per_uid > tokens.max_active {
+            bail!(
+                "auth.portal_tokens.max_per_uid ({}) must not exceed max_active ({})",
+                tokens.max_per_uid,
+                tokens.max_active
+            );
         }
         Ok(())
     }
@@ -188,6 +266,7 @@ openbao:
             "requred_group: s3-users\n",
             "auth:\n  required_group: s3-users\n",
             "sharing:\n  deny_groups: [users]\n",
+            "auth:\n  portal_tokens:\n    idle_sec: 60\n",
         ] {
             let err = AdmindConfig::from_yaml_str(&format!("{MINIMAL}{extra}"))
                 .expect_err(&format!("must refuse {extra:?}"));
@@ -208,6 +287,51 @@ openbao:
             let err = AdmindConfig::from_yaml_str(&MINIMAL.replace(key, blank))
                 .expect_err(&format!("must refuse a blank {key}"));
             assert!(format!("{err:#}").contains("must not be empty"), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn portal_tokens_default_to_the_documented_limits() {
+        let cfg = AdmindConfig::from_yaml_str(MINIMAL).expect("parse");
+        assert_eq!(
+            cfg.auth.portal_tokens,
+            PortalTokenConfig {
+                idle_secs:         3600,
+                absolute_max_secs: 43_200,
+                max_per_uid:       10,
+                max_active:        10_000,
+            }
+        );
+    }
+
+    #[test]
+    fn a_portal_token_limit_that_is_set_is_read_and_the_rest_default() {
+        let cfg = AdmindConfig::from_yaml_str(&format!(
+            "{MINIMAL}auth:\n  portal_tokens:\n    idle_secs: 600\n    max_per_uid: 3\n"
+        ))
+        .expect("parse");
+        assert_eq!(
+            cfg.auth.portal_tokens,
+            PortalTokenConfig { idle_secs: 600, max_per_uid: 3, ..PortalTokenConfig::default() }
+        );
+    }
+
+    #[test]
+    fn a_portal_token_limit_that_cannot_work_is_refused() {
+        for (limits, named) in [
+            ("idle_secs: 0", "idle_secs must be at least 1"),
+            ("absolute_max_secs: 0", "absolute_max_secs must be at least 1"),
+            ("max_per_uid: 0", "max_per_uid must be at least 1"),
+            ("max_active: 0", "max_active must be at least 1"),
+            ("absolute_max_secs: 99999999999", "absolute_max_secs must not exceed"),
+            ("idle_secs: 7200\n    absolute_max_secs: 3600", "idle_secs (7200) must not exceed"),
+            ("max_per_uid: 20\n    max_active: 10", "max_per_uid (20) must not exceed"),
+        ] {
+            let err = AdmindConfig::from_yaml_str(&format!(
+                "{MINIMAL}auth:\n  portal_tokens:\n    {limits}\n"
+            ))
+            .expect_err(&format!("must refuse {limits:?}"));
+            assert!(format!("{err:#}").contains(named), "{limits:?}: {err:#}");
         }
     }
 

@@ -7,36 +7,20 @@
 //!
 //! AWS reference: <https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateSession.html>
 //!
-//! Ephemeral material is generated from `OsRng` (not the thread RNG, which
-//! is acceptable for non-secret randomness but inappropriate for IAM-shaped
-//! secrets).
+//! The credentials themselves — key generation, expiry, the cap — are
+//! `s32p_support::ephemeral`, shared with `s32p-admind`'s portal tokens. What
+//! is S3 Express's own is here: the session token, the bucket and the mode.
 
 use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use dashmap::DashMap;
-use rand::{RngCore, rngs::OsRng};
+use s32p_support::ephemeral::{EphemeralStore, Issued, Lifetime, Limits};
 use tokio::time;
-
-/// Number of base32 chars *after* the `ASIA` prefix in the ephemeral
-/// access key. 16 chars × 5 bits = 80 bits of entropy — uncrackable for
-/// any realistic session TTL — and produces a 20-char total that matches
-/// the shape AWS itself emits (`AKIA…` / `ASIA…`). 5 bits per char fits a
-/// 5-byte input → 8-char output exactly, so we encode whole 5-byte
-/// chunks with no padding bits.
-const ACCESS_KEY_RAND_CHARS: usize = 16;
-/// Raw byte count that produces `ACCESS_KEY_RAND_CHARS` of base32 with no
-/// leftover bits: every 5 bytes encodes to 8 chars.
-const ACCESS_KEY_RAND_BYTES: usize = ACCESS_KEY_RAND_CHARS * 5 / 8;
-/// Length of the ephemeral secret in raw bytes before URL-safe base64-no-pad.
-/// 30 bytes → 40 chars, matching the AWS secret-shape.
-const SECRET_KEY_RAND_BYTES: usize = 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionMode {
@@ -65,16 +49,22 @@ pub struct SessionEntry {
     /// Bucket the session was minted for; cross-bucket use is rejected.
     pub bucket:            String,
     pub mode:              SessionMode,
-    /// Monotonic clock — authoritative for sweep/lookup validity. Immune to
-    /// wall-clock skew or jumps.
-    pub expires_at_inst:   Instant,
     /// Wall clock — rendered in the XML response so clients refresh on time.
+    /// Expiry itself is decided on the monotonic clock, in the store.
     pub expires_at_system: SystemTime,
 }
 
+/// What a session carries besides its credential. The long-term access key is
+/// the credential's owner.
+#[derive(Clone)]
+struct Grant {
+    session_token: String,
+    bucket:        String,
+    mode:          SessionMode,
+}
+
 pub struct SessionStore {
-    inner:            DashMap<String, SessionEntry>,
-    max_active:       usize,
+    inner:            EphemeralStore<String, Grant>,
     cleanup_interval: Duration,
     cleanup_started:  AtomicBool,
 }
@@ -82,8 +72,9 @@ pub struct SessionStore {
 impl SessionStore {
     pub fn new(max_active: usize, cleanup_interval: Duration) -> Self {
         Self {
-            inner: DashMap::new(),
-            max_active,
+            // No per-key limit: sessions are minted per bucket, and a client
+            // working across many buckets holds one for each.
+            inner: EphemeralStore::new(Limits { max_active, max_per_owner: None }),
             cleanup_interval,
             cleanup_started: AtomicBool::new(false),
         }
@@ -98,39 +89,24 @@ impl SessionStore {
         mode: SessionMode,
         ttl: Duration,
     ) -> Option<SessionEntry> {
-        if self.inner.len() >= self.max_active {
-            return None;
-        }
-        let now_inst = Instant::now();
-        let now_sys = SystemTime::now();
-        let entry = SessionEntry {
-            access_key: gen_access_key(),
-            secret_key: gen_secret_key(),
+        let grant = Grant {
             session_token: uuid::Uuid::new_v4().to_string(),
-            real_access_key: real_access_key.to_string(),
             bucket: bucket.to_string(),
             mode,
-            expires_at_inst: now_inst + ttl,
-            expires_at_system: now_sys + ttl,
         };
-        self.inner.insert(entry.access_key.clone(), entry.clone());
-        Some(entry)
+        let issued = self.inner.issue(real_access_key.to_string(), grant, Lifetime::fixed(ttl));
+        issued.ok().map(entry)
     }
 
     /// Look up a session by its ephemeral access key. Returns `None` for
     /// unknown keys *or* expired entries — expired entries are also evicted
     /// from the map so a later call doesn't have to re-check.
     pub fn lookup(&self, access_key: &str) -> Option<SessionEntry> {
-        let entry = self.inner.get(access_key)?.clone();
-        if entry.expires_at_inst <= Instant::now() {
-            self.inner.remove(access_key);
-            return None;
-        }
-        Some(entry)
+        self.inner.get(access_key).map(entry)
     }
 
     pub fn invalidate(&self, access_key: &str) {
-        self.inner.remove(access_key);
+        self.inner.revoke(access_key);
     }
 
     #[cfg(test)]
@@ -165,44 +141,22 @@ impl SessionStore {
             tick.tick().await;
             loop {
                 tick.tick().await;
-                let now = Instant::now();
-                store.inner.retain(|_, entry| entry.expires_at_inst > now);
+                store.inner.sweep();
             }
         });
     }
 }
 
-/// AWS access keys start with `AKIA` / `ASIA`; we mirror the `ASIA` prefix
-/// (used for temporary creds) so client logs / cached creds look familiar.
-/// The suffix is RFC 4648 base32 (A–Z, 2–7) of CSPRNG bytes — each 5-byte
-/// chunk packs into 8 chars with no bit overlap and no padding.
-fn gen_access_key() -> String {
-    const ALPHA: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-    let mut buf = [0u8; ACCESS_KEY_RAND_BYTES];
-    OsRng.fill_bytes(&mut buf);
-
-    let mut out = String::with_capacity(4 + ACCESS_KEY_RAND_CHARS);
-    out.push_str("ASIA");
-
-    // 5 bytes → 40 bits → 8 base32 chars. Big-endian accumulator; chars
-    // come off in the order: bits 39..35, 34..30, ..., 4..0.
-    for chunk in buf.chunks_exact(5) {
-        let acc = ((chunk[0] as u64) << 32)
-            | ((chunk[1] as u64) << 24)
-            | ((chunk[2] as u64) << 16)
-            | ((chunk[3] as u64) << 8)
-            | (chunk[4] as u64);
-        for shift in (0..8).rev() {
-            out.push(ALPHA[((acc >> (shift * 5)) & 0x1f) as usize] as char);
-        }
+fn entry(issued: Issued<String, Grant>) -> SessionEntry {
+    SessionEntry {
+        access_key:        issued.access_key,
+        secret_key:        issued.secret_key,
+        session_token:     issued.meta.session_token,
+        real_access_key:   issued.owner,
+        bucket:            issued.meta.bucket,
+        mode:              issued.meta.mode,
+        expires_at_system: issued.expires_at,
     }
-    out
-}
-
-fn gen_secret_key() -> String {
-    let mut buf = [0u8; SECRET_KEY_RAND_BYTES];
-    OsRng.fill_bytes(&mut buf);
-    URL_SAFE_NO_PAD.encode(buf)
 }
 
 #[cfg(test)]
@@ -210,26 +164,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn access_key_shape() {
-        let k = gen_access_key();
-        assert!(k.starts_with("ASIA"));
-        assert_eq!(k.len(), 4 + ACCESS_KEY_RAND_CHARS);
-        // Every random-part char must come from the RFC 4648 base32
-        // alphabet — i.e. exactly one of `A-Z` or `2-7`. Anything outside
-        // that set would mean the encoder ran off the end of `ALPHA`
-        // (currently impossible by construction, but the test pins the
-        // contract so a future refactor can't silently introduce bias).
-        for c in k[4..].chars() {
-            let ok = c.is_ascii_uppercase() || ('2'..='7').contains(&c);
-            assert!(ok, "non-base32 char {c:?} in access key {k:?}");
-        }
-    }
-
-    #[test]
-    fn secret_key_shape() {
-        let s = gen_secret_key();
-        // 30 bytes URL-safe-no-pad base64 → 40 chars.
-        assert_eq!(s.len(), 40);
+    fn a_session_carries_what_it_was_minted_with() {
+        let store = SessionStore::new(16, Duration::from_secs(60));
+        let before = SystemTime::now();
+        let entry = store
+            .create("AKIAREAL", "bkt", SessionMode::ReadOnly, Duration::from_secs(60))
+            .expect("under cap");
+        let found = store.lookup(&entry.access_key).expect("live");
+        assert_eq!(
+            (found.real_access_key.as_str(), found.bucket.as_str(), found.mode),
+            ("AKIAREAL", "bkt", SessionMode::ReadOnly)
+        );
+        assert_eq!(
+            (found.secret_key, found.session_token),
+            (entry.secret_key, entry.session_token)
+        );
+        assert!(found.expires_at_system >= before + Duration::from_secs(60));
     }
 
     #[test]

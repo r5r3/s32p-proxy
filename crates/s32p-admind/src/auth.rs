@@ -14,12 +14,24 @@
 //! 1. `Authorization` parses, and its scope names service `s3`;
 //! 2. the payload is declared signed — a hex digest, itself a signed header;
 //! 3. the body is read, bounded by [`MAX_BODY_BYTES`];
-//! 4. the access key is looked up — at most [`MAX_CONCURRENT_LOOKUPS`] at once —
-//!    and the signature verified;
-//! 5. the body is compared with the declared digest.
+//! 4. the access key is found — among the portal tokens in this process's
+//!    memory, or else in the directory, at most [`MAX_CONCURRENT_LOOKUPS`]
+//!    lookups at once — and the signature verified;
+//! 5. the body is compared with the declared digest;
+//! 6. a portal token's use is counted.
 //!
 //! The body is read before the caller is known because the signature covers its
 //! hash. That is what the bound is for.
+//!
+//! # Portal tokens
+//!
+//! A token ([`crate::tokens`]) is verified like a long-term key, against the
+//! secret the token store holds, and costs no directory lookup and no lookup
+//! slot. Its use is counted only at step 6, after the signature and the body
+//! have both been verified: the access key is in the request log, and a lookup
+//! that counted as use would let anyone who read it keep the token alive
+//! without the secret. An expired token is simply not found, and its access key
+//! then goes to the directory like any unknown key.
 //!
 //! # What an unauthenticated caller can learn
 //!
@@ -29,6 +41,10 @@
 //! before the HMAC, so this process takes the same steps for both. That is not a
 //! latency guarantee: the directory lookup dominates the time, and a document
 //! that exists may take measurably longer to fetch than one that does not.
+//!
+//! A live portal token's access key is answered without a directory lookup, so
+//! its timing can tell it apart from other keys. That says a token exists, which
+//! its access key in a log line said already; using it still takes the secret.
 //!
 //! And a skewed clock answers `request_expired` whether or not the key exists —
 //! the skew check does not depend on the secret, so reporting it only for real
@@ -69,6 +85,8 @@ use s32p_support::{
     parse_authorization, verify_payload_matches, verify_sigv4_header_only,
 };
 use tokio::sync::Semaphore;
+
+use crate::tokens::PortalTokens;
 
 /// The largest request body accepted, in bytes.
 ///
@@ -141,14 +159,16 @@ pub struct AuthState {
     /// Uncached: this service answers at human request rates, and a cached
     /// answer could lag a mutation it has just made (companion §6.2).
     pub directory: Arc<dyn Directory>,
+    /// Looked in before the directory.
+    pub tokens:    Arc<PortalTokens>,
     /// The slots of [`MAX_CONCURRENT_LOOKUPS`]. Shared by every clone of the
     /// state, so the cap is process-wide rather than per connection.
     lookups:       Arc<Semaphore>,
 }
 
 impl AuthState {
-    pub fn new(directory: Arc<dyn Directory>) -> Self {
-        Self { directory, lookups: Arc::new(Semaphore::new(MAX_CONCURRENT_LOOKUPS)) }
+    pub fn new(directory: Arc<dyn Directory>, tokens: Arc<PortalTokens>) -> Self {
+        Self { directory, tokens, lookups: Arc::new(Semaphore::new(MAX_CONCURRENT_LOOKUPS)) }
     }
 }
 
@@ -197,43 +217,68 @@ pub async fn authenticate(
             }
         };
 
-    // 4. The caller, in one of a bounded number of lookup slots. The slot is
-    //    held for the lookup alone and given back before anything else.
-    let user = {
-        let _slot = match tokio::time::timeout(LOOKUP_WAIT, state.lookups.acquire()).await {
-            Ok(slot) => slot.expect("the semaphore is never closed"),
-            Err(_) => {
-                let reason = format!("no directory lookup slot within {LOOKUP_WAIT:?}");
-                return refuse(ErrorCode::Overloaded, Some(&auth.access_key), &reason);
-            }
-        };
-        match state.directory.user_by_access_key(&auth.access_key).await {
-            Ok(u) => u,
-            Err(e) => {
-                tracing::warn!(
-                    access_key = %auth.access_key,
-                    error = %format!("{e:#}"),
-                    "directory lookup failed during authentication"
-                );
-                return reply(ErrorCode::Internal);
+    // 4. The caller, and the secret to verify against. A portal token is in this
+    //    process's memory. Any other key is looked up in the directory, in one of
+    //    a bounded number of slots, held for the lookup alone and given back
+    //    before anything else.
+    let token = state.tokens.get(&auth.access_key);
+    let (caller, secret) = match &token {
+        Some(token) => {
+            let caller = Authenticated {
+                access_key: token.access_key.clone(),
+                username:   token.meta.username.clone(),
+                uid:        token.owner,
+            };
+            (Some(caller), token.secret_key.clone())
+        }
+        None => {
+            let user = {
+                let _slot = match tokio::time::timeout(LOOKUP_WAIT, state.lookups.acquire()).await {
+                    Ok(slot) => slot.expect("the semaphore is never closed"),
+                    Err(_) => {
+                        let reason = format!("no directory lookup slot within {LOOKUP_WAIT:?}");
+                        return refuse(ErrorCode::Overloaded, Some(&auth.access_key), &reason);
+                    }
+                };
+                match state.directory.user_by_access_key(&auth.access_key).await {
+                    Ok(u) => u,
+                    Err(e) => {
+                        tracing::warn!(
+                            access_key = %auth.access_key,
+                            error = %format!("{e:#}"),
+                            "directory lookup failed during authentication"
+                        );
+                        return reply(ErrorCode::Internal);
+                    }
+                }
+            };
+            match user {
+                Some(user) => {
+                    let caller = Authenticated {
+                        access_key: user.access_key,
+                        username:   user.username,
+                        uid:        user.uid,
+                    };
+                    (Some(caller), user.secret_key)
+                }
+                None => (None, DECOY_SECRET.to_string()),
             }
         }
     };
-    let secret = user.as_ref().map_or(DECOY_SECRET, |u| u.secret_key.as_str());
     let verified = verify_sigv4_header_only(
         parts.method.as_str(),
         &parts.uri,
         &parts.headers,
         &auth,
-        secret,
+        &secret,
         Some(HEADER_SIGV4_MAX_SKEW),
     );
-    let user = match (user, verified) {
+    let who = match (caller, verified) {
         // Before the existence check, deliberately: see the module docs.
         (_, Err(e)) if e.downcast_ref::<RequestTimeSkewed>().is_some() => {
             return refuse(ErrorCode::RequestExpired, Some(&auth.access_key), &e);
         }
-        (Some(user), Ok(())) => user,
+        (Some(who), Ok(())) => who,
         (Some(_), Err(e)) => {
             return refuse(ErrorCode::InvalidCredentials, Some(&auth.access_key), &e);
         }
@@ -251,11 +296,12 @@ pub async fn authenticate(
         return refuse(ErrorCode::BodyHashMismatch, Some(&auth.access_key), &e);
     }
 
-    let who = Authenticated {
-        access_key: user.access_key,
-        username:   user.username,
-        uid:        user.uid,
-    };
+    // 6. A portal token's use, now that the request is verified: see the module
+    //    docs.
+    if token.is_some() {
+        state.tokens.touch(&who.access_key);
+    }
+
     parts.extensions.insert(who.clone());
     let mut response = next.run(Request::from_parts(parts, Body::from(body))).await;
     response.extensions_mut().insert(who);
@@ -299,7 +345,48 @@ mod tests {
                     username: someone\n    uid: 4242\n    gid: 4242\nbuckets: []\n";
         let dir = s32p_directory::yaml::YamlDirectory::from_str(yaml).expect("test directory");
         let dir = Arc::new(dir);
-        crate::server::router(AuthState::new(dir.clone()), crate::api::ApiState::new(dir))
+        crate::server::router(AuthState::new(dir.clone(), tokens()), crate::api::ApiState::new(dir))
+    }
+
+    fn tokens() -> Arc<PortalTokens> {
+        Arc::new(PortalTokens::new(&crate::config::PortalTokenConfig::default()))
+    }
+
+    /// The service with `tokens`, over a directory that never answers. A request
+    /// that reaches the directory hangs; under a paused clock, a timeout turns the
+    /// hang into a failure.
+    fn stalled_with(tokens: Arc<PortalTokens>) -> axum::Router {
+        let stalled = Arc::new(Stalled);
+        crate::server::router(
+            AuthState::new(stalled.clone(), tokens),
+            crate::api::ApiState::new(stalled),
+        )
+    }
+
+    /// A request signed as `s32p` signs one, to a route that does not exist: past
+    /// authentication, the fallback answers `not_found`.
+    fn signed(access_key: &str, secret_key: &str, body: &[u8]) -> Request<Body> {
+        let mut request = http::Request::builder()
+            .method("GET")
+            .uri("https://admind.example:8081/v1/nope")
+            .body(body.to_vec())
+            .unwrap();
+        let now = std::time::SystemTime::now();
+        s32p_support::sign_request(&mut request, access_key, secret_key, "us-east-1", "s3", now)
+            .unwrap();
+        let (mut parts, body) = request.into_parts();
+        // Origin-form, as hyper hands a request to the router.
+        parts.uri = "/v1/nope".parse().unwrap();
+        Request::from_parts(parts, Body::from(body))
+    }
+
+    async fn answer_without_the_directory(
+        router: axum::Router,
+        request: Request<Body>,
+    ) -> (StatusCode, String) {
+        tokio::time::timeout(LOOKUP_WAIT, answer_with(router, request))
+            .await
+            .expect("a portal token must not wait on the directory")
     }
 
     /// A directory whose lookups never return: an OpenBao that has stopped
@@ -458,7 +545,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_lookup_beyond_the_cap_is_refused_as_overloaded() {
         let stalled = Arc::new(Stalled);
-        let state = AuthState::new(stalled.clone());
+        let state = AuthState::new(stalled.clone(), tokens());
         let router = crate::server::router(state.clone(), crate::api::ApiState::new(stalled));
         let request = || shaped("ANYKEY", "s3", amz_now(), Some(EMPTY_SHA256), vec![]);
 
@@ -480,6 +567,61 @@ mod tests {
             .await
             .expect("a request beyond the cap must be refused, not queued indefinitely");
         assert_eq!(answered, (StatusCode::SERVICE_UNAVAILABLE, code("overloaded")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_portal_token_is_verified_without_the_directory() {
+        let tokens = tokens();
+        let token = tokens.issue(4242, "alice").unwrap();
+        let request = signed(&token.access_key, &token.secret_key, b"");
+        let response = tokio::time::timeout(LOOKUP_WAIT, stalled_with(tokens).oneshot(request))
+            .await
+            .expect("a portal token must not wait on the directory")
+            .expect("the router is infallible");
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "authenticated, then no such route");
+        let who = response.extensions().get::<Authenticated>().expect("the caller, for the log");
+        assert_eq!(
+            (who.uid, who.username.as_str(), who.access_key.as_str()),
+            (4242, "alice", token.access_key.as_str())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_verified_request_counts_as_use_of_its_token() {
+        let tokens = tokens();
+        let token = tokens.issue(4242, "alice").unwrap();
+        let request = signed(&token.access_key, &token.secret_key, b"");
+        let answered = answer_without_the_directory(stalled_with(tokens.clone()), request).await;
+        assert_eq!(answered, (StatusCode::NOT_FOUND, code("not_found")));
+
+        let now = tokens.get(&token.access_key).expect("live");
+        assert!(now.expires_at > token.expires_at, "the idle time starts again");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_token_with_the_wrong_secret_is_refused_and_not_counted_as_use() {
+        let tokens = tokens();
+        let token = tokens.issue(4242, "alice").unwrap();
+        let request = signed(&token.access_key, "not-the-secret", b"");
+        let answered = answer_without_the_directory(stalled_with(tokens.clone()), request).await;
+        assert_eq!(answered, (StatusCode::UNAUTHORIZED, code("invalid_credentials")));
+
+        let now = tokens.get(&token.access_key).expect("live");
+        assert_eq!(now.expires_at, token.expires_at, "a refused request is no use");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_token_request_with_a_swapped_body_is_not_counted_as_use() {
+        let tokens = tokens();
+        let token = tokens.issue(4242, "alice").unwrap();
+        let (parts, _) = signed(&token.access_key, &token.secret_key, b"signed").into_parts();
+        let request = Request::from_parts(parts, Body::from("swapped"));
+        let answered = answer_without_the_directory(stalled_with(tokens.clone()), request).await;
+        assert_eq!(answered, (StatusCode::BAD_REQUEST, code(ErrorCode::BodyHashMismatch.as_str())));
+
+        let now = tokens.get(&token.access_key).expect("live");
+        assert_eq!(now.expires_at, token.expires_at, "a refused request is no use");
     }
 
     #[tokio::test(start_paused = true)]

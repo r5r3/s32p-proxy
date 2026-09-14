@@ -51,6 +51,10 @@ pub mod nss_lookup;
 /// Startup-time permission check for secret-bearing config files.
 pub mod secret_file;
 
+/// In-memory ephemeral credentials: the proxy's S3 Express sessions and
+/// `s32p-admind`'s portal tokens.
+pub mod ephemeral;
+
 /// Signing a request the way `s32p-admind` verifies one: the client half of its
 /// authentication, next to the verifier below.
 pub mod signing;

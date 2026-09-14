@@ -15,7 +15,13 @@ use s32p_directory::{posix_users::username_for_uid, yaml::YamlDirectory};
 use tempfile::TempDir;
 
 use crate::{
-    api::ApiState, auth::AuthState, config::TlsConfig, server, source_filter::SourceFilter, tls,
+    api::ApiState,
+    auth::AuthState,
+    config::{PortalTokenConfig, TlsConfig},
+    server,
+    source_filter::SourceFilter,
+    tls,
+    tokens::PortalTokens,
 };
 
 const ACCESS_KEY: &str = "ALICEKEY";
@@ -130,7 +136,8 @@ async fn serve(pki: &Pki) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("https://{}", listener.local_addr().unwrap());
     let directory = directory();
-    let app = server::router(AuthState::new(directory.clone()), ApiState::new(directory));
+    let tokens = Arc::new(PortalTokens::new(&PortalTokenConfig::default()));
+    let app = server::router(AuthState::new(directory.clone(), tokens), ApiState::new(directory));
     tokio::spawn(server::serve(
         listener,
         tls,
