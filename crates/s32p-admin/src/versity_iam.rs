@@ -174,6 +174,7 @@ pub fn versity_iam_to_user_docs(
             kind: s32p_directory::types::KeyKind::LongTerm,
             created_at: None,
             rotated_at: None,
+            scope: None,
         });
         report.imported.push(access_key);
     }

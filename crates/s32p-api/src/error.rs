@@ -113,6 +113,9 @@ pub enum ErrorCode {
     /// The key changed between reading and writing it, as when two rotations
     /// race; nothing was written, and a retry reads it afresh.
     ConcurrentChange,
+    /// A key's scope names a bucket the caller cannot see — one that does not
+    /// exist, or is not shared with them. The two are not told apart.
+    InvalidScope,
 }
 
 impl ErrorCode {
@@ -138,6 +141,7 @@ impl ErrorCode {
         ErrorCode::InvalidKeyName,
         ErrorCode::TooManyKeys,
         ErrorCode::ConcurrentChange,
+        ErrorCode::InvalidScope,
     ];
 
     /// The wire form — the same string serde produces, and the key the SPA's
@@ -161,6 +165,7 @@ impl ErrorCode {
             ErrorCode::InvalidKeyName => "invalid_key_name",
             ErrorCode::TooManyKeys => "too_many_keys",
             ErrorCode::ConcurrentChange => "concurrent_change",
+            ErrorCode::InvalidScope => "invalid_scope",
         }
     }
 
@@ -187,7 +192,7 @@ impl ErrorCode {
             ErrorCode::KeyNameTaken | ErrorCode::TooManyKeys | ErrorCode::ConcurrentChange => {
                 StatusCode::CONFLICT
             }
-            ErrorCode::InvalidKeyName => StatusCode::BAD_REQUEST,
+            ErrorCode::InvalidKeyName | ErrorCode::InvalidScope => StatusCode::BAD_REQUEST,
         }
     }
 }
@@ -311,10 +316,11 @@ mod tests {
                 | ErrorCode::KeyNameTaken
                 | ErrorCode::InvalidKeyName
                 | ErrorCode::TooManyKeys
-                | ErrorCode::ConcurrentChange => {}
+                | ErrorCode::ConcurrentChange
+                | ErrorCode::InvalidScope => {}
             }
         }
-        assert_eq!(ErrorCode::ALL.len(), 17, "a new variant belongs in ALL too");
+        assert_eq!(ErrorCode::ALL.len(), 18, "a new variant belongs in ALL too");
 
         // No duplicates, and no two variants sharing a wire form.
         let mut seen: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();

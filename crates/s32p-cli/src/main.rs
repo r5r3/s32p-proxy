@@ -339,6 +339,9 @@ fn explain(error: ClientError, call: Call) -> anyhow::Error {
             "that suffix cannot name a key: use letters, digits, '.', '_' and '-'"
         }
         (ErrorCode::TooManyKeys, _) => "you hold as many keys as you may; delete one first",
+        (ErrorCode::InvalidScope, _) => {
+            "a scope may name only buckets you can see; `s32p buckets` lists them"
+        }
         (ErrorCode::ConcurrentChange, _) => {
             "the key was changed by something else at the same time; try again"
         }

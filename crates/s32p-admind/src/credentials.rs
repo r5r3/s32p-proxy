@@ -7,6 +7,17 @@
 //! - `POST /v1/credentials/{access_key}/rotate {password}` — a new secret for one
 //!   of the caller's keys. `200`, with the secret.
 //! - `DELETE /v1/credentials/{access_key} {password}` — `204`.
+//! - `PUT /v1/credentials/{access_key}/scope {bucket_ids}` — the buckets one of
+//!   the caller's keys may see, or `null` for all of the person's. `200`.
+//!
+//! # Scope
+//!
+//! Setting a scope carries no password: narrowing a key gains nothing. It is
+//! still signed with a portal token only, because `null` widens a key, and a
+//! leaked scoped key must not unscope itself or its siblings. Every id must be
+//! a bucket the person sees now, named or hidden by a name collision; any other
+//! is `invalid_scope`, whether it exists or not. The proxy applies the scope
+//! after resolution (`Resolved::scoped`), so it confines the key's worker too.
 //!
 //! # Who may change a key
 //!
@@ -36,24 +47,25 @@
 //! keeps working there, and a new one does not yet, for that long (§10.5). This
 //! service reads the directory uncached and is current at once.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use axum::{
     Extension, Json, Router,
     body::Bytes,
     extract::{Path, State},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use http::{
     HeaderValue, StatusCode,
     header::{CACHE_CONTROL, RETRY_AFTER},
 };
 use s32p_api::{
-    CreateKeyRequest, ErrorCode, IssuedKey, KeyView, KeysResponse, PasswordRequest, paths,
+    CreateKeyRequest, ErrorCode, IssuedKey, KeyView, KeysResponse, PasswordRequest, ScopeRequest,
+    paths,
 };
 use s32p_directory::{
-    KeyKind, UserDoc,
+    KeyKind, PersonDirectory, UserDoc,
     directory::{
         layout::validate_access_key,
         posix_users::{PosixIds, ids_for_username},
@@ -74,6 +86,8 @@ use crate::{
 #[derive(Clone)]
 pub struct CredentialState {
     pub keys:     Arc<dyn KeyStore>,
+    /// The person's buckets, which a scope may name.
+    pub people:   Arc<dyn PersonDirectory>,
     /// Login's password check. `None` when no login provider is configured:
     /// keys are listed, and never changed.
     pub login:    Option<LoginState>,
@@ -89,10 +103,19 @@ pub struct CredentialState {
 }
 
 impl CredentialState {
-    pub fn new(keys: Arc<dyn KeyStore>, login: Option<LoginState>, max_keys: u32) -> Self {
-        Self { keys, login, max_keys, passwd: ids_for_username, creating: Arc::default() }
+    pub fn new(
+        keys: Arc<dyn KeyStore>,
+        people: Arc<dyn PersonDirectory>,
+        login: Option<LoginState>,
+        max_keys: u32,
+    ) -> Self {
+        Self { keys, people, login, max_keys, passwd: ids_for_username, creating: Arc::default() }
     }
 }
+
+/// The most bucket ids one scope may name: far more than a key is scoped to,
+/// and few enough that checking them costs nothing.
+const MAX_SCOPE_BUCKETS: usize = 1000;
 
 /// The routes, for behind authentication.
 pub fn routes(state: CredentialState) -> Router {
@@ -101,6 +124,7 @@ pub fn routes(state: CredentialState) -> Router {
         .route(paths::CREDENTIALS, post(create))
         .route(paths::CREDENTIAL, delete(remove))
         .route(paths::CREDENTIAL_ROTATE, post(rotate))
+        .route(paths::CREDENTIAL_SCOPE, put(set_scope))
         .method_not_allowed_fallback(not_found)
         .with_state(state)
 }
@@ -188,6 +212,8 @@ async fn create(
         kind: KeyKind::LongTerm,
         created_at: Some(now_unix()),
         rotated_at: None,
+        // A new key sees everything its person sees until its owner narrows it.
+        scope: None,
     };
     match state.keys.create(&key).await {
         Ok(true) => {}
@@ -249,6 +275,65 @@ async fn remove(
     StatusCode::NO_CONTENT.into_response()
 }
 
+async fn set_scope(
+    State(state): State<CredentialState>,
+    Extension(who): Extension<Authenticated>,
+    Path(access_key): Path<String>,
+    peer: Option<Extension<PeerAddr>>,
+    body: Bytes,
+) -> Response {
+    let mut event = Event::for_caller("credential.scope", peer.map(|p| p.0.0), &who);
+    event.target = Some(access_key.clone());
+    if let Err(refused) = permitted(&state, &who, &event) {
+        return refused;
+    }
+    let Ok(ScopeRequest { bucket_ids }) = serde_json::from_slice(&body) else {
+        return event.refuse(ErrorCode::MalformedRequest, "not a scope request");
+    };
+    let scope = bucket_ids.map(|mut ids| {
+        ids.sort();
+        ids.dedup();
+        ids
+    });
+    if scope.as_ref().is_some_and(|ids| ids.len() > MAX_SCOPE_BUCKETS) {
+        return event.refuse(ErrorCode::InvalidScope, "too many buckets");
+    }
+
+    let (key, version) = match owned_key(&state, &who, &access_key, &event).await {
+        Ok(found) => found,
+        Err(refused) => return refused,
+    };
+    if let Some(ids) = &scope {
+        let person = match state.people.buckets_for_uid(who.uid).await {
+            Ok(Some(person)) => person,
+            Ok(None) => return event.refuse(ErrorCode::NotEntitled, "no passwd account"),
+            Err(e) => return failed(&event, "resolving the caller's buckets failed", &e),
+        };
+        // A bucket a name collision hides is still the person's: the scope keeps
+        // it, and it shows once the collision is settled.
+        let seen: HashSet<&str> = person
+            .views
+            .iter()
+            .map(|v| v.bucket_id.as_str())
+            .chain(person.shadowed.iter().map(|s| s.bucket_id.as_str()))
+            .collect();
+        if ids.iter().any(|id| !seen.contains(id.as_str())) {
+            return event.refuse(ErrorCode::InvalidScope, "a bucket the caller does not see");
+        }
+    }
+
+    let scoped = UserDoc { scope, ..key };
+    match state.keys.replace(&scoped, version).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return event.refuse(ErrorCode::ConcurrentChange, "the key changed since it was read");
+        }
+        Err(e) => return failed(&event, "storing the scope failed", &e),
+    }
+    event.succeed(StatusCode::OK);
+    no_store(Json(KeyView::from(&scoped)).into_response())
+}
+
 /// The first refusals of every change: nothing to check a password with, or a
 /// caller not signing with a portal token.
 #[expect(
@@ -288,7 +373,21 @@ async fn checked_key(
     };
     recheck(login, who, &password, event).await?;
     drop(password);
+    owned_key(state, who, access_key, event).await
+}
 
+/// The key the path names, and the version it was read at — only if it is the
+/// caller's.
+#[expect(
+    clippy::result_large_err,
+    reason = "the refusal is the response itself, built once per refused request"
+)]
+async fn owned_key(
+    state: &CredentialState,
+    who: &Authenticated,
+    access_key: &str,
+    event: &Event,
+) -> Result<(UserDoc, u64), Response> {
     const NOT_THEIRS: &str = "no such key of the caller's";
     if validate_access_key(access_key).is_err() {
         return Err(event.refuse(ErrorCode::NotFound, NOT_THEIRS));
@@ -493,6 +592,7 @@ mod tests {
             kind,
             created_at: Some(1_700_000_000),
             rotated_at: None,
+            scope: None,
         }
     }
 
@@ -533,6 +633,7 @@ mod tests {
         });
         let credentials = CredentialState {
             keys,
+            people: Arc::new(Sees),
             login: login.clone(),
             max_keys,
             passwd,
@@ -606,6 +707,143 @@ mod tests {
 
     fn rotate_path(access_key: &str) -> String {
         paths::credential_rotate(access_key)
+    }
+
+    /// The buckets alice sees: `b-1` and `b-2` by name, and `b-3` hidden by a
+    /// name collision. Nobody else is a person here.
+    struct Sees;
+
+    #[async_trait::async_trait]
+    impl PersonDirectory for Sees {
+        async fn buckets_for_uid(
+            &self,
+            uid: u32,
+        ) -> anyhow::Result<Option<s32p_directory::Resolved>> {
+            if uid != ALICE {
+                return Ok(None);
+            }
+            let view = |id: &str| s32p_directory::BucketView {
+                bucket_id:   id.into(),
+                bucket_name: id.into(),
+                data_path:   format!("/{id}"),
+                access:      s32p_directory::AccessLevel::ReadWrite,
+                owner_uid:   Some(ALICE),
+                name_source: s32p_directory::NameSource::Owner,
+            };
+            let hidden = s32p_directory::Shadowed {
+                bucket_id:   "b-3".into(),
+                name:        "b-1".into(),
+                shadowed_by: "b-1".into(),
+                owner_uid:   None,
+                name_source: s32p_directory::NameSource::Owner,
+            };
+            Ok(Some(s32p_directory::Resolved {
+                views:    vec![view("b-1"), view("b-2")],
+                shadowed: vec![hidden],
+            }))
+        }
+    }
+
+    fn scope_body(ids: Option<&[&str]>) -> String {
+        serde_json::json!({ "bucket_ids": ids }).to_string()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_key_is_scoped_to_buckets_its_person_sees_without_a_password() {
+        let keys = Memory::with(&[key("alice-ci", ALICE, "alice", KeyKind::LongTerm)]);
+        let service = service(keys.clone());
+        let path = paths::credential_scope("alice-ci");
+        let body = scope_body(Some(&["b-3", "b-1", "b-1"]));
+        let (status, headers, body) =
+            call(&service, signed("PUT", &path, &body, &token(&service))).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(headers[CACHE_CONTROL], "no-store");
+
+        let shown: KeyView = serde_json::from_slice(&body).unwrap();
+        let stored = keys.key("alice-ci").unwrap();
+        // Sorted and once each; a hidden bucket is the person's too.
+        assert_eq!(stored.scope, Some(vec!["b-1".to_string(), "b-3".to_string()]));
+        assert_eq!(shown.scope, stored.scope);
+        assert_eq!(stored.secret_key, "alice-ci-old-secret", "nothing else changes");
+
+        let cases: [Option<&[&str]>; 2] = [Some(&[]), None];
+        for ids in cases {
+            let request = signed("PUT", &path, &scope_body(ids), &token(&service));
+            assert_eq!(answer(&service, request).await.0, StatusCode::OK, "{ids:?}");
+            let expected: Option<Vec<String>> = ids.map(|_| Vec::new());
+            assert_eq!(keys.key("alice-ci").unwrap().scope, expected, "{ids:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_scope_naming_a_bucket_the_person_does_not_see_is_refused() {
+        let keys = Memory::with(&[key("alice-ci", ALICE, "alice", KeyKind::LongTerm)]);
+        let service = service(keys.clone());
+        let many: Vec<String> = (0..=MAX_SCOPE_BUCKETS).map(|i| format!("b-{i}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        for ids in [&["b-1", "b-other"][..], &["nonexistent"][..], &many[..]] {
+            let body = scope_body(Some(ids));
+            let request =
+                signed("PUT", &paths::credential_scope("alice-ci"), &body, &token(&service));
+            assert_eq!(
+                answer(&service, request).await,
+                code(ErrorCode::InvalidScope),
+                "{}",
+                ids.len()
+            );
+        }
+        assert_eq!(keys.key("alice-ci").unwrap().scope, None);
+
+        // Too many ids is refused before anything is read: for a key that does
+        // not exist, `invalid_scope` rather than `not_found`.
+        let body = scope_body(Some(&many));
+        let request = signed("PUT", &paths::credential_scope("nosuchkey"), &body, &token(&service));
+        assert_eq!(answer(&service, request).await, code(ErrorCode::InvalidScope));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_portal_token_scopes_a_key_and_only_the_callers_own() {
+        let keys = Memory::with(&[
+            key("alice-ci", ALICE, "alice", KeyKind::LongTerm),
+            key("bob", BOB, "bob", KeyKind::LongTerm),
+            key("webui", ALICE, "alice", KeyKind::Service),
+        ]);
+        let service = service(keys.clone());
+        let body = scope_body(Some(&["b-1"]));
+        let path = paths::credential_scope("alice-ci");
+        let answered = answer(&service, signed("PUT", &path, &body, &long_term())).await;
+        assert_eq!(answered, code(ErrorCode::PortalTokenRequired));
+        for access_key in ["bob", "webui", "nosuchkey"] {
+            let path = paths::credential_scope(access_key);
+            let answered = answer(&service, signed("PUT", &path, &body, &token(&service))).await;
+            assert_eq!(answered, code(ErrorCode::NotFound), "{access_key}");
+        }
+        for access_key in ["alice-ci", "bob", "webui"] {
+            assert_eq!(keys.key(access_key).unwrap().scope, None, "{access_key}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_scope_request_must_say_what_the_scope_is() {
+        let keys = Memory::with(&[key("alice-ci", ALICE, "alice", KeyKind::LongTerm)]);
+        let service = service(keys.clone());
+        let path = paths::credential_scope("alice-ci");
+        for body in ["{}", r#"{"bucket_ids":"b-1"}"#, r#"{"bucket_ids":["b-1"],"password":"x"}"#] {
+            let answered = answer(&service, signed("PUT", &path, body, &token(&service))).await;
+            assert_eq!(answered, code(ErrorCode::MalformedRequest), "{body}");
+        }
+        assert_eq!(keys.key("alice-ci").unwrap().scope, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_scope_change_that_loses_a_race_writes_nothing() {
+        let keys = Memory::with(&[key("alice-ci", ALICE, "alice", KeyKind::LongTerm)]);
+        keys.raced.store(true, Ordering::SeqCst);
+        let service = service(keys.clone());
+        let body = scope_body(Some(&["b-1"]));
+        let request = signed("PUT", &paths::credential_scope("alice-ci"), &body, &token(&service));
+        assert_eq!(answer(&service, request).await, code(ErrorCode::ConcurrentChange));
+        assert_eq!(keys.key("alice-ci").unwrap().scope, None);
     }
 
     #[tokio::test(start_paused = true)]

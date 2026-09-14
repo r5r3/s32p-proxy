@@ -168,6 +168,27 @@ pub struct Resolved {
     pub shadowed: Vec<Shadowed>,
 }
 
+impl Resolved {
+    /// What one key sees of this: only the buckets its `scope` names, when it
+    /// has one (companion §10.1). Applied after resolution, so every name stays
+    /// the one the person's buckets were given — a scope narrows a key and
+    /// never renames anything — and an id that names nothing here matches
+    /// nothing, so a scope cannot widen a key.
+    ///
+    /// Each backend applies it in `buckets_for_access_key`, which is what the
+    /// proxy stages from: the narrowed set is all a scoped key's worker is
+    /// Landlock-confined to.
+    pub fn scoped(mut self, scope: Option<&[String]>) -> Self {
+        let Some(scope) = scope else {
+            return self;
+        };
+        let ids: HashSet<&str> = scope.iter().map(String::as_str).collect();
+        self.views.retain(|v| ids.contains(v.bucket_id.as_str()));
+        self.shadowed.retain(|s| ids.contains(s.bucket_id.as_str()));
+        self
+    }
+}
+
 /// Evaluate a bucket's ACL for one caller: maximum access over all matching
 /// entries, `created_at` of the oldest matching entry, and the name the ACL
 /// offers. `None` if nothing matches.
@@ -382,6 +403,38 @@ pub fn resolve_in_memory(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scope_narrows_what_is_seen_and_renames_nothing() {
+        let view = |id: &str, name: &str| BucketView {
+            bucket_id:   id.into(),
+            bucket_name: name.into(),
+            data_path:   format!("/{id}"),
+            access:      crate::directory::types::AccessLevel::ReadOnly,
+            owner_uid:   None,
+            name_source: NameSource::Owner,
+        };
+        let hidden = |id: &str| Shadowed {
+            bucket_id:   id.into(),
+            name:        "data".into(),
+            shadowed_by: "b-1".into(),
+            owner_uid:   None,
+            name_source: NameSource::Owner,
+        };
+        let all = Resolved {
+            views:    vec![view("b-1", "data"), view("b-2", "logs")],
+            shadowed: vec![hidden("b-3")],
+        };
+        assert_eq!(all.clone().scoped(None), all);
+
+        let scope = ["b-2".to_string(), "b-3".to_string(), "b-gone".to_string()];
+        let scoped = all.clone().scoped(Some(&scope[..]));
+        assert_eq!(scoped.views, [view("b-2", "logs")]);
+        // Still hidden: `data` is `b-1`'s for the person, whichever key asks.
+        assert_eq!(scoped.shadowed, [hidden("b-3")]);
+
+        assert_eq!(all.scoped(Some(&[][..])), Resolved::default(), "an empty scope sees nothing");
+    }
 
     fn ak(s: &str) -> Principal {
         Principal::AccessKey { access_key: s.to_string() }

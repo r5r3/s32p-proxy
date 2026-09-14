@@ -268,6 +268,27 @@ def test_a_resolved_name_is_what_the_worker_staged(openbao_harness):
     assert ei.value.response["ResponseMetadata"]["HTTPStatusCode"] in (403, 404)
 
 
+def test_a_scoped_key_sees_only_its_scope(openbao_harness, openbao_server):
+    """The OpenBao backend applies a key's scope like the YAML one
+    (`test_key_scope.py`): read with the document, after resolution."""
+    me = pwd.getpwuid(os.getuid())
+    access_key, secret_key = "OBSCOPEDKEY123", "OBSCOPEDSECRET456"  # test fixtures
+    # Written whole, as `admind` stores a scope. Never looked up before, so no
+    # cache entry holds an older answer.
+    r = requests.post(
+        f"{openbao_server.address}/v1/secret/data/s32p/users/{access_key}",
+        headers={"X-Vault-Token": openbao_server.root_token},
+        json={"data": {
+            "access_key": access_key, "secret_key": secret_key, "username": me.pw_name,
+            "uid": me.pw_uid, "gid": me.pw_gid, "scope": ["bkt-ob-uid-grant", "bkt-ob-owned"],
+        }},
+        timeout=5,
+    )
+    r.raise_for_status()
+    s3 = _s3(openbao_harness, access_key=access_key, secret_key=secret_key)
+    assert _listed(s3) == {"ob-uid-grant", "ob-owned"}
+
+
 def test_wrong_secret_rejected(openbao_harness):
     """SigV4 verification uses the secret fetched from OpenBao; a wrong
     secret for a known access key must be rejected."""
@@ -826,3 +847,16 @@ def test_an_import_rebuilds_the_key_index(claim_dir, openbao_server, tmp_path):
     assert exported[0]["created_at"] == _kv_get(
         openbao_server, claim_dir, "users/k-exported"
     )["created_at"], "an export carries the date, and an import keeps it"
+
+
+def test_re_adding_a_scoped_key_keeps_its_scope(claim_dir, openbao_server):
+    """`user add` has no scope to give, and writing a key again — to replace its
+    secret, say — must not silently widen it (companion §10.1)."""
+    _key(claim_dir, "k-scoped", OWNER)
+    doc = _kv_get(openbao_server, claim_dir, "users/k-scoped")
+    _kv_put(openbao_server, claim_dir, "users/k-scoped", {**doc, "scope": ["bkt-one"]})
+
+    _key(claim_dir, "k-scoped", OWNER, secret="second-secret")
+    again = _kv_get(openbao_server, claim_dir, "users/k-scoped")
+    assert again["secret_key"] == "second-secret"
+    assert again["scope"] == ["bkt-one"]

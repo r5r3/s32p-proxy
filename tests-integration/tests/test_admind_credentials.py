@@ -24,7 +24,7 @@ import requests
 import yaml
 
 from s32p_test.admind import AdmindHarness, send_signed
-from s32p_test.directory import OpenBaoDirectory, User, openbao_setup
+from s32p_test.directory import Bucket, Grant, OpenBaoDirectory, User, openbao_setup
 
 pytestmark = pytest.mark.requires_openbao
 
@@ -71,6 +71,14 @@ def world(openbao_server, tmp_path, tls_material):
     directory.add_user(User(
         access_key=SEED[0], secret_key=SEED[1], username=ME.pw_name, uid=ME.pw_uid, gid=ME.pw_gid
     ))
+    # Two buckets the running user sees, and one only somebody else does.
+    for bucket_id, uid in [("bkt-one", ME.pw_uid), ("bkt-two", ME.pw_uid), ("bkt-other", OTHER_UID)]:
+        directory.add_bucket(Bucket(
+            name=bucket_id,
+            data_path=tmp_path / "buckets" / bucket_id,
+            grants=(Grant("uid", str(uid), "read_write"),),
+            bucket_id=bucket_id,
+        ))
 
     users = tmp_path / "users.yaml"
     users.write_text(yaml.safe_dump({"users": [
@@ -136,6 +144,44 @@ def _key_index(w: World) -> list[str]:
 
 def _error(r: requests.Response) -> tuple[int, dict]:
     return r.status_code, r.json()
+
+
+def _kv_doc(w: World, rel: str) -> dict:
+    r = requests.get(
+        f"{w.server.address}/v1/secret/data/{w.prefix}/{rel}",
+        headers={"X-Vault-Token": w.server.root_token},
+        timeout=5,
+    )
+    r.raise_for_status()
+    return r.json()["data"]["data"]
+
+
+def test_a_key_is_scoped_to_buckets_its_person_sees_and_unscoped_again(world):
+    w = world
+    token = _token(w)
+    path = f"/v1/credentials/{SEED[0]}/scope"
+
+    r = _send(w, "PUT", path, token, {"bucket_ids": ["bkt-two", "bkt-one", "bkt-one"]})
+    assert r.status_code == 200, r.text
+    assert r.headers["Cache-Control"] == "no-store"
+    assert r.json()["scope"] == ["bkt-one", "bkt-two"], "sorted, once each"
+    listed = _send(w, "GET", "/v1/credentials/self", token).json()["keys"]
+    assert listed == [r.json()]
+    assert _kv_doc(w, f"users/{SEED[0]}")["scope"] == ["bkt-one", "bkt-two"]
+
+    # Somebody else's bucket, and one that does not exist, alike.
+    for ids in [["bkt-one", "bkt-other"], ["bkt-nonexistent"]]:
+        r = _send(w, "PUT", path, token, {"bucket_ids": ids})
+        assert _error(r) == (400, {"error": "invalid_scope"}), ids
+    # A long-term key cannot widen itself, even to what its person sees.
+    r = _send(w, "PUT", path, SEED, {"bucket_ids": None})
+    assert _error(r) == (403, {"error": "portal_token_required"})
+    assert _kv_doc(w, f"users/{SEED[0]}")["scope"] == ["bkt-one", "bkt-two"]
+
+    r = _send(w, "PUT", path, token, {"bucket_ids": None})
+    assert r.status_code == 200, r.text
+    assert "scope" not in r.json()
+    assert "scope" not in _kv_doc(w, f"users/{SEED[0]}")
 
 
 def test_a_key_is_created_rotated_and_deleted_with_the_password(world):

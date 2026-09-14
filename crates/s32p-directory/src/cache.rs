@@ -397,6 +397,7 @@ mod tests {
             kind:       crate::KeyKind::LongTerm,
             created_at: None,
             rotated_at: None,
+            scope:      None,
         }
     }
 

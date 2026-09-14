@@ -505,6 +505,9 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             // A key is created once: re-adding or editing it keeps the date. A
             // new secret is a rotation, whoever writes it.
             user.created_at = prev.created_at.or(user.created_at);
+            // `user add` and `user edit` have no scope to give, and re-adding a
+            // key must not silently widen it: a stored scope stays.
+            user.scope = user.scope.take().or_else(|| prev.scope.clone());
             user.rotated_at = if prev.secret_key != user.secret_key {
                 Some(now_unix())
             } else {
@@ -1500,6 +1503,7 @@ mod tests {
             kind: KeyKind::LongTerm,
             created_at: None,
             rotated_at: None,
+            scope: None,
         }
     }
 

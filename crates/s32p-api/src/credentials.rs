@@ -23,6 +23,10 @@ pub struct KeyView {
     /// When its secret last changed. Absent if it has not since it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotated_at_epoch_secs: Option<i64>,
+    /// The ids of the buckets this key is confined to (companion §10.1). Absent,
+    /// every bucket its person can see.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope:                 Option<Vec<String>>,
 }
 
 impl From<&UserDoc> for KeyView {
@@ -31,6 +35,7 @@ impl From<&UserDoc> for KeyView {
             access_key:            key.access_key.clone(),
             created_at_epoch_secs: key.created_at,
             rotated_at_epoch_secs: key.rotated_at,
+            scope:                 key.scope.clone(),
         }
     }
 }
@@ -75,6 +80,23 @@ impl fmt::Debug for PasswordRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PasswordRequest").field("password", &"<redacted>").finish()
     }
+}
+
+/// `PUT /v1/credentials/{access_key}/scope`: the ids of the buckets one of the
+/// caller's keys may see, or `null` for every bucket its person can see
+/// (companion §10.1). The field must be there, `null` or not: a body that
+/// forgot it must not unscope a key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopeRequest {
+    #[serde(deserialize_with = "present")]
+    pub bucket_ids: Option<Vec<String>>,
+}
+
+/// An `Option` that must be present: with `deserialize_with` and no `default`,
+/// serde refuses a missing field rather than reading it as `None`.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    Option::deserialize(d)
 }
 
 /// A key with its secret: the answer to creating one (`201`) and to rotating
@@ -128,7 +150,27 @@ mod tests {
             kind:       KeyKind::LongTerm,
             created_at: Some(1_700_000_000),
             rotated_at: None,
+            scope:      None,
         }
+    }
+
+    #[test]
+    fn a_scope_request_must_say_what_the_scope_is() {
+        let scoped: ScopeRequest = serde_json::from_str(r#"{"bucket_ids":["b-1"]}"#).unwrap();
+        assert_eq!(scoped.bucket_ids, Some(vec!["b-1".to_string()]));
+        let unscoped: ScopeRequest = serde_json::from_str(r#"{"bucket_ids":null}"#).unwrap();
+        assert_eq!(unscoped.bucket_ids, None);
+
+        for refused in [r#"{}"#, r#"{"bucketids":["b-1"]}"#, r#"{"bucket_ids":[],"x":1}"#] {
+            assert!(serde_json::from_str::<ScopeRequest>(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_listed_key_shows_its_scope() {
+        let scoped = UserDoc { scope: Some(vec!["b-1".into()]), ..key() };
+        let json = serde_json::to_value(KeyView::from(&scoped)).unwrap();
+        assert_eq!(json["scope"], serde_json::json!(["b-1"]));
     }
 
     #[test]

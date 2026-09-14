@@ -53,7 +53,9 @@ pub use auth::{LoginRequest, LoginResponse};
 pub use buckets::{BucketEntry, BucketsResponse, ConflictEntry, ConflictsResponse, UserRef};
 #[cfg(feature = "client")]
 pub use client::{Client, ClientError, Credentials, Trust};
-pub use credentials::{CreateKeyRequest, IssuedKey, KeyView, KeysResponse, PasswordRequest};
+pub use credentials::{
+    CreateKeyRequest, IssuedKey, KeyView, KeysResponse, PasswordRequest, ScopeRequest,
+};
 pub use error::{ApiError, ErrorCode};
 /// The domain types the responses carry, so that a client can name them without
 /// a dependency of its own on `s32p-directory` — and cannot pick a different

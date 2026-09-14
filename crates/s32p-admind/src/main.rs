@@ -152,6 +152,7 @@ fn main() -> Result<()> {
             });
             let credentials = credentials::CredentialState::new(
                 key_store,
+                directory.clone(),
                 login.clone(),
                 cfg.credentials.max_keys_per_user,
             );

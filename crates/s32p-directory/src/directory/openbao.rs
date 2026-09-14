@@ -64,7 +64,8 @@ impl Directory for OpenBaoDirectory {
             return Ok(Resolved::default());
         };
         let groups = nss::groups_for_user(&user.username, user.gid).await?;
-        self.resolve_for(Some(access_key), user.uid, groups).await
+        let resolved = self.resolve_for(Some(access_key), user.uid, groups).await?;
+        Ok(resolved.scoped(user.scope.as_deref()))
     }
 }
 

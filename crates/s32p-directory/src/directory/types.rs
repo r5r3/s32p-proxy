@@ -27,6 +27,15 @@ pub struct UserDoc {
     /// changed since the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotated_at: Option<i64>,
+    /// The ids of the buckets this key is confined to (companion §10.1): its
+    /// person's view, narrowed to these after resolution (`Resolved::scoped`).
+    /// `None`, every bucket the person can see. A scope cannot widen a key: an
+    /// id the person cannot see matches nothing.
+    ///
+    /// **A proxy older than this field ignores it**: upgrade proxies before a
+    /// scope is written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope:      Option<Vec<String>>,
 }
 
 /// What a key is for.
@@ -177,6 +186,7 @@ mod tests {
     fn a_document_from_before_the_key_fields_is_an_undated_persons_key() {
         let doc: UserDoc = serde_json::from_str(BEFORE_THE_KEY_FIELDS).unwrap();
         assert_eq!((doc.kind, doc.created_at, doc.rotated_at), (KeyKind::LongTerm, None, None));
+        assert_eq!(doc.scope, None, "unscoped");
         assert_eq!(
             serde_json::to_string(&doc).unwrap(),
             BEFORE_THE_KEY_FIELDS,
@@ -204,5 +214,20 @@ mod tests {
             (back.kind, back.created_at, back.rotated_at),
             (KeyKind::Service, Some(1_700_000_000), Some(1_700_000_100))
         );
+    }
+
+    #[test]
+    fn a_scope_is_written_and_read_back_and_an_empty_one_is_kept() {
+        for scope in [vec!["b-1".to_string(), "b-2".to_string()], vec![]] {
+            let doc = UserDoc {
+                scope: Some(scope.clone()),
+                ..serde_json::from_str(BEFORE_THE_KEY_FIELDS).unwrap()
+            };
+            let json = serde_json::to_value(&doc).unwrap();
+            assert_eq!(json["scope"], serde_json::json!(scope));
+            let back: UserDoc = serde_json::from_value(json).unwrap();
+            // An empty scope is a key that sees nothing, not an unscoped one.
+            assert_eq!(back.scope, Some(scope));
+        }
     }
 }

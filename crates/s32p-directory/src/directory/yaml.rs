@@ -128,6 +128,21 @@ impl YamlDirectory {
             v.dedup();
         }
 
+        // Likewise a scope naming a bucket that is not in the document: a scope
+        // only removes buckets from a key's view, so the id matches nothing.
+        for user in users.values() {
+            for bucket_id in user.scope.iter().flatten() {
+                if !buckets.contains_key(bucket_id) {
+                    tracing::warn!(
+                        access_key = user.access_key.as_str(),
+                        bucket_id = bucket_id.as_str(),
+                        "a key's scope names a bucket that is not in the directory; it matches \
+                         nothing"
+                    );
+                }
+            }
+        }
+
         // An alias naming a bucket that is not in the document is inert rather
         // than fatal: `resolve` only consults the map for buckets the caller is
         // already granted on, so a stale entry cannot affect anything. It is
@@ -207,7 +222,9 @@ impl Directory for YamlDirectory {
             return Ok(Resolved::default());
         };
         let groups = nss::groups_for_user(&user.username, user.gid).await?;
-        Ok(self.resolve_for(Some(access_key), user.uid, groups))
+        Ok(self
+            .resolve_for(Some(access_key), user.uid, groups)
+            .scoped(user.scope.as_deref()))
     }
 }
 
@@ -261,6 +278,42 @@ mod tests {
             .into_iter()
             .find(|g| crate::directory::layout::validate_group_name(g).is_ok())
             .expect("the test user is in at least one group a grant can name")
+    }
+
+    #[tokio::test]
+    async fn a_scoped_key_sees_only_its_scope_and_the_person_everything() {
+        let uid = my_uid();
+        let gid = unsafe { libc::getgid() };
+        let me = username_for_uid(uid).expect("getpwuid_r").expect("own uid resolves");
+        let key = |access_key: &str, scope: &str| {
+            format!(
+                "  - access_key: {access_key}\n    secret_key: s\n    username: {me}\n    \
+                 uid: {uid}\n    gid: {gid}\n{scope}"
+            )
+        };
+        let bucket = |id: &str| {
+            format!(
+                "  - id: {id}\n    name: {id}\n    data_path: /{id}\n    acl: [{{principal: \
+                 {{type: uid, uid: {uid}}}, access: read_write}}]\n"
+            )
+        };
+        let yaml = format!(
+            "version: 1\nusers:\n{}{}{}buckets:\n{}{}",
+            key("all", ""),
+            // One id that names nothing: inert, never an error.
+            key("ci", "    scope: [b-one, b-gone]\n"),
+            key("nothing", "    scope: []\n"),
+            bucket("b-one"),
+            bucket("b-two"),
+        );
+        let d = YamlDirectory::from_str(&yaml).expect("parse");
+        let ids = |r: &Resolved| r.views.iter().map(|v| v.bucket_id.clone()).collect::<Vec<_>>();
+
+        assert_eq!(ids(&d.buckets_for_access_key("all").await.unwrap()), ["b-one", "b-two"]);
+        assert_eq!(ids(&d.buckets_for_access_key("ci").await.unwrap()), ["b-one"]);
+        assert!(d.buckets_for_access_key("nothing").await.unwrap().views.is_empty());
+        let person = d.buckets_for_uid(uid).await.unwrap().expect("passwd entry");
+        assert_eq!(ids(&person), ["b-one", "b-two"], "a person is never scoped");
     }
 
     #[tokio::test]

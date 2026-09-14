@@ -740,6 +740,8 @@ fn resolve_user_add(args: UserAddArgs) -> Result<(UserDoc, Option<String>)> {
         // (`OpenBaoAdmin::upsert_user`).
         created_at: Some(s32p_directory::now_unix()),
         rotated_at: None,
+        // A key that already exists keeps its stored scope.
+        scope: None,
     };
     Ok((user, generated))
 }
@@ -1366,6 +1368,9 @@ struct PersonView {
     access_key: Option<String>,
     groups:     HashSet<String>,
     aliases:    BTreeMap<String, String>,
+    /// The key's scope, which narrows what it is shown. `None` for the admin
+    /// API's view, which is the person's and never scoped.
+    scope:      Option<Vec<String>>,
 }
 
 /// Every view of each of `uids`: one per key, with groups from the key's
@@ -1392,6 +1397,7 @@ fn person_views(
                 access_key: Some(u.access_key.clone()),
                 groups: group_set(&u.username, u.gid)?,
                 aliases: aliases.clone(),
+                scope: u.scope.clone(),
             });
         }
         if let Some(account) = account_for_uid(uid)? {
@@ -1401,6 +1407,7 @@ fn person_views(
                 access_key: None,
                 groups: group_set(&account.username, account.gid)?,
                 aliases,
+                scope: None,
             });
         }
     }
@@ -1505,8 +1512,11 @@ fn conversion_name_changes(
             uid:        view.uid,
             aliases:    &view.aliases,
         };
-        let was = resolve_in_memory(&caller, before, &view.groups);
-        let will_be = resolve_in_memory(&caller, after, &view.groups);
+        // Scoped as the S3 path scopes the key: a bucket outside the scope is
+        // not shown on it before or after, so nothing about it changes there.
+        let scope = view.scope.as_deref();
+        let was = resolve_in_memory(&caller, before, &view.groups).scoped(scope);
+        let will_be = resolve_in_memory(&caller, after, &view.groups).scoped(scope);
         for change in name_changes(&was, &will_be) {
             seen_by.entry((view.uid, change)).or_default().push(view.label.clone());
         }
@@ -2460,6 +2470,7 @@ mod tests {
             access_key: access_key.map(str::to_string),
             groups:     HashSet::new(),
             aliases:    BTreeMap::new(),
+            scope:      None,
         };
         vec![view("key k1", Some("k1")), view("key k2", Some("k2")), view("admin API", None)]
     }
@@ -2573,6 +2584,7 @@ mod tests {
             kind:       KeyKind::LongTerm,
             created_at: Some(1_700_000_000),
             rotated_at: None,
+            scope:      None,
         }
     }
     fn edit(username: Option<&str>, uid: Option<u32>, gid: Option<u32>) -> UserEditArgs {

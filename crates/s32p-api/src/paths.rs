@@ -42,6 +42,10 @@ pub const CREDENTIAL: &str = "/v1/credentials/{access_key}";
 /// of the caller's keys. A route pattern, which [`credential_rotate`] fills in.
 pub const CREDENTIAL_ROTATE: &str = "/v1/credentials/{access_key}/rotate";
 
+/// `PUT`, signed with a portal token — the buckets one of the caller's keys may
+/// see (companion §10.1). A route pattern, which [`credential_scope`] fills in.
+pub const CREDENTIAL_SCOPE: &str = "/v1/credentials/{access_key}/scope";
+
 /// Every route above, for tests and for a service that wants to log its surface.
 pub const ALL: &[&str] = &[
     BUCKETS,
@@ -52,6 +56,7 @@ pub const ALL: &[&str] = &[
     CREDENTIALS,
     CREDENTIAL,
     CREDENTIAL_ROTATE,
+    CREDENTIAL_SCOPE,
 ];
 
 const ACCESS_KEY: &str = "{access_key}";
@@ -64,6 +69,11 @@ pub fn credential(access_key: &str) -> String {
 /// [`CREDENTIAL_ROTATE`] for one key.
 pub fn credential_rotate(access_key: &str) -> String {
     CREDENTIAL_ROTATE.replace(ACCESS_KEY, access_key)
+}
+
+/// [`CREDENTIAL_SCOPE`] for one key.
+pub fn credential_scope(access_key: &str) -> String {
+    CREDENTIAL_SCOPE.replace(ACCESS_KEY, access_key)
 }
 
 #[cfg(test)]
