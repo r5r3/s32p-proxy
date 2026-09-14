@@ -151,9 +151,22 @@ pub struct LdapConfig {
     #[serde(default)]
     pub account_filter: Option<String>,
 
+    /// The attribute of the user's own entry that holds its uid, read right after
+    /// the bind and required to equal the uid of the passwd account the login is
+    /// for: the entry that accepted the password must be that account's, not
+    /// another person's entry of the same name under another template.
+    /// `uidNumber` unless set; `null` switches the check off, which only a single
+    /// template may.
+    #[serde(default = "default_uid_attribute")]
+    pub verify_uid_attribute: Option<String>,
+
     /// How long connecting, and each operation, may take.
     #[serde(default = "default_ldap_timeout")]
     pub timeout_secs: u64,
+}
+
+fn default_uid_attribute() -> Option<String> {
+    Some("uidNumber".to_string())
 }
 
 impl LdapConfig {
@@ -195,6 +208,21 @@ impl LdapConfig {
                      {USERNAME_PLACEHOLDER}"
                 );
             }
+        }
+
+        match &self.verify_uid_attribute {
+            None if self.user_dn_templates.len() > 1 => bail!(
+                "ldap.verify_uid_attribute may be off only with a single ldap.user_dn_templates \
+                 entry: with several, the entry that accepted a password must be shown to belong \
+                 to the passwd account the login is for"
+            ),
+            Some(attribute)
+                if !attribute.starts_with(|c: char| c.is_ascii_alphabetic())
+                    || !attribute.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') =>
+            {
+                bail!("ldap.verify_uid_attribute {attribute:?} is not an attribute name")
+            }
+            _ => {}
         }
 
         if let Some(filter) = &self.account_filter
@@ -803,6 +831,7 @@ openbao:
         assert_eq!(ldap.user_dn_templates, ["uid={username},ou=people,dc=example,dc=org"]);
         assert_eq!((ldap.starttls, ldap.timeout_secs), (false, 5));
         assert_eq!((ldap.ca_file, ldap.account_filter), (None, None));
+        assert_eq!(ldap.verify_uid_attribute.as_deref(), Some("uidNumber"), "checked by default");
 
         let starttls = LDAP.replace(
             "url: ldaps://ldap.example.org",
@@ -840,6 +869,11 @@ openbao:
             (url, "url: ldaps://ldap.example.org\n  timeout_secs: 0", "timeout_secs"),
             (url, "url: ldaps://ldap.example.org\n  timeout_secs: 31", "timeout_secs"),
             (url, "url: ldaps://ldap.example.org\n  bind_dn: cn=admin", "unknown field"),
+            (
+                url,
+                "url: ldaps://ldap.example.org\n  verify_uid_attribute: 1uid",
+                "not an attribute name",
+            ),
         ] {
             let ldap = LDAP.replace(from, to);
             assert_ne!(ldap, LDAP, "{from:?} must be in the fixture");
@@ -847,6 +881,21 @@ openbao:
             let err = AdmindConfig::from_yaml_str(&yaml).expect_err(&format!("must refuse {to:?}"));
             assert!(format!("{err:#}").contains(named), "{to:?}: {err:#}");
         }
+
+        let gated = "auth:\n  required_group: s3-users\n";
+        let one_off = format!("{MINIMAL}{LDAP}  verify_uid_attribute: null\n{gated}");
+        let cfg = AdmindConfig::from_yaml_str(&one_off).expect("a single template may do without");
+        assert_eq!(cfg.ldap.expect("an ldap section").verify_uid_attribute, None);
+        let two_off = LDAP.replace(
+            &format!("\n    - {template}"),
+            &format!(
+                "\n    - {template}\n    - \"uid={{username}},ou=staff,dc=example,dc=org\"\n  \
+                 verify_uid_attribute: null"
+            ),
+        );
+        let err = AdmindConfig::from_yaml_str(&format!("{MINIMAL}{two_off}{gated}"))
+            .expect_err("several templates may not");
+        assert!(format!("{err:#}").contains("may be off only with a single"), "{err:#}");
 
         let none = LDAP.replace(&format!("\n    - {template}"), " []");
         let err = AdmindConfig::from_yaml_str(&format!(

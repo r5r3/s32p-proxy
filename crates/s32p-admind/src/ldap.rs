@@ -35,6 +35,13 @@
 //! wrong password costs a user one failure for each template their name is
 //! under.
 //!
+//! Several templates can also find one name in more than one place, and a bind
+//! that fails under one may succeed under another — another person's entry of
+//! that name, with a password that is not this person's. So the entry that
+//! accepted the password is read right after the bind, as the user, for its uid
+//! (`ldap.verify_uid_attribute`, `uidNumber` by default), and login requires it
+//! to be the passwd account's. Only a single template may do without.
+//!
 //! # What the directory answers
 //!
 //! A bind refused as `invalidCredentials` — or as `noSuchObject`,
@@ -45,12 +52,12 @@
 //! handshake or to answer in time, is an error: login reports it as `internal`,
 //! never as a wrong password.
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use ldap3::{
-    Ldap as Connection, LdapConnAsync, LdapConnSettings, Scope, SearchResult,
+    Ldap as Connection, LdapConnAsync, LdapConnSettings, Scope, SearchEntry, SearchResult,
     controls::{Control, RawControl},
 };
 
@@ -73,6 +80,7 @@ pub struct Ldap {
     starttls:       bool,
     templates:      Vec<String>,
     account_filter: Option<String>,
+    uid_attribute:  Option<String>,
     timeout:        Duration,
     /// Trusting `ldap.ca_file` alone; `None` for ldap3's own configuration,
     /// which trusts the system's roots.
@@ -88,14 +96,16 @@ impl Ldap {
             starttls: cfg.starttls,
             templates: cfg.user_dn_templates.clone(),
             account_filter: cfg.account_filter.clone(),
+            uid_attribute: cfg.verify_uid_attribute.clone(),
             timeout: Duration::from_secs(cfg.timeout_secs),
             tls,
         })
     }
 
     /// Whether `password` binds as `username` under a template, to an account
-    /// the directory calls usable.
-    async fn check(&self, username: &str, password: &str) -> Result<bool> {
+    /// the directory calls usable: `None` if not, and otherwise the uid its entry
+    /// carries, when `ldap.verify_uid_attribute` asks for one.
+    async fn check(&self, username: &str, password: &str) -> Result<Option<Option<u32>>> {
         let mut settings = LdapConnSettings::new()
             .set_conn_timeout(self.timeout)
             .set_starttls(self.starttls);
@@ -115,7 +125,12 @@ impl Ldap {
         checked
     }
 
-    async fn bind_as(&self, ldap: &mut Connection, username: &str, password: &str) -> Result<bool> {
+    async fn bind_as(
+        &self,
+        ldap: &mut Connection,
+        username: &str,
+        password: &str,
+    ) -> Result<Option<Option<u32>>> {
         for template in &self.templates {
             let dn = dn_for(template, username);
             let result = ldap
@@ -133,46 +148,66 @@ impl Ldap {
                             "the directory accepted the password for an account it reports \
                              unusable; refusing"
                         );
-                        return Ok(false);
+                        return Ok(None);
                     }
-                    return self.account_enabled(ldap, &dn).await;
+                    return self.inspect_entry(ldap, &dn).await;
                 }
                 rc if another_template(rc) => continue,
                 _ => bail!("the directory could not answer a bind as {dn}: {result}"),
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
-    /// `ldap.account_filter` against the bound user's own entry, if it is set.
-    async fn account_enabled(&self, ldap: &mut Connection, dn: &str) -> Result<bool> {
-        let Some(filter) = &self.account_filter else {
-            return Ok(true);
+    /// What the bound user's own entry says, searched right after the bind as
+    /// that user: whether it matches `ldap.account_filter`, and the uid in
+    /// `ldap.verify_uid_attribute`. `None` refuses the login; `Some(None)` when no
+    /// uid is read.
+    async fn inspect_entry(&self, ldap: &mut Connection, dn: &str) -> Result<Option<Option<u32>>> {
+        if self.account_filter.is_none() && self.uid_attribute.is_none() {
+            return Ok(Some(None));
+        }
+        let filter = self.account_filter.as_deref().unwrap_or("(objectClass=*)");
+        let attributes = match &self.uid_attribute {
+            Some(attribute) => vec![attribute.as_str()],
+            None => vec!["1.1"],
         };
         let SearchResult(entries, result) = ldap
             .with_timeout(self.timeout)
-            .search(dn, Scope::Base, filter, vec!["1.1"])
+            .search(dn, Scope::Base, filter, attributes)
             .await
-            .with_context(|| format!("search {dn} for ldap.account_filter"))?;
+            .with_context(|| format!("search {dn}, the entry just bound as"))?;
         match result.rc {
-            0 if entries.is_empty() => {
-                tracing::info!(dn = %dn, "the entry does not match ldap.account_filter; refusing");
-                Ok(false)
-            }
-            0 => Ok(true),
+            0 => {}
             // Nothing to decide from: the user cannot read their own entry.
             32 | 50 => {
                 tracing::warn!(
                     dn = %dn,
                     %result,
-                    "ldap.account_filter could not be checked: the user cannot read their own \
-                     entry; refusing"
+                    "the user cannot read their own entry, so ldap.account_filter and \
+                     ldap.verify_uid_attribute cannot be checked; refusing"
                 );
-                Ok(false)
+                return Ok(None);
             }
-            _ => bail!(
-                "the directory could not answer the ldap.account_filter search on {dn}: {result}"
-            ),
+            _ => bail!("the directory could not answer the search of {dn}: {result}"),
+        }
+        let Some(entry) = entries.into_iter().next() else {
+            tracing::info!(dn = %dn, "the entry does not match ldap.account_filter; refusing");
+            return Ok(None);
+        };
+        let Some(attribute) = &self.uid_attribute else {
+            return Ok(Some(None));
+        };
+        match uid_in(&SearchEntry::construct(entry).attrs, attribute) {
+            Some(uid) => Ok(Some(Some(uid))),
+            None => {
+                tracing::warn!(
+                    dn = %dn,
+                    attribute = %attribute,
+                    "the entry has no single number in ldap.verify_uid_attribute; refusing"
+                );
+                Ok(None)
+            }
         }
     }
 }
@@ -195,7 +230,7 @@ impl AuthProvider for Ldap {
         )
         .await
         .map_err(|_| anyhow!("the directory at {} did not answer in time", self.url))??;
-        Ok(checked.then(|| Identity::Username(username.to_string())))
+        Ok(checked.map(|uid| Identity::Username { name: username.to_string(), uid }))
     }
 }
 
@@ -209,6 +244,16 @@ fn dn_for(template: &str, username: &str) -> String {
 /// authenticate.
 fn another_template(rc: u32) -> bool {
     NOT_THIS_DN.contains(&rc)
+}
+
+/// The uid in `attribute` of an entry: exactly one value, a number. Names are
+/// compared without regard to case, as directories compare attribute names.
+fn uid_in(attributes: &HashMap<String, Vec<String>>, attribute: &str) -> Option<u32> {
+    let (_, values) = attributes.iter().find(|(name, _)| name.eq_ignore_ascii_case(attribute))?;
+    match values.as_slice() {
+        [value] => value.parse().ok(),
+        _ => None,
+    }
 }
 
 /// Not critical: a directory without password policies ignores it.
@@ -305,17 +350,36 @@ mod tests {
 
     fn config(url: &str) -> LdapConfig {
         LdapConfig {
-            url:               url.into(),
-            starttls:          false,
-            user_dn_templates: vec![PEOPLE.into()],
-            ca_file:           None,
-            account_filter:    None,
-            timeout_secs:      2,
+            url:                  url.into(),
+            starttls:             false,
+            user_dn_templates:    vec![PEOPLE.into()],
+            ca_file:              None,
+            account_filter:       None,
+            verify_uid_attribute: Some("uidNumber".into()),
+            timeout_secs:         2,
         }
     }
 
     fn install_crypto_provider() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+
+    #[test]
+    fn the_uid_is_one_number_under_its_attribute_in_any_case() {
+        let attributes = |name: &str, values: &[&str]| {
+            HashMap::from([(name.to_string(), values.iter().map(|v| v.to_string()).collect())])
+        };
+        assert_eq!(uid_in(&attributes("uidNumber", &["4242"]), "uidNumber"), Some(4242));
+        assert_eq!(uid_in(&attributes("UIDNUMBER", &["4242"]), "uidNumber"), Some(4242));
+        let refused: [(&str, &[&str]); 4] = [
+            ("uidNumber", &["4242", "4343"]),
+            ("uidNumber", &[]),
+            ("uidNumber", &["alice"]),
+            ("gidNumber", &["4242"]),
+        ];
+        for (name, values) in refused {
+            assert_eq!(uid_in(&attributes(name, values), "uidNumber"), None, "{name} {values:?}");
+        }
     }
 
     #[test]

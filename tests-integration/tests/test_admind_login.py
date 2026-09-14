@@ -331,3 +331,30 @@ def test_a_uid_past_its_rate_is_refused_and_another_uid_is_served(tmp_path, tls_
         assert _authenticates(h, cert, other), "another uid has an allowance of its own"
     finally:
         h.stop()
+
+
+def test_tokens_lost_in_a_restart_cost_no_lookup_and_throttle_nothing(tmp_path, tls_material):
+    """After a restart every token a web UI or a login node holds fails at once.
+    They are refused without a directory lookup — this `admind` reaches none, so
+    one would answer `internal` — and spend nothing, so the logins that replace
+    them, and the address's lookups, are still served."""
+    cert, _ = tls_material
+    h = _limited(tmp_path, tls_material, {"per_source": {"per_minute": 3}})
+    h.start()
+    try:
+        tokens = [_token(h, cert), _token(h, cert)]
+    finally:
+        h.stop()
+
+    h.start()
+    try:
+        for token in tokens * 3:
+            r = send_signed(
+                h, cert, "GET", "/v1/nope",
+                access_key=token["access_key"], secret_key=token["secret_key"],
+            )  # fmt: skip
+            assert (r.status_code, r.json()) == (401, {"error": "invalid_credentials"}), r.text
+        assert _token(h, cert)["username"] == "alice", "the login is served"
+        assert _unknown_key(h, cert).status_code == 500, "and the address's lookups too"
+    finally:
+        h.stop()

@@ -14,7 +14,9 @@ use s32p_admin::{
 };
 use s32p_directory::{
     directory::{
-        layout::{KeyGrantChange, convert_access_key_grants, normalize_acl, validate_access_key},
+        layout::{
+            KeyGrantChange, convert_access_key_grants, normalize_acl, validate_new_access_key,
+        },
         posix_groups::groups_for_user,
         posix_users::{account_for_uid, ids_for_username},
         resolve::{Caller, Resolved, resolve_in_memory},
@@ -720,7 +722,7 @@ fn resolve_user_add(args: UserAddArgs) -> Result<(UserDoc, Option<String>)> {
     }
 
     let access_key = args.access_key.unwrap_or_else(|| username.clone());
-    validate_access_key(&access_key)?;
+    validate_new_access_key(&access_key)?;
 
     let (uid, gid) = match (args.uid, args.gid) {
         // Both given: no passwd entry needed, so a directory can be built on a
@@ -2716,6 +2718,14 @@ mod tests {
         let (service, _) =
             resolve_user_add(UserAddArgs { service: true, ..args("webui") }).expect("resolve");
         assert_eq!(service.kind, KeyKind::Service);
+    }
+
+    #[test]
+    fn a_temporary_keys_shape_names_no_key() {
+        let asia = format!("ASIA{}", "A".repeat(16));
+        let refused = resolve_user_add(UserAddArgs { access_key: Some(asia), ..args("alice") });
+        let shown = format!("{:#}", refused.unwrap_err());
+        assert!(shown.contains("temporary key"), "{shown}");
     }
 
     #[test]

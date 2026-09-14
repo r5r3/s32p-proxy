@@ -84,6 +84,15 @@ pub fn account_for_uid(uid: u32) -> Result<Option<PosixAccount>> {
 /// Returns `Ok(None)` if no passwd entry exists for the name (`getpwnam_r`
 /// returns 0 with a NULL result pointer).
 pub fn ids_for_username(username: &str) -> Result<Option<PosixIds>> {
+    Ok(account_for_username(username)?.map(|a| PosixIds { uid: a.uid, gid: a.gid }))
+}
+
+/// The passwd entry a user name finds via `getpwnam_r`: its `pw_name`, uid and
+/// primary gid. The entry of that name — not the first entry of its uid, which
+/// is another name when two names share a uid.
+///
+/// `Ok(None)` if there is no entry, `Err` if the lookup itself failed.
+pub fn account_for_username(username: &str) -> Result<Option<PosixAccount>> {
     let c_name = CString::new(username)
         .map_err(|_| anyhow!("invalid user name {username:?}: contains an interior NUL byte"))?;
     let mut buf_size: usize = 4096;
@@ -103,10 +112,15 @@ pub fn ids_for_username(username: &str) -> Result<Option<PosixIds>> {
             );
 
             if rc == 0 {
-                if result.is_null() {
+                if result.is_null() || pwd.pw_name.is_null() {
                     return Ok(None);
                 }
-                return Ok(Some(PosixIds { uid: pwd.pw_uid as u32, gid: pwd.pw_gid as u32 }));
+                let name = CStr::from_ptr(pwd.pw_name).to_string_lossy().into_owned();
+                return Ok(Some(PosixAccount {
+                    username: name,
+                    uid:      pwd.pw_uid as u32,
+                    gid:      pwd.pw_gid as u32,
+                }));
             }
 
             if rc == libc::ERANGE && buf_size < (1 << 20) {

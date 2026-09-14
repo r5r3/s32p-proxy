@@ -79,7 +79,7 @@ use crate::{
     keys::KeyStore,
     login::{self, LoginState},
     provider::Person,
-    ratelimit::{SourceKey, TooManyWaiting},
+    ratelimit::{Place, SourceKey, TooManyWaiting},
     server::PeerAddr,
 };
 
@@ -154,6 +154,7 @@ async fn create(
     State(state): State<CredentialState>,
     Extension(who): Extension<Authenticated>,
     peer: Option<Extension<PeerAddr>>,
+    place: Option<Extension<Place>>,
     body: Bytes,
 ) -> Response {
     let mut event = Event::for_caller("credential.create", peer.map(|p| p.0.0), &who);
@@ -169,7 +170,7 @@ async fn create(
     };
     event.target = Some(access_key.clone());
 
-    let person = match recheck(login, &who, &password, &mut event).await {
+    let person = match recheck(login, &who, &password, place.as_deref(), &mut event).await {
         Ok(person) => person,
         Err(refused) => return refused,
     };
@@ -230,11 +231,13 @@ async fn rotate(
     Extension(who): Extension<Authenticated>,
     Path(access_key): Path<String>,
     peer: Option<Extension<PeerAddr>>,
+    place: Option<Extension<Place>>,
     body: Bytes,
 ) -> Response {
     let mut event = Event::for_caller("credential.rotate", peer.map(|p| p.0.0), &who);
     event.target = Some(access_key.clone());
-    let (key, version) = match checked_key(&state, &who, &access_key, &body, &mut event).await {
+    let checked = checked_key(&state, &who, &access_key, &body, place.as_deref(), &mut event);
+    let (key, version) = match checked.await {
         Ok(found) => found,
         Err(refused) => return refused,
     };
@@ -260,11 +263,13 @@ async fn remove(
     Extension(who): Extension<Authenticated>,
     Path(access_key): Path<String>,
     peer: Option<Extension<PeerAddr>>,
+    place: Option<Extension<Place>>,
     body: Bytes,
 ) -> Response {
     let mut event = Event::for_caller("credential.delete", peer.map(|p| p.0.0), &who);
     event.target = Some(access_key.clone());
-    let (key, _) = match checked_key(&state, &who, &access_key, &body, &mut event).await {
+    let checked = checked_key(&state, &who, &access_key, &body, place.as_deref(), &mut event);
+    let (key, _) = match checked.await {
         Ok(found) => found,
         Err(refused) => return refused,
     };
@@ -366,13 +371,14 @@ async fn checked_key(
     who: &Authenticated,
     access_key: &str,
     body: &[u8],
+    place: Option<&Place>,
     event: &mut Event,
 ) -> Result<(UserDoc, u64), Response> {
     let login = permitted(state, who, event)?;
     let Ok(PasswordRequest { password }) = serde_json::from_slice(body) else {
         return Err(event.refuse(ErrorCode::MalformedRequest, "not a password request"));
     };
-    recheck(login, who, &password, event).await?;
+    recheck(login, who, &password, place, event).await?;
     drop(password);
     owned_key(state, who, access_key, event).await
 }
@@ -410,25 +416,34 @@ async fn recheck(
     login: &LoginState,
     who: &Authenticated,
     password: &str,
+    place: Option<&Place>,
     event: &mut Event,
 ) -> Result<Person, Response> {
-    if let Err(retry) = login.limits.admit(&SourceKey::Agent(who.uid)) {
+    let source = SourceKey::Agent(who.uid);
+    if let Err(retry) = login.limits.admit(&source) {
         let mut refused = event.refuse(ErrorCode::TooManyAttempts, "caller over its ceiling");
         refused
             .headers_mut()
             .insert(RETRY_AFTER, HeaderValue::from(login::retry_after_secs(retry)));
         return Err(refused);
     }
-    match login.limits.wait_turn(&who.username).await {
-        Ok(waited) => event.waited = Some(waited),
+    // Not held through a password delay: see `Place`.
+    if let Some(place) = place {
+        place.release();
+    }
+    let turn = match login.limits.wait_turn(&who.username, &source).await {
+        Ok(turn) => {
+            event.waited = Some(turn.waited);
+            turn
+        }
         Err(TooManyWaiting) => {
             return Err(event.refuse(ErrorCode::Overloaded, "too many password checks waiting"));
         }
-    }
+    };
 
     match login::check(login, &who.username, password, event).await {
         Ok(person) => {
-            login.limits.succeeded(&who.username);
+            turn.succeeded();
             if person.uid != who.uid {
                 // The name is another account now than when the token was issued.
                 return Err(event.refuse(ErrorCode::NotEntitled, "the username is another uid"));
@@ -436,12 +451,12 @@ async fn recheck(
             Ok(person)
         }
         Err((ErrorCode::InvalidCredentials, reason)) => {
-            login.limits.failed(&who.username);
+            turn.failed();
             Err(event.refuse(ErrorCode::InvalidPassword, reason))
         }
         Err((code, reason)) => {
             if code == ErrorCode::NotEntitled {
-                login.limits.succeeded(&who.username);
+                turn.succeeded();
             }
             Err(event.refuse(code, reason))
         }
@@ -503,8 +518,9 @@ mod tests {
     use crate::{
         api::ApiState,
         auth::AuthState,
-        config::{PortalTokenConfig, RateLimitConfig},
+        config::{PortalTokenConfig, RateLimitConfig, UidLimit, UsernameLimit},
         host_pin::ServerNames,
+        ratelimit::RateLimits,
         static_users::StaticUsers,
         tokens::PortalTokens,
     };
@@ -608,16 +624,26 @@ mod tests {
     struct Service {
         router: Router,
         tokens: Arc<PortalTokens>,
+        limits: Arc<RateLimits>,
     }
 
     fn service_with(keys: Arc<Memory>, max_keys: u32, with_login: bool) -> Service {
+        service_limited(keys, max_keys, with_login, &RateLimitConfig::default())
+    }
+
+    fn service_limited(
+        keys: Arc<Memory>,
+        max_keys: u32,
+        with_login: bool,
+        limits: &RateLimitConfig,
+    ) -> Service {
         let yaml = format!(
             "version: 1\nusers:\n  - access_key: {KEY}\n    secret_key: {KEY_SECRET}\n    \
              username: alice\n    uid: {ALICE}\n    gid: {ALICE}\nbuckets: []\n"
         );
         let dir = Arc::new(s32p_directory::yaml::YamlDirectory::from_str(&yaml).unwrap());
         let tokens = Arc::new(PortalTokens::new(&PortalTokenConfig::default()));
-        let auth = AuthState::new(dir.clone(), tokens.clone(), &RateLimitConfig::default());
+        let auth = AuthState::new(dir.clone(), tokens.clone(), limits);
         let users = format!(
             "users:\n  - username: alice\n    password: {PASSWORD}\n    uid: {ALICE}\n    \
              groups: [s3-users]\n"
@@ -640,9 +666,10 @@ mod tests {
             creating: Arc::default(),
         };
         let names = ServerNames::new(&["admind.example".to_string()]).unwrap();
+        let rate_limits = auth.limits.clone();
         let router =
             crate::server::router(auth, ApiState::new(dir), login, names, Some(credentials));
-        Service { router, tokens }
+        Service { router, tokens, limits: rate_limits }
     }
 
     fn service(keys: Arc<Memory>) -> Service {
@@ -984,6 +1011,37 @@ mod tests {
             answer(&service, signed("POST", paths::CREDENTIALS, &body, &token(&service))).await;
         assert_eq!(answered, code(ErrorCode::TooManyKeys));
         assert_eq!(keys.names(), ["alice", "alice-ci", "olduser-ci", "webui"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_key_change_waiting_out_a_password_delay_holds_no_place() {
+        // One place per uid, and five seconds' delay after a wrong password:
+        // longer than a request waits for a place.
+        let limits = RateLimitConfig {
+            per_username: UsernameLimit { base_delay_ms: 5000, max_delay_s: 30 },
+            per_uid: UidLimit { per_minute: 120, concurrent: 1 },
+            ..RateLimitConfig::default()
+        };
+        let keys = Memory::with(&[key("alice-ci", ALICE, "alice", KeyKind::LongTerm)]);
+        let service = service_limited(keys, 5, true, &limits);
+        let token = token(&service);
+        let wrong = signed("POST", &rotate_path("alice-ci"), &password("wrong"), &token);
+        assert_eq!(answer(&service, wrong).await, code(ErrorCode::InvalidPassword));
+
+        let rotation = signed("POST", &rotate_path("alice-ci"), &password(PASSWORD), &token);
+        let router = service.router.clone();
+        let rotated = tokio::spawn(async move { router.oneshot(rotation).await.unwrap().status() });
+        for _ in 0..100_000 {
+            if service.limits.waiting_now() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(service.limits.waiting_now(), 1, "the rotation must wait out the delay");
+
+        let listed = signed("GET", paths::CREDENTIALS_SELF, "", &token);
+        assert_eq!(answer(&service, listed).await.0, StatusCode::OK, "its place was given back");
+        assert_eq!(rotated.await.unwrap(), StatusCode::OK);
     }
 
     #[tokio::test(start_paused = true)]

@@ -768,8 +768,15 @@ def test_a_key_removed_and_added_at_once_is_indexed_whenever_it_exists(
                 # Refused as changed meanwhile, which writes nothing.
                 assert "changed while" in e.stderr, e.stderr
 
+        def remove():
+            try:
+                claim_dir.rm_user("k-churn")
+            except CtlError as e:
+                # Refused as changed meanwhile, which deletes nothing.
+                assert "changed while it was being deleted" in e.stderr, e.stderr
+
         with ThreadPoolExecutor(max_workers=2) as pool:
-            removed = pool.submit(claim_dir.rm_user, "k-churn")
+            removed = pool.submit(remove)
             added = pool.submit(add)
             removed.result()
             added.result()
@@ -779,11 +786,47 @@ def test_a_key_removed_and_added_at_once_is_indexed_whenever_it_exists(
             assert "k-churn" in index, f"offset {offset_ms} ms: stored but not indexed"
 
 
-def test_a_key_is_written_only_over_the_version_it_was_read_at(claim_dir, openbao_server):
-    """`user add` writes with check-and-set against the version it read, so a
-    rotation or deletion made in between is refused rather than undone. A key
-    soft-deleted with `bao kv delete` reads as none yet keeps its versions — a
-    difference no blind write would notice — and is refused with the way out."""
+def _kv_version(server, d, rel: str) -> int:
+    r = requests.get(
+        _kv(server, d, "metadata", rel), headers={"X-Vault-Token": server.root_token}, timeout=5
+    )
+    r.raise_for_status()
+    return r.json()["data"]["current_version"]
+
+
+def _kv_put_at(server, d, rel: str, data: dict, version: int) -> requests.Response:
+    """A write pinned to `version`, as every key write is."""
+    return requests.post(
+        _kv(server, d, "data", rel),
+        headers={"X-Vault-Token": server.root_token},
+        json={"options": {"cas": version}, "data": data},
+        timeout=5,
+    )
+
+
+def test_a_deleted_key_never_hands_its_versions_on(claim_dir, openbao_server):
+    """A write built from a key it read — a scope change, an edit — is pinned to
+    the version it read. A deleted key's versions keep counting, so that write
+    fails on the deleted key and on a key created again under its name, where a
+    count started over at 1 would let it land and bring the old secret back."""
+    _key(claim_dir, "k-again", OWNER)
+    read = _kv_get(openbao_server, claim_dir, "users/k-again")
+    read_at = _kv_version(openbao_server, claim_dir, "users/k-again")
+
+    claim_dir.rm_user("k-again")
+    assert _kv_get(openbao_server, claim_dir, "users/k-again") is None
+    stale = _kv_put_at(openbao_server, claim_dir, "users/k-again", read, read_at)
+    assert stale.status_code == 400 and "check-and-set" in stale.text, stale.text
+
+    _key(claim_dir, "k-again", OWNER, secret="second-secret")
+    stale = _kv_put_at(openbao_server, claim_dir, "users/k-again", read, read_at)
+    assert stale.status_code == 400 and "check-and-set" in stale.text, stale.text
+    assert _kv_get(openbao_server, claim_dir, "users/k-again")["secret_key"] == "second-secret"
+
+
+def test_a_key_deleted_outside_s32p_ctl_can_be_added_again(claim_dir, openbao_server):
+    """`bao kv delete` keeps a key's versions too. The key is absent, and adding
+    it again writes over the newest version rather than being refused."""
     _key(claim_dir, "k-soft", OWNER)
     r = requests.delete(
         _kv(openbao_server, claim_dir, "data", "users/k-soft"),
@@ -792,12 +835,6 @@ def test_a_key_is_written_only_over_the_version_it_was_read_at(claim_dir, openba
     )
     r.raise_for_status()
 
-    with pytest.raises(CtlError) as exc:
-        _key(claim_dir, "k-soft", OWNER, secret="second-secret")
-    assert "changed while it was being written" in exc.value.stderr
-    assert "s32p-ctl user rm" in exc.value.stderr
-
-    claim_dir.rm_user("k-soft")
     _key(claim_dir, "k-soft", OWNER, secret="second-secret")
     assert _kv_get(openbao_server, claim_dir, "users/k-soft")["secret_key"] == "second-secret"
 

@@ -450,6 +450,12 @@ def test_a_key_is_created_scoped_rotated_and_deleted_with_a_login(world, tmp_pat
     assert name not in _listed(world, tmp_path)
     assert not _signs(world, name, new_secret)
 
+    # The name can be taken again: the deleted key's versions stay behind, and
+    # the new key is written after them.
+    again = _keys(world, tmp_path, "create", "cli", stdin=PASSWORD + "\n")
+    assert _signs(world, name, _secret_shown(again))
+    assert _keys(world, tmp_path, "rm", name, stdin=PASSWORD + "\n").returncode == 0
+
 
 def test_a_change_to_a_key_is_refused_before_the_password_is_read(world, tmp_path):
     """Nothing on stdin: had `s32p` read the password first, it would say none was

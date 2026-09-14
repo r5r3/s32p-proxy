@@ -237,7 +237,16 @@ def _run(config: dict, record: IO[str]) -> None:
             if entry is None or entry is not self.bound:
                 return self.send(id, pureldap.LDAPSearchResultDone(resultCode=32))
             if matches(entry, request.filter):
-                self.send(id, pureldap.LDAPSearchResultEntry(objectName=entry["dn"], attributes=[]))
+                # The attributes asked for, of those the entry has.
+                wanted = {text(a).lower() for a in request.attributes}
+                attributes = [
+                    (name.encode(), [v.encode() for v in values])
+                    for name, values in entry["attributes"].items()
+                    if name.lower() in wanted
+                ]
+                self.send(id, pureldap.LDAPSearchResultEntry(
+                    objectName=entry["dn"], attributes=attributes
+                ))
             self.send(id, pureldap.LDAPSearchResultDone(resultCode=0))
 
     factory = protocol.ServerFactory()

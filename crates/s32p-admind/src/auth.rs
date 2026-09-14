@@ -32,8 +32,9 @@
 //! slot. Its use is counted only at step 6, after the signature and the body
 //! have both been verified: the access key is in the request log, and a lookup
 //! that counted as use would let anyone who read it keep the token alive
-//! without the secret. An expired token is simply not found, and its access key
-//! then goes to the directory like any unknown key.
+//! without the secret. An ended token — expired, revoked, or lost in a restart —
+//! is refused like an unknown key, but without a directory lookup: no directory
+//! key may have a token's shape (`layout::validate_new_access_key`).
 //!
 //! # Failed authentications
 //!
@@ -45,7 +46,9 @@
 //! `debug` rather than once per request (companion §8.3). Only failures spend it:
 //! every user of a login node, and every portal user behind the web UI's host,
 //! shares an address, and none of them should run out for succeeding. A portal
-//! token is never refused by it; it costs no lookup to protect.
+//! token is never refused by it; it costs no lookup to protect. Nor does an ended
+//! one spend it: after a restart, every token a web UI or a login node holds
+//! fails at once, and that is no flood.
 //!
 //! # What an unauthenticated caller can learn
 //!
@@ -96,7 +99,8 @@ use s32p_api::{ApiError, ErrorCode};
 use s32p_directory::Directory;
 use s32p_support::{
     HEADER_SIGV4_MAX_SKEW, RequestTimeSkewed, SignedPayloadError, check_signed_payload_header,
-    parse_authorization, verify_payload_matches, verify_sigv4_header_only,
+    ephemeral::is_temporary_access_key, parse_authorization, verify_payload_matches,
+    verify_sigv4_header_only,
 };
 use tokio::sync::Semaphore;
 
@@ -274,6 +278,8 @@ pub async fn verify(
     //    before anything else.
     let source = SourceKey::peer(parts.extensions.get::<PeerAddr>().map(|p| p.0.ip()));
     let token = state.tokens.get(&auth.access_key);
+    // A portal token's shape, and no live token: see the module docs.
+    let ended = token.is_none() && is_temporary_access_key(&auth.access_key);
     let (caller, secret) = match &token {
         Some(token) => {
             let caller = Authenticated {
@@ -284,6 +290,7 @@ pub async fn verify(
             };
             (Some(caller), token.secret_key.clone())
         }
+        None if ended => (None, DECOY_SECRET.to_string()),
         None => {
             // Not for a source whose failed authentications have spent its
             // allowance: see the module docs.
@@ -333,9 +340,11 @@ pub async fn verify(
         Some(HEADER_SIGV4_MAX_SKEW),
     );
     // Each refusal here is a failed authentication, which spends its source's
-    // allowance: see the module docs.
+    // allowance — unless it was an ended token's: see the module docs.
     let failed = |code, reason: &dyn std::fmt::Display| {
-        let _ = state.limits.admit(&source);
+        if !ended {
+            let _ = state.limits.admit(&source);
+        }
         refuse(code, Some(&auth.access_key), reason)
     };
     let who = match (caller, verified) {
@@ -807,6 +816,30 @@ mod tests {
                 (StatusCode::UNAUTHORIZED, code("invalid_credentials"))
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_token_lost_in_a_restart_costs_no_lookup_and_spends_nothing() {
+        // A directory that never answers, and a store that never held the token.
+        let stalled = Arc::new(Stalled);
+        let state = AuthState::new(stalled.clone(), tokens(), &per_source(1));
+        let router = crate::server::router(
+            state.clone(),
+            crate::api::ApiState::new(stalled),
+            None,
+            names(),
+            None,
+        );
+        let lost = format!("ASIA{}", "A".repeat(16));
+        for _ in 0..5 {
+            let request = from("10.0.0.7", signed(&lost, "its-secret", b""));
+            let answered = tokio::time::timeout(LOOKUP_WAIT, answer_with(router.clone(), request))
+                .await
+                .expect("an ended token must not wait on the directory");
+            assert_eq!(answered, (StatusCode::UNAUTHORIZED, code("invalid_credentials")));
+        }
+        let here = SourceKey::Address("10.0.0.7".parse().unwrap());
+        assert_eq!(state.limits.allows(&here), Ok(()), "nothing was spent");
     }
 
     async fn body_of(response: Response) -> String {

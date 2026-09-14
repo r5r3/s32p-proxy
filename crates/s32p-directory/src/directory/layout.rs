@@ -88,6 +88,22 @@ pub fn validate_access_key(access_key: &str) -> Result<()> {
     Ok(())
 }
 
+/// [`validate_access_key`] for a key being written, which also must not have the
+/// shape of a temporary key — a portal token's or an S3 session's
+/// (`s32p_support::ephemeral::is_temporary_access_key`). `admind` answers a key
+/// of that shape it does not hold without asking the directory. A key read keeps
+/// [`validate_access_key`], so one stored before this rule still resolves.
+pub fn validate_new_access_key(access_key: &str) -> Result<()> {
+    validate_access_key(access_key)?;
+    if s32p_support::ephemeral::is_temporary_access_key(access_key) {
+        bail!(
+            "invalid access_key {access_key:?}: `ASIA` and 16 base32 characters is the shape of a \
+             temporary key, reserved for portal tokens and S3 sessions"
+        );
+    }
+    Ok(())
+}
+
 /// Reject ACL principals whose identifier is empty, a wildcard, or otherwise
 /// outside the allowed character set. Under the exact-equality ACL matcher an
 /// empty/`*` principal can never name a real caller, so it is always an

@@ -127,7 +127,9 @@ mod tests {
             .expect("a static provider always answers");
         identity.map(|identity| match identity {
             Identity::Person(person) => person,
-            Identity::Username(name) => panic!("the static provider names people, not {name}"),
+            Identity::Username { name, .. } => {
+                panic!("the static provider names people, not {name}")
+            }
         })
     }
 

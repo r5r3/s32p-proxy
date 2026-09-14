@@ -413,6 +413,65 @@ impl OpenBaoClient {
         Ok(())
     }
 
+    /// The newest version written at `rel_path`, deleted or not: `0` if nothing
+    /// was ever written there, or its metadata was removed.
+    ///
+    /// What a check-and-set write to a path whose newest version is deleted has
+    /// to name: `0` is refused there for as long as the metadata lives.
+    pub async fn kv2_current_version(&self, kv_mount: &str, rel_path: &str) -> Result<u64> {
+        #[derive(Debug, Deserialize)]
+        struct Resp {
+            data: Option<Data>,
+        }
+        #[derive(Debug, Deserialize)]
+        struct Data {
+            current_version: Option<u64>,
+        }
+
+        let api_path = Self::kv_api_path(kv_mount, "metadata", rel_path)?;
+        let resp = self
+            .request(Method::GET, &api_path)
+            .await?
+            .send()
+            .await
+            .context("kv2 read metadata send")?;
+
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(0);
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("kv2 read metadata failed: {status} {body}"));
+        }
+        let r: Resp = resp.json().await.context("kv2 read metadata json parse")?;
+        Ok(r.data.and_then(|d| d.current_version).unwrap_or(0))
+    }
+
+    /// Delete the newest version at `rel_path`, keeping the path's metadata and
+    /// with it the count of versions: the next write there is a later version
+    /// than every one before it, never version 1 again.
+    pub async fn kv2_delete_latest(&self, kv_mount: &str, rel_path: &str) -> Result<()> {
+        let api_path = Self::kv_api_path(kv_mount, "data", rel_path)?;
+
+        let resp = self
+            .request(Method::DELETE, &api_path)
+            .await?
+            .send()
+            .await
+            .context("kv2 delete send")?;
+
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("kv2 delete failed: {status} {body}"));
+        }
+        Ok(())
+    }
+
     pub async fn kv2_list_opt(
         &self,
         kv_mount: &str,

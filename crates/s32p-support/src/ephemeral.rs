@@ -289,6 +289,19 @@ impl<O: Clone + Eq, M: Clone> EphemeralStore<O, M> {
     }
 }
 
+/// Whether `access_key` has the shape of every key this module issues
+/// ([`gen_access_key`]): `ASIA` and 16 base32 characters.
+///
+/// A long-term key must never have it. Then a service can tell a temporary key
+/// it no longer holds — one from before a restart, say — from a directory key,
+/// without asking the directory.
+pub fn is_temporary_access_key(access_key: &str) -> bool {
+    access_key.strip_prefix(ACCESS_KEY_PREFIX).is_some_and(|rest| {
+        rest.len() == ACCESS_KEY_RAND_CHARS
+            && rest.bytes().all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b))
+    })
+}
+
 /// `ASIA` and 16 characters of RFC 4648 base32 (A–Z, 2–7) of CSPRNG bytes. Each
 /// 5-byte chunk packs into 8 characters with no bit overlap and no padding.
 fn gen_access_key() -> String {
@@ -353,6 +366,25 @@ mod tests {
 
         fn at(&self, s: u64) -> Instant {
             self.t0 + secs(s)
+        }
+    }
+
+    #[test]
+    fn a_temporary_access_key_is_known_by_its_shape() {
+        for _ in 0..100 {
+            assert!(is_temporary_access_key(&gen_access_key()));
+        }
+        let asia = |rest: String| format!("ASIA{rest}");
+        for other in [
+            format!("AKIA{}", "A".repeat(16)),
+            asia("A".repeat(15)),
+            asia("A".repeat(17)),
+            asia("a".repeat(16)),
+            asia("0".repeat(16)),
+            "alice".to_string(),
+            String::new(),
+        ] {
+            assert!(!is_temporary_access_key(&other), "{other}");
         }
     }
 

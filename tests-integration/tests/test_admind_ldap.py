@@ -11,6 +11,7 @@ outside are seen (web UI design §5.4):
 | a case-insensitive directory      | `ALICE` logs in as passwd's `alice`                   |
 | bind success ≠ account enabled    | a locked account, and one `account_filter` excludes   |
 | LDAPS/StartTLS with verification  | an unknown CA and a wrong name both fail, both ways   |
+| one name under several templates  | the entry that binds must carry passwd's uid          |
 
 Every login that succeeds is the running user's: login resolves a directory's
 username against passwd, and theirs is the one account the test can count on.
@@ -54,6 +55,12 @@ def dn(template: str, username: str = ME.pw_name) -> str:
     return template.replace("{username}", username)
 
 
+def entry(template: str, username: str = ME.pw_name, uid: int = ME.pw_uid) -> Entry:
+    """An entry as a posix directory holds one: carrying the uid `admind` checks
+    against passwd's account of the name."""
+    return Entry(dn(template, username), PASSWORD, attributes={"uidNumber": [str(uid)]})
+
+
 @dataclass
 class World:
     ldap: FakeLdapServer
@@ -72,6 +79,7 @@ def world(
     account_filter: str | None = None,
     server_pki: Pki | None = None,
     trusted_ca: Path | None = None,
+    verify_uid_attribute: str | None = "uidNumber",
 ) -> Iterator[World]:
     """A fake directory, and an `admind` whose logins are checked against it.
     `server_pki` is the directory's certificate, `trusted_ca` what `admind`
@@ -85,6 +93,7 @@ def world(
         "user_dn_templates": list(templates),
         "ca_file": str(trusted_ca or served.ca),
         "starttls": starttls,
+        "verify_uid_attribute": verify_uid_attribute,
     }
     if account_filter is not None:
         settings["account_filter"] = account_filter
@@ -133,7 +142,7 @@ def _error(r: requests.Response) -> tuple[int, dict]:
 
 
 def test_the_right_password_binds_as_the_templated_dn_and_logs_in(tmp_path, tls_pki):
-    with world(tmp_path, tls_pki, entries=[Entry(dn(PEOPLE), PASSWORD)]) as w:
+    with world(tmp_path, tls_pki, entries=[entry(PEOPLE)]) as w:
         r = _login(w, ME.pw_name)
         assert r.status_code == 200, r.text
         token = r.json()
@@ -147,7 +156,7 @@ def test_the_right_password_binds_as_the_templated_dn_and_logs_in(tmp_path, tls_
 
 def test_a_blank_password_never_reaches_the_directory(tmp_path, tls_pki):
     """The fake directory would accept either as an unauthenticated bind."""
-    with world(tmp_path, tls_pki, entries=[Entry(dn(PEOPLE), PASSWORD)]) as w:
+    with world(tmp_path, tls_pki, entries=[entry(PEOPLE)]) as w:
         for password in ["", "   "]:
             r = _login(w, ME.pw_name, password)
             assert _error(r) == (401, {"error": "invalid_credentials"}), password
@@ -155,7 +164,7 @@ def test_a_blank_password_never_reaches_the_directory(tmp_path, tls_pki):
 
 
 def test_a_username_that_would_change_the_dn_never_reaches_the_directory(tmp_path, tls_pki):
-    with world(tmp_path, tls_pki, entries=[Entry(dn(PEOPLE), PASSWORD)]) as w:
+    with world(tmp_path, tls_pki, entries=[entry(PEOPLE)]) as w:
         for username in ["alice,ou=admins", "alice)(uid=*", "cn=admin", "alice\\", " alice"]:
             r = _login(w, username)
             assert _error(r) == (401, {"error": "invalid_credentials"}), username
@@ -166,7 +175,7 @@ def test_another_spelling_logs_in_as_the_one_system_account(tmp_path, tls_pki):
     shouted = ME.pw_name.upper()
     if ME.pw_name != ME.pw_name.lower() or shouted == ME.pw_name:
         pytest.skip("the running user's name has no lower-case letters to change")
-    with world(tmp_path, tls_pki, entries=[Entry(dn(PEOPLE), PASSWORD)]) as w:
+    with world(tmp_path, tls_pki, entries=[entry(PEOPLE)]) as w:
         r = _login(w, shouted)
         assert r.status_code == 200, r.text
         assert r.json()["username"] == ME.pw_name, "passwd's spelling, one account"
@@ -186,7 +195,7 @@ def test_a_password_accepted_for_a_locked_or_expired_account_is_refused(tmp_path
 
 def test_an_entry_the_account_filter_excludes_is_refused(tmp_path, tls_pki):
     entries = [
-        Entry(dn(PEOPLE), PASSWORD),
+        entry(PEOPLE),
         Entry(dn(PEOPLE, "disabledaccount"), PASSWORD, attributes={"nsAccountLock": ["TRUE"]}),
     ]
     with world(
@@ -205,7 +214,7 @@ def test_an_entry_the_account_filter_excludes_is_refused(tmp_path, tls_pki):
 def test_a_directory_certificate_that_does_not_verify_gets_no_password(
     tmp_path, tls_pki, starttls
 ):
-    entries = [Entry(dn(PEOPLE), PASSWORD)]
+    entries = [entry(PEOPLE)]
     unknown_ca = make_pki(tmp_path / "unknown-ca", sans=("IP:127.0.0.1",))
     wrong_name = make_pki(tmp_path / "wrong-name", sans=("DNS:elsewhere.example",))
 
@@ -224,12 +233,13 @@ def test_a_directory_certificate_that_does_not_verify_gets_no_password(
         r = _login(w, ME.pw_name)
         assert r.status_code == 200, r.text
         ops = [q["op"] for q in w.ldap.requests()]
-        assert ops == (["starttls", "bind"] if starttls else ["bind"]), ops
+        expected = ["bind", "search"]
+        assert ops == (["starttls", *expected] if starttls else expected), ops
 
 
 def test_a_user_under_a_later_template_logs_in(tmp_path, tls_pki):
     with world(
-        tmp_path, tls_pki, entries=[Entry(dn(STAFF), PASSWORD)], templates=(PEOPLE, STAFF)
+        tmp_path, tls_pki, entries=[entry(STAFF)], templates=(PEOPLE, STAFF)
     ) as w:
         r = _login(w, ME.pw_name)
         assert r.status_code == 200, r.text
@@ -238,7 +248,7 @@ def test_a_user_under_a_later_template_logs_in(tmp_path, tls_pki):
 
 def test_a_directory_user_with_no_system_account_is_not_entitled(tmp_path, tls_pki):
     ghost = "nosuchaccount-s32p-test"
-    with world(tmp_path, tls_pki, entries=[Entry(dn(PEOPLE, ghost), PASSWORD)]) as w:
+    with world(tmp_path, tls_pki, entries=[entry(PEOPLE, ghost)]) as w:
         r = _login(w, ghost)
         assert _error(r) == (403, {"error": "not_entitled"})
 
@@ -256,3 +266,48 @@ def test_plain_ldap_is_refused_at_startup(tmp_path, tls_pki):
     rc, log = h.run_until_exit()
     assert rc != 0, log
     assert "plain ldap://" in log, log
+
+
+def test_a_password_for_another_persons_entry_of_the_name_logs_no_one_in(tmp_path, tls_pki):
+    """The running user's name under two templates: their own entry, and another
+    person's under the second, whose password the caller knows. The first bind
+    fails and the second succeeds — on an entry whose uid is not passwd's
+    account's."""
+    other = Entry(dn(STAFF), "another-password", attributes={"uidNumber": [str(ME.pw_uid + 1)]})
+    entries = [entry(PEOPLE), other]
+    with world(tmp_path, tls_pki, entries=entries, templates=(PEOPLE, STAFF)) as w:
+        r = _login(w, ME.pw_name, "another-password")
+        assert _error(r) == (401, {"error": "invalid_credentials"})
+        assert [b["dn"] for b in w.ldap.binds()] == [dn(PEOPLE), dn(STAFF)]
+        assert "carries another uid" in w.admind.log_tail(), w.admind.log_tail()
+
+        r = _login(w, ME.pw_name)
+        assert r.status_code == 200, r.text
+
+
+def test_an_entry_without_a_uid_logs_no_one_in_unless_the_check_is_off(tmp_path, tls_pki):
+    entries = [Entry(dn(PEOPLE), password=PASSWORD)]
+    with world(tmp_path / "checked", tls_pki, entries=entries) as w:
+        assert _error(_login(w, ME.pw_name)) == (401, {"error": "invalid_credentials"})
+    with world(tmp_path / "unchecked", tls_pki, entries=entries, verify_uid_attribute=None) as w:
+        r = _login(w, ME.pw_name)
+        assert r.status_code == 200, r.text
+
+
+def test_several_templates_without_the_uid_check_do_not_start(tmp_path, tls_pki):
+    h = AdmindHarness(
+        session_dir=tmp_path,
+        cert=tls_pki.cert,
+        key=tls_pki.key,
+        extra_config={
+            "ldap": {
+                "url": "ldaps://127.0.0.1:636",
+                "user_dn_templates": [PEOPLE, STAFF],
+                "verify_uid_attribute": None,
+            },
+            "auth": {"required_group": GROUP},
+        },
+    )
+    rc, log = h.run_until_exit()
+    assert rc != 0, log
+    assert "verify_uid_attribute may be off only" in log, log

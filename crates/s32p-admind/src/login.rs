@@ -24,8 +24,10 @@
 //! 2. a username outside the access-key charset is refused: usernames name keys
 //!    later, and one must never reach a DN or a search filter in a form that
 //!    could change its meaning;
-//! 3. the username's delay is waited out, if its recent logins failed. Every
-//!    attempt naming it waits alike, whatever it is refused for next;
+//! 3. the username's turn is waited for, if its recent logins failed: one check
+//!    starts per delay window, so attempts arriving together each wait for one
+//!    of their own. Every attempt naming it waits alike, whatever it is refused
+//!    for next;
 //! 4. an empty or whitespace-only password is refused. Most directories bind
 //!    anonymously on an empty password; this line is what stands between that
 //!    and a token;
@@ -80,9 +82,7 @@ use http::{
 };
 use s32p_api::{ErrorCode, LoginRequest, LoginResponse, paths};
 use s32p_directory::directory::{
-    layout::validate_access_key,
-    posix_groups::groups_for_user,
-    posix_users::{account_for_uid, ids_for_username},
+    layout::validate_access_key, posix_groups::groups_for_user, posix_users::account_for_username,
 };
 
 use crate::{
@@ -185,26 +185,30 @@ async fn login(State(state): State<LoginState>, request: Request) -> Response {
         return event.refuse(ErrorCode::InvalidCredentials, "username outside the charset");
     }
 
-    // 3. The username's delay.
-    match state.limits.wait_turn(&username).await {
-        Ok(waited) => event.waited = Some(waited),
+    // 3. The username's turn.
+    let turn = match state.limits.wait_turn(&username, &source).await {
+        Ok(turn) => {
+            event.waited = Some(turn.waited);
+            turn
+        }
         Err(TooManyWaiting) => {
             return event.refuse(ErrorCode::Overloaded, "too many logins waiting");
         }
-    }
+    };
 
     // 4–8.
     let person = match check(&state, &username, &password, &mut event).await {
         Ok(person) => {
-            state.limits.succeeded(&username);
+            turn.succeeded();
             person
         }
         Err((code, reason)) => {
             match code {
-                ErrorCode::InvalidCredentials => state.limits.failed(&username),
+                ErrorCode::InvalidCredentials => turn.failed(),
                 // The password was right.
-                ErrorCode::NotEntitled => state.limits.succeeded(&username),
-                _ => {}
+                ErrorCode::NotEntitled => turn.succeeded(),
+                // No verdict on the password: the turn was no failure.
+                _ => drop(turn),
             }
             return event.refuse(code, reason);
         }
@@ -256,13 +260,13 @@ pub(crate) async fn check(
             return Err((ErrorCode::Internal, "provider failed"));
         }
     };
-    let person = match identity {
-        Identity::Person(person) => person,
+    let (person, directory_uid) = match identity {
+        Identity::Person(person) => (person, None),
         // On the blocking pool: NSS can stall while SSSD waits on its directory.
-        Identity::Username(name) => {
+        Identity::Username { name, uid } => {
             let (accounts, lookup) = (state.accounts, name.clone());
             match tokio::task::spawn_blocking(move || accounts(&lookup)).await {
-                Ok(Ok(Some(person))) => person,
+                Ok(Ok(Some(person))) => (person, uid),
                 Ok(Ok(None)) => {
                     event.username = Some(name);
                     return Err((ErrorCode::NotEntitled, "no passwd account"));
@@ -285,6 +289,21 @@ pub(crate) async fn check(
     event.username = Some(person.username.clone());
     event.uid = Some(person.uid);
 
+    // The entry that accepted the password must be this account's, not another
+    // person's entry of the same name (`ldap.verify_uid_attribute`).
+    if let Some(uid) = directory_uid
+        && uid != person.uid
+    {
+        tracing::warn!(
+            username = %person.username,
+            passwd_uid = person.uid,
+            directory_uid = uid,
+            "the directory entry that accepted the password carries another uid than the passwd \
+             account of that name; refusing"
+        );
+        return Err((ErrorCode::InvalidCredentials, "the directory entry is another uid"));
+    }
+
     if person.uid == 0 || state.barred(&person.username) {
         return Err((ErrorCode::InvalidCredentials, "never_login"));
     }
@@ -299,11 +318,12 @@ pub(crate) async fn check(
 ///
 /// Looked up as typed, then in lower case. A directory that accepted `Alice`
 /// accepted the one entry `alice` names, and NSS may compare case where the
-/// directory did not. Blocking, since NSS may wait on SSSD.
+/// directory did not. The canonical name is the `pw_name` that lookup finds —
+/// not the first name of its uid, which is another name when two share a uid.
+/// Blocking, since NSS may wait on SSSD.
 pub fn account_of(username: &str) -> anyhow::Result<Option<Person>> {
     for spelling in spellings(username) {
-        let Some(ids) = ids_for_username(&spelling)? else { continue };
-        let Some(account) = account_for_uid(ids.uid)? else { continue };
+        let Some(account) = account_for_username(&spelling)? else { continue };
         let groups = groups_for_user(&account.username, account.gid)?;
         return Ok(Some(Person { username: account.username, uid: account.uid, groups }));
     }
@@ -409,7 +429,12 @@ mod tests {
                 "admin-alias" => person("storage-admin", 4545, &["s3-users"]),
                 "toor" => person("toor", 0, &["s3-users"]),
                 // As a directory answers: a username, for login to look up.
-                "Erin" | "erin" | "ghost" | "broken" => Identity::Username(username.to_string()),
+                "Erin" | "erin" | "ghost" | "broken" => {
+                    Identity::Username { name: username.to_string(), uid: None }
+                }
+                // Entries carrying a uid: erin's, and another person's of her name.
+                "erin-entry" => Identity::Username { name: "erin".into(), uid: Some(4646) },
+                "not-erin" => Identity::Username { name: "erin".into(), uid: Some(9999) },
                 _ => return Ok(None),
             };
             Ok((password == "right").then_some(found))
@@ -700,6 +725,14 @@ mod tests {
         let answer = call(&service.router, request).await;
         assert_eq!(answer, (StatusCode::UNAUTHORIZED, code(ErrorCode::InvalidCredentials)));
         assert_eq!(service.provider.calls.load(Ordering::SeqCst), 0, "no password was tried");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_entry_carrying_another_uid_logs_no_one_in() {
+        let service = service();
+        assert_eq!(attempt(&service, "erin-entry", "right").await.0, StatusCode::OK);
+        let answered = attempt(&service, "not-erin", "right").await;
+        assert_eq!(answered.0, StatusCode::UNAUTHORIZED, "the password was another person's");
     }
 
     #[tokio::test(start_paused = true)]

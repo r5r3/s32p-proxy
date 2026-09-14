@@ -22,18 +22,22 @@
 //!   `per_username.base_delay_ms` up to `max_delay_s`, and a success clears it. A
 //!   login that arrives early waits, then is tried. Anyone who knows a username
 //!   can slow its owner's logins, and nobody can refuse them: a hard block would
-//!   be a remote lockout lever against every guessable username (§8.5).
+//!   be a remote lockout lever against every guessable username (§8.5). One
+//!   check starts per window: attempts arriving together each wait for a turn of
+//!   their own, so guessing in parallel buys no more checks than guessing in
+//!   turn.
 //! - **Per uid: a rate and a concurrency, refused.** Every authenticated request,
 //!   the reads included, comes out of its uid's `per_uid.per_minute` and holds
 //!   one of its `per_uid.concurrent` places while it runs, waiting up to
 //!   [`PLACE_WAIT`] for one; past either it is `429 too_many_requests` with
 //!   `Retry-After`. A refusal and not a delay: only the uid's own credentials
 //!   spend it, so it is no lever against anyone else, and a delay would hold
-//!   open the very connections a flood is made of.
+//!   open the very connections a flood is made of. A key change gives its place
+//!   back before it waits out a password delay ([`Place`]).
 //!
 //! Waiting holds a connection, so at most [`MAX_WAITING`] logins wait at once,
-//! and one more is refused as `overloaded` — which is about the service, not
-//! about that caller or that username.
+//! and at most [`MAX_WAITING_PER_SOURCE`] of them from one address; one more is
+//! refused as `overloaded`.
 //!
 //! Usernames are compared case-folded: a directory may accept `Alice` for
 //! `alice`, and a failure under one spelling must slow the other.
@@ -74,6 +78,11 @@ use crate::{
 /// Well below the connection cap, so waiting logins cannot crowd out everything
 /// else.
 pub const MAX_WAITING: usize = 32;
+
+/// Of those, the places one address may hold: an address holding every place
+/// would have every slowed login refused. A relaying agent is not held to it; it
+/// speaks for everyone behind it.
+pub const MAX_WAITING_PER_SOURCE: usize = 4;
 
 /// Entries per table.
 const MAX_TRACKED: usize = 65_536;
@@ -129,13 +138,15 @@ struct Allowance {
 }
 
 pub struct RateLimits {
-    base_delay: Duration,
-    max_delay:  Duration,
-    per_minute: f64,
-    usernames:  Mutex<HashMap<String, Failures>>,
-    sources:    Mutex<HashMap<SourceKey, Allowance>>,
-    waiting:    Semaphore,
-    capacity:   usize,
+    base_delay:        Duration,
+    max_delay:         Duration,
+    per_minute:        f64,
+    usernames:         Mutex<HashMap<String, Failures>>,
+    sources:           Mutex<HashMap<SourceKey, Allowance>>,
+    waiting:           Semaphore,
+    /// How many of the waiting places each address holds.
+    waiting_by_source: Mutex<HashMap<SourceKey, usize>>,
+    capacity:          usize,
 }
 
 impl RateLimits {
@@ -151,6 +162,7 @@ impl RateLimits {
             usernames: Mutex::new(HashMap::new()),
             sources: Mutex::new(HashMap::new()),
             waiting: Semaphore::new(MAX_WAITING),
+            waiting_by_source: Mutex::new(HashMap::new()),
             capacity,
         }
     }
@@ -173,38 +185,93 @@ impl RateLimits {
         take(&mut lock(&self.sources), source, self.per_minute, self.capacity, false)
     }
 
-    /// Wait until a login for `username` may be tried, and say how long that
-    /// was. Without a delay to wait out, no waiting place is needed.
-    pub async fn wait_turn(&self, username: &str) -> Result<Duration, TooManyWaiting> {
-        let now = Instant::now();
-        let Some(until) = self.not_before(username, now) else {
-            return Ok(Duration::ZERO);
-        };
-        let _place = self.waiting.try_acquire().map_err(|_| TooManyWaiting)?;
-        tokio::time::sleep_until(until).await;
-        Ok(until - now)
+    /// Wait for the turn of a password check for `username`, and claim it.
+    ///
+    /// One check starts per window: a turn comes once the delay after the
+    /// username's last claimed turn has passed, and claiming it counts as a
+    /// failure until [`Turn::succeeded`] says otherwise. Attempts arriving
+    /// together each wait for a window of their own, so guessing in parallel
+    /// buys no more checks than guessing in turn. Waiting takes a place — at most
+    /// [`MAX_WAITING`] across every username, [`MAX_WAITING_PER_SOURCE`] of them
+    /// one address's — and without a delay to wait out, none is needed.
+    pub async fn wait_turn(
+        &self,
+        username: &str,
+        source: &SourceKey,
+    ) -> Result<Turn<'_>, TooManyWaiting> {
+        let key = fold(username);
+        let started = Instant::now();
+        let mut place = None;
+        loop {
+            let now = Instant::now();
+            let Some(until) = self.claim(&key, now) else {
+                return Ok(Turn { limits: self, key, waited: now - started, settled: false });
+            };
+            if place.is_none() {
+                place = Some(self.waiting_place(source)?);
+            }
+            tokio::time::sleep_until(until).await;
+        }
     }
 
-    /// A login for `username` failed: the next one waits longer.
-    pub fn failed(&self, username: &str) {
-        let now = Instant::now();
-        let key = fold(username);
+    /// Claim `key`'s turn if it has come, as a failure until told otherwise, or
+    /// say when it comes.
+    fn claim(&self, key: &str, now: Instant) -> Option<Instant> {
         let mut usernames = lock(&self.usernames);
-        if !usernames.contains_key(&key) && usernames.len() >= self.capacity {
+        if let Some(failures) = usernames.get(key)
+            && now < failures.last + FORGET_AFTER
+        {
+            let until = failures.last + self.delay(failures.count);
+            if until > now {
+                return Some(until);
+            }
+        }
+        if !usernames.contains_key(key) && usernames.len() >= self.capacity {
             usernames.retain(|_, f| now < f.last + FORGET_AFTER);
             evict_stalest(&mut usernames, self.capacity, |f| f.last);
         }
-        let failures = usernames.entry(key).or_insert(Failures { count: 0, last: now });
+        let failures =
+            usernames.entry(key.to_string()).or_insert(Failures { count: 0, last: now });
         if now >= failures.last + FORGET_AFTER {
             failures.count = 0;
         }
         failures.count = failures.count.saturating_add(1);
         failures.last = now;
+        None
     }
 
-    /// A login for `username` got past its password: no delay any more.
-    pub fn succeeded(&self, username: &str) {
-        lock(&self.usernames).remove(&fold(username));
+    /// A claimed turn whose check reached no verdict: it was no failure.
+    fn unclaim(&self, key: &str) {
+        let mut usernames = lock(&self.usernames);
+        if let Some(failures) = usernames.get_mut(key) {
+            failures.count = failures.count.saturating_sub(1);
+            if failures.count == 0 {
+                usernames.remove(key);
+            }
+        }
+    }
+
+    /// A place to wait for a turn in, if one is free to `source`.
+    fn waiting_place(&self, source: &SourceKey) -> Result<WaitingPlace<'_>, TooManyWaiting> {
+        let permit = self.waiting.try_acquire().map_err(|_| TooManyWaiting)?;
+        // A relaying agent speaks for everyone behind it — every portal login is
+        // the web UI's — and limits its own clients at its edge.
+        let source = matches!(source, SourceKey::Address(_)).then(|| source.clone());
+        if let Some(source) = &source {
+            let mut held = lock(&self.waiting_by_source);
+            let count = held.entry(source.clone()).or_insert(0);
+            if *count >= MAX_WAITING_PER_SOURCE {
+                return Err(TooManyWaiting);
+            }
+            *count += 1;
+        }
+        Ok(WaitingPlace { limits: self, source, _permit: permit })
+    }
+
+    /// How many attempts wait for a turn now.
+    #[cfg(test)]
+    pub fn waiting_now(&self) -> usize {
+        MAX_WAITING - self.waiting.available_permits()
     }
 
     /// The wait after `failures` failures.
@@ -215,15 +282,74 @@ impl RateLimits {
         let factor = 1u32.checked_shl(failures - 1).unwrap_or(u32::MAX);
         self.base_delay.saturating_mul(factor).min(self.max_delay)
     }
+}
 
-    /// When a login for `username` may next be tried, if not now.
-    fn not_before(&self, username: &str, now: Instant) -> Option<Instant> {
-        let usernames = lock(&self.usernames);
-        let failures = usernames.get(&fold(username))?;
-        if now >= failures.last + FORGET_AFTER {
-            return None;
+/// A claimed turn for a password check ([`RateLimits::wait_turn`]), a failure
+/// until it is settled. Dropped unsettled — the check reached no verdict, as
+/// when the directory could not answer — it is no failure.
+pub struct Turn<'a> {
+    limits:     &'a RateLimits,
+    key:        String,
+    /// How long the attempt waited for it.
+    pub waited: Duration,
+    settled:    bool,
+}
+
+impl Turn<'_> {
+    /// The password was wrong: the claim stays a failure.
+    pub fn failed(mut self) {
+        self.settled = true;
+    }
+
+    /// The password was right: no delay any more.
+    pub fn succeeded(mut self) {
+        self.settled = true;
+        lock(&self.limits.usernames).remove(&self.key);
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.limits.unclaim(&self.key);
         }
-        Some(failures.last + self.delay(failures.count)).filter(|until| *until > now)
+    }
+}
+
+/// A place among the attempts waiting for a turn, and the address holding it.
+struct WaitingPlace<'a> {
+    limits:  &'a RateLimits,
+    source:  Option<SourceKey>,
+    _permit: tokio::sync::SemaphorePermit<'a>,
+}
+
+impl Drop for WaitingPlace<'_> {
+    fn drop(&mut self) {
+        let Some(source) = &self.source else {
+            return;
+        };
+        let mut held = lock(&self.limits.waiting_by_source);
+        if let Some(count) = held.get_mut(source) {
+            *count -= 1;
+            if *count == 0 {
+                held.remove(source);
+            }
+        }
+    }
+}
+
+/// A request's place among its uid's requests in flight ([`per_uid`]), which a
+/// handler gives back before waiting out a password delay.
+///
+/// The wait says nothing about how much the uid asks of the service, and a place
+/// held through it would let anyone who slows a username down fill its owner's
+/// places, and so refuse the owner's other requests (companion §8.3).
+#[derive(Clone)]
+pub struct Place(Arc<Mutex<Option<OwnedSemaphorePermit>>>);
+
+impl Place {
+    pub fn release(&self) {
+        lock(&self.0).take();
     }
 }
 
@@ -303,7 +429,7 @@ impl UidLimits {
 /// or when no place among the uid's requests in flight comes free in time.
 pub async fn per_uid(
     State(limits): State<Arc<UidLimits>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let Some(who) = request.extensions().get::<Authenticated>().cloned() else {
@@ -315,10 +441,16 @@ pub async fn per_uid(
     if let Err(retry) = limits.admit(who.uid) {
         return too_many_requests(&who, retry, "over its per-minute allowance");
     }
-    let Ok(_place) = limits.place(who.uid).await else {
+    let Ok(permit) = limits.place(who.uid).await else {
         return too_many_requests(&who, Duration::from_secs(1), "no place in flight came free");
     };
-    next.run(request).await
+    // Held here until the request is answered, unless its handler gives it back
+    // first: the handler's copy may be dropped with the request's extensions.
+    let place = Place(Arc::new(Mutex::new(Some(permit))));
+    request.extensions_mut().insert(place.clone());
+    let response = next.run(request).await;
+    drop(place);
+    response
 }
 
 fn too_many_requests(who: &Authenticated, retry: Duration, reason: &str) -> Response {
@@ -422,6 +554,20 @@ mod tests {
         Duration::from_millis(n)
     }
 
+    /// Where the test attempts come from: an address holding no places.
+    const HERE: SourceKey = SourceKey::Unknown;
+
+    /// A wrong password for `username`, once its turn has come.
+    async fn failed(limits: &RateLimits, username: &str) {
+        limits.wait_turn(username, &HERE).await.expect("a turn").failed();
+    }
+
+    /// How long an attempt for `username` waits for its turn, which it then
+    /// leaves without a verdict.
+    async fn waited(limits: &RateLimits, username: &str) -> Duration {
+        limits.wait_turn(username, &HERE).await.expect("a turn").waited
+    }
+
     #[test]
     fn the_delay_doubles_from_the_base_up_to_the_ceiling() {
         let limits = limits();
@@ -435,60 +581,61 @@ mod tests {
     async fn a_login_after_failures_waits_and_is_then_tried() {
         let limits = limits();
         for _ in 0..3 {
-            limits.failed("alice");
+            failed(&limits, "alice").await;
         }
         let started = Instant::now();
-        assert_eq!(limits.wait_turn("alice").await, Ok(ms(2000)));
+        assert_eq!(waited(&limits, "alice").await, ms(2000));
         assert_eq!(started.elapsed(), ms(2000));
-        assert_eq!(limits.wait_turn("bob").await, Ok(Duration::ZERO), "only that username");
+        assert_eq!(waited(&limits, "bob").await, Duration::ZERO, "only that username");
     }
 
     #[tokio::test(start_paused = true)]
     async fn the_wait_counts_from_the_last_failure() {
         let limits = limits();
-        limits.failed("alice");
+        failed(&limits, "alice").await;
         tokio::time::advance(ms(400)).await;
-        assert_eq!(limits.wait_turn("alice").await, Ok(ms(100)));
+        assert_eq!(waited(&limits, "alice").await, ms(100));
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_success_clears_the_delay() {
         let limits = limits();
         for _ in 0..5 {
-            limits.failed("alice");
+            failed(&limits, "alice").await;
         }
-        limits.succeeded("alice");
-        assert_eq!(limits.wait_turn("alice").await, Ok(Duration::ZERO));
+        limits.wait_turn("alice", &HERE).await.unwrap().succeeded();
+        assert_eq!(waited(&limits, "alice").await, Duration::ZERO);
     }
 
     #[tokio::test(start_paused = true)]
     async fn spellings_of_one_username_share_its_delay() {
         let limits = limits();
-        limits.failed("Alice");
-        assert_eq!(limits.wait_turn("ALICE").await, Ok(ms(500)));
-        limits.succeeded("alice");
-        assert_eq!(limits.wait_turn("Alice").await, Ok(Duration::ZERO));
+        failed(&limits, "Alice").await;
+        let turn = limits.wait_turn("ALICE", &HERE).await.unwrap();
+        assert_eq!(turn.waited, ms(500));
+        turn.succeeded();
+        assert_eq!(waited(&limits, "alice").await, Duration::ZERO);
     }
 
     #[tokio::test(start_paused = true)]
     async fn failures_are_forgotten_after_a_quiet_spell() {
         let limits = limits();
         for _ in 0..5 {
-            limits.failed("alice");
+            failed(&limits, "alice").await;
         }
         tokio::time::advance(FORGET_AFTER).await;
-        assert_eq!(limits.wait_turn("alice").await, Ok(Duration::ZERO));
-        limits.failed("alice");
-        assert_eq!(limits.wait_turn("alice").await, Ok(ms(500)), "the count starts again");
+        assert_eq!(waited(&limits, "alice").await, Duration::ZERO);
+        failed(&limits, "alice").await;
+        assert_eq!(waited(&limits, "alice").await, ms(500), "the count starts again");
     }
 
     #[tokio::test(start_paused = true)]
     async fn at_most_so_many_logins_wait_at_once() {
         let limits = Arc::new(limits());
-        limits.failed("alice");
+        failed(&limits, "alice").await;
         for _ in 0..MAX_WAITING {
             let limits = Arc::clone(&limits);
-            tokio::spawn(async move { limits.wait_turn("alice").await });
+            tokio::spawn(async move { limits.wait_turn("alice", &HERE).await.map(|_| ()) });
         }
         for _ in 0..100_000 {
             if limits.waiting.available_permits() == 0 {
@@ -498,8 +645,61 @@ mod tests {
         }
         assert_eq!(limits.waiting.available_permits(), 0, "the spawned logins must be waiting");
 
-        assert_eq!(limits.wait_turn("alice").await, Err(TooManyWaiting));
-        assert_eq!(limits.wait_turn("bob").await, Ok(Duration::ZERO), "no delay needs no place");
+        assert!(matches!(limits.wait_turn("alice", &HERE).await, Err(TooManyWaiting)));
+        assert_eq!(waited(&limits, "bob").await, Duration::ZERO, "no delay needs no place");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn attempts_at_once_start_one_check_per_window() {
+        let limits = Arc::new(limits());
+        failed(&limits, "alice").await;
+        let started = Instant::now();
+        let attempts: Vec<_> = (0..3)
+            .map(|_| {
+                let limits = Arc::clone(&limits);
+                tokio::spawn(async move {
+                    let turn = limits.wait_turn("alice", &HERE).await.unwrap();
+                    let at = Instant::now();
+                    turn.failed();
+                    at
+                })
+            })
+            .collect();
+        let mut started_at = Vec::new();
+        for attempt in attempts {
+            started_at.push(attempt.await.unwrap() - started);
+        }
+        started_at.sort();
+        assert_eq!(started_at, [ms(500), ms(1500), ms(3500)], "each after the last one's delay");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_attempt_without_a_verdict_is_no_failure() {
+        let limits = limits();
+        drop(limits.wait_turn("alice", &HERE).await.unwrap());
+        assert_eq!(waited(&limits, "alice").await, Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_address_holds_at_most_so_many_waiting_places() {
+        let limits = Arc::new(limits());
+        failed(&limits, "alice").await;
+        let here = SourceKey::Address("10.0.0.7".parse().unwrap());
+        for _ in 0..MAX_WAITING_PER_SOURCE {
+            let (limits, here) = (Arc::clone(&limits), here.clone());
+            tokio::spawn(async move { limits.wait_turn("alice", &here).await.map(|_| ()) });
+        }
+        for _ in 0..100_000 {
+            if limits.waiting_now() == MAX_WAITING_PER_SOURCE {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(limits.waiting_now(), MAX_WAITING_PER_SOURCE, "the spawned logins must wait");
+
+        assert!(matches!(limits.wait_turn("alice", &here).await, Err(TooManyWaiting)));
+        let elsewhere = SourceKey::Address("10.0.0.8".parse().unwrap());
+        assert!(limits.wait_turn("alice", &elsewhere).await.is_ok(), "another address waits");
     }
 
     #[tokio::test(start_paused = true)]
@@ -538,11 +738,11 @@ mod tests {
         let sources: HashSet<SourceKey> = lock(&limits.sources).keys().cloned().collect();
         assert_eq!(sources, HashSet::from([SourceKey::Agent(2), SourceKey::Agent(3)]));
 
-        limits.failed("a");
+        failed(&limits, "a").await;
         tokio::time::advance(ms(1)).await;
-        limits.failed("b");
+        failed(&limits, "b").await;
         tokio::time::advance(ms(1)).await;
-        limits.failed("c");
+        failed(&limits, "c").await;
         let usernames: HashSet<String> = lock(&limits.usernames).keys().cloned().collect();
         assert_eq!(usernames, HashSet::from(["b".to_string(), "c".to_string()]));
     }

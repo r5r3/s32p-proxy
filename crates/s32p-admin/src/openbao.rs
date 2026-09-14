@@ -188,7 +188,7 @@ fn validate_key(key: &UserDoc) -> Result<()> {
     if key.username.trim().is_empty() {
         return Err(anyhow!("a key's username must not be empty"));
     }
-    s32p_directory::validate_access_key(&key.access_key)
+    s32p_directory::directory::layout::validate_new_access_key(&key.access_key)
 }
 
 /// One claim as the index holds it.
@@ -529,31 +529,35 @@ path "{kv_mount}/metadata/{prefix}/*" {{
 
         // Access key is stored as a KV path segment (`users/<access_key>`) and
         // must agree with the ACL access-key principal allowlist, so a created
-        // user can always be named by a grant. Rejects empty too.
-        s32p_directory::validate_access_key(&user.access_key)?;
+        // user can always be named by a grant. Rejects empty too, and the shape
+        // of a temporary key.
+        s32p_directory::directory::layout::validate_new_access_key(&user.access_key)?;
 
         let (uid, access_key) = (user.uid, user.access_key.clone());
         let path = self.layout.user(&access_key);
+        // The newest version first, then the key: a key created between the two
+        // reads is seen, never written over.
+        let newest = self.client.kv2_current_version(&self.kv_mount, &path).await?;
         let (previous, version) =
             match self.client.kv2_read_with_meta::<UserDoc>(&self.kv_mount, &path).await? {
                 Some((doc, meta)) => (Some(doc), meta.version),
-                None => (None, 0),
+                // A deleted key keeps its versions (`delete_user`), so a write
+                // names the newest, deleted or not.
+                None => (None, newest),
             };
         let changed = || {
-            // A soft-deleted key reads as none, but its versions still make
-            // check-and-set `0` fail, however often it is tried.
-            let deleted = if version == 0 {
-                " (a key deleted with `bao kv delete` keeps its versions: remove it with \
-                 `s32p-ctl user rm` first)"
-            } else {
-                ""
-            };
             anyhow!(
                 "key {access_key} changed while it was being written, and nothing was written; \
-                 try again{deleted}"
+                 try again"
             )
         };
-        if read_at.is_some_and(|read_at| read_at != version) {
+        // `0`: the caller read no key.
+        let moved = match read_at {
+            None => false,
+            Some(0) => previous.is_some(),
+            Some(read_at) => previous.is_none() || read_at != version,
+        };
+        if moved {
             return Err(changed());
         }
         if let Some(prev) = &previous {
@@ -616,11 +620,32 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             }
         }
 
-        let stored = self.get_user(ak).await?;
-        self.kv_delete_metadata(&self.layout.user(ak)).await?;
+        // Not its metadata: a key's versions outlive it. Overwritten first with a
+        // copy whose secret nobody holds, then deleted, the version count moves
+        // past every version a reader may still hold and never starts over — so a
+        // write built from this key cannot land on its name again, nor on a key
+        // created under it later (companion §10.2).
+        let path = self.layout.user(ak);
+        let stored = self.client.kv2_read_with_meta::<UserDoc>(&self.kv_mount, &path).await?;
+        if let Some((key, meta)) = &stored {
+            let unusable =
+                UserDoc { secret_key: s32p_support::keygen::secret_key(), ..key.clone() };
+            if self
+                .client
+                .kv2_write_cas(&self.kv_mount, &path, &unusable, meta.version)
+                .await?
+                == CasOutcome::Conflict
+            {
+                return Err(anyhow!(
+                    "key {ak} changed while it was being deleted, and nothing was deleted; try \
+                     again"
+                ));
+            }
+            self.client.kv2_delete_latest(&self.kv_mount, &path).await?;
+        }
         self.kv_delete_metadata(&self.layout.idx_access_key(ak)).await?;
         // After the document, like every removal from the key index.
-        if let Some(stored) = stored {
+        if let Some((stored, _)) = stored {
             self.key_index_remove(stored.uid, ak).await?;
         }
         Ok(())
@@ -682,7 +707,8 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         Ok(read.map(|(key, meta)| (key, meta.version)))
     }
 
-    /// Store a new key only if no key has its name — check-and-set `0` — so two
+    /// Store a new key only if no key has its name — check-and-set on the name's
+    /// newest version — so two
     /// creations of one name cannot both believe they won, and neither
     /// overwrites a key it never read (companion §10.2). `false` if the name is
     /// taken.
@@ -692,12 +718,18 @@ path "{kv_mount}/metadata/{prefix}/*" {{
     /// readers skip and `reindex_keys` removes.
     pub async fn create_user_if_absent(&self, key: &UserDoc) -> Result<bool> {
         validate_key(key)?;
+        let path = self.layout.user(&key.access_key);
+        // The newest version first, then whether a key is there, as `write_user`
+        // reads them. A name a key was deleted from keeps its versions
+        // (`delete_user`), and a new key is written over the newest.
+        let newest = self.client.kv2_current_version(&self.kv_mount, &path).await?;
         if self.get_user(&key.access_key).await?.is_some() {
             return Ok(false);
         }
         self.key_index_update(key.uid, &key.access_key, true).await?;
-        let path = self.layout.user(&key.access_key);
-        if self.client.kv2_write_cas(&self.kv_mount, &path, key, 0).await? == CasOutcome::Conflict {
+        if self.client.kv2_write_cas(&self.kv_mount, &path, key, newest).await?
+            == CasOutcome::Conflict
+        {
             return Ok(false);
         }
         // Once more after it, for a removal racing this write (`key_index_remove`).

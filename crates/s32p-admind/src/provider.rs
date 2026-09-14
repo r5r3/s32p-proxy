@@ -33,7 +33,14 @@ pub enum Identity {
     /// passwd — the canonical name, the uid and the groups all come from the
     /// operating system, as the proxy's do — and a username with no account
     /// there is not someone this service serves.
-    Username(String),
+    Username {
+        name: String,
+        /// The uid the directory's entry carries, when the provider reads one
+        /// (`ldap.verify_uid_attribute`). Login requires it to be the passwd
+        /// account's: the entry that accepted the password must belong to that
+        /// account, not be another person's entry of the same name.
+        uid:  Option<u32>,
+    },
     /// Someone complete: only the static provider, whose test users need exist in
     /// no passwd database.
     #[cfg_attr(
