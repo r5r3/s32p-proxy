@@ -140,11 +140,17 @@ fn main() -> Result<()> {
 
             // One client under both traits: authentication looks keys up, the
             // routes resolve people (companion §6.1).
-            let auth_state = auth::AuthState::new(directory.clone(), portal_tokens.clone());
+            let auth_state = auth::AuthState::new(
+                directory.clone(),
+                portal_tokens.clone(),
+                &cfg.auth.rate_limit,
+            );
             let login = login_provider.map(|(provider, required_group)| login::LoginState {
                 provider,
                 tokens: portal_tokens,
-                limits: Arc::new(ratelimit::RateLimits::new(&cfg.auth.rate_limit)),
+                // One allowance per source, spent by logins and failed
+                // authentications alike.
+                limits: auth_state.limits.clone(),
                 auth: auth_state.clone(),
                 required_group,
                 never_login: Arc::from(cfg.auth.never_login.clone()),

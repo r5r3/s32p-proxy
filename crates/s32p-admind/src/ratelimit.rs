@@ -1,21 +1,35 @@
-//! Rate limits on login (companion §8.3, §8.5).
+//! Rate limits: on login, on authentication's directory lookups, and on each
+//! uid's authenticated requests (companion §8.3, §8.5).
 //!
-//! Two limits, deliberately different in kind:
+//! Three limits, deliberately different in kind:
 //!
 //! - **Per source: a ceiling, refused.** A source past
-//!   `auth.rate_limit.per_source.per_minute` login requests is answered
-//!   `429 too_many_attempts` with `Retry-After`, before its body is even read as
-//!   a login. A source is the peer address — an IPv6 address by its /64, which a
-//!   single host holds whole — or, for a login relayed under a verified
-//!   signature, the signer's uid. By uid rather than by key, so that fresh tokens
-//!   are not fresh allowances; and not by address, so that the web UI's host is
-//!   not one source for every person logging in through the portal.
+//!   `auth.rate_limit.per_source.per_minute` is answered `429 too_many_attempts`
+//!   with `Retry-After`. Its allowance is spent by every login request, before
+//!   its body is even read as a login, and by every failed authentication — an
+//!   unknown key, a wrong signature, a skewed clock — but never by one that
+//!   succeeds: a login node, or the web UI's host, is one address for many honest
+//!   callers. Once it is spent, by logins and failures alike, a request whose key
+//!   would be looked up in the directory is refused before the lookup; a portal
+//!   token, which needs none, is not ([`crate::auth`]). A source is the peer
+//!   address — an IPv6 address by its /64, which a single host holds whole — or,
+//!   for a login relayed under a verified signature, the signer's uid. By uid
+//!   rather than by key, so that fresh tokens are not fresh allowances; and not
+//!   by address, so that the web UI's host is not one source for every person
+//!   logging in through the portal.
 //! - **Per username: a delay, never a refusal.** Each failed login for a
 //!   username doubles the wait before the next one is tried, from
 //!   `per_username.base_delay_ms` up to `max_delay_s`, and a success clears it. A
 //!   login that arrives early waits, then is tried. Anyone who knows a username
 //!   can slow its owner's logins, and nobody can refuse them: a hard block would
 //!   be a remote lockout lever against every guessable username (§8.5).
+//! - **Per uid: a rate and a concurrency, refused.** Every authenticated request,
+//!   the reads included, comes out of its uid's `per_uid.per_minute` and holds
+//!   one of its `per_uid.concurrent` places while it runs, waiting up to
+//!   [`PLACE_WAIT`] for one; past either it is `429 too_many_requests` with
+//!   `Retry-After`. A refusal and not a delay: only the uid's own credentials
+//!   spend it, so it is no lever against anyone else, and a delay would hold
+//!   open the very connections a flood is made of.
 //!
 //! Waiting holds a connection, so at most [`MAX_WAITING`] logins wait at once,
 //! and one more is refused as `overloaded` — which is about the service, not
@@ -24,22 +38,37 @@
 //! Usernames are compared case-folded: a directory may accept `Alice` for
 //! `alice`, and a failure under one spelling must slow the other.
 //!
-//! Both tables are bounded by [`MAX_TRACKED`]. An entry that no longer changes
-//! anything — a full allowance, failures long past — is forgotten first, then the
-//! stalest. Spraying invented usernames or addresses costs memory up to that
-//! constant, and after it wears down only the oldest entries.
+//! Every table is bounded by [`MAX_TRACKED`]. An entry that no longer changes
+//! anything — a full allowance, failures long past, a uid with nothing in flight
+//! — is forgotten first, then the stalest. Spraying invented usernames or
+//! addresses costs memory up to that constant, and after it wears down only the
+//! oldest entries.
 
 use std::{
     collections::HashMap,
     hash::Hash,
     net::{IpAddr, Ipv6Addr},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
-use tokio::{sync::Semaphore, time::Instant};
+use axum::{
+    extract::{Request, State},
+    middleware::Next,
+    response::Response,
+};
+use http::{HeaderValue, header::RETRY_AFTER};
+use s32p_api::ErrorCode;
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::Instant,
+};
 
-use crate::config::RateLimitConfig;
+use crate::{
+    auth::{self, Authenticated},
+    config::{RateLimitConfig, UidLimit},
+    login::retry_after_secs,
+};
 
 /// Logins waiting out a username's delay at once, across every username.
 /// Well below the connection cap, so waiting logins cannot crowd out everything
@@ -52,6 +81,11 @@ const MAX_TRACKED: usize = 65_536;
 /// A username's failures are forgotten this long after the last one. Longer
 /// than any delay can be, so forgetting never shortens a wait in progress.
 const FORGET_AFTER: Duration = Duration::from_secs(15 * 60);
+
+/// How long a request waits for a place among its uid's requests in flight: as
+/// long as authentication waits for a lookup slot. A page's burst of calls fits;
+/// a flood turns into quick refusals.
+pub const PLACE_WAIT: Duration = Duration::from_secs(2);
 
 /// Whose allowance a login request comes out of.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -128,29 +162,15 @@ impl RateLimits {
     /// source that has spent it gets one more request every `60 / per_minute`
     /// seconds rather than all of them back at the top of the minute.
     pub fn admit(&self, source: &SourceKey) -> Result<(), Duration> {
-        let now = Instant::now();
-        let per_second = self.per_minute / 60.0;
-        let refilled = |a: &Allowance| {
-            (a.tokens + (now - a.updated).as_secs_f64() * per_second).min(self.per_minute)
-        };
+        take(&mut lock(&self.sources), source, self.per_minute, self.capacity, true)
+    }
 
-        let mut sources = lock(&self.sources);
-        if !sources.contains_key(source) && sources.len() >= self.capacity {
-            // A full allowance is what a forgotten source gets anyway.
-            sources.retain(|_, a| refilled(a) < self.per_minute);
-            evict_stalest(&mut sources, self.capacity, |a| a.updated);
-        }
-        let allowance = sources
-            .entry(source.clone())
-            .or_insert(Allowance { tokens: self.per_minute, updated: now });
-        allowance.tokens = refilled(allowance);
-        allowance.updated = now;
-        if allowance.tokens >= 1.0 {
-            allowance.tokens -= 1.0;
-            Ok(())
-        } else {
-            Err(Duration::from_secs_f64((1.0 - allowance.tokens) / per_second))
-        }
+    /// Whether `source` has a request left in its allowance, without taking it.
+    ///
+    /// What authentication asks before a directory lookup, spending the
+    /// allowance only if the request then fails (companion §8.3).
+    pub fn allows(&self, source: &SourceKey) -> Result<(), Duration> {
+        take(&mut lock(&self.sources), source, self.per_minute, self.capacity, false)
     }
 
     /// Wait until a login for `username` may be tried, and say how long that
@@ -207,6 +227,152 @@ impl RateLimits {
     }
 }
 
+/// Marks a response refused because its source is already throttled, so that the
+/// request log writes it at `debug`: a source flooding the service does not flood
+/// the log as well (companion §8.3).
+#[derive(Clone, Copy, Debug)]
+pub struct Throttled;
+
+/// No place among a uid's requests in flight came free in time.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Busy;
+
+/// The per-uid limits on authenticated requests: a rate, and a number in flight
+/// at once.
+pub struct UidLimits {
+    per_minute: f64,
+    concurrent: usize,
+    allowances: Mutex<HashMap<u32, Allowance>>,
+    /// Each uid's places. A semaphore referenced from nowhere else has nothing in
+    /// flight and nothing waiting.
+    running:    Mutex<HashMap<u32, Arc<Semaphore>>>,
+    capacity:   usize,
+}
+
+impl UidLimits {
+    pub fn new(cfg: &UidLimit) -> Self {
+        Self::with_capacity(cfg, MAX_TRACKED)
+    }
+
+    fn with_capacity(cfg: &UidLimit, capacity: usize) -> Self {
+        Self {
+            per_minute: f64::from(cfg.per_minute),
+            concurrent: cfg.concurrent,
+            allowances: Mutex::new(HashMap::new()),
+            running: Mutex::new(HashMap::new()),
+            capacity,
+        }
+    }
+
+    /// Take one request from `uid`'s allowance, or say how long until there is
+    /// one to take.
+    pub fn admit(&self, uid: u32) -> Result<(), Duration> {
+        take(&mut lock(&self.allowances), &uid, self.per_minute, self.capacity, true)
+    }
+
+    /// A place among `uid`'s requests in flight, held until it is dropped, and
+    /// waited for up to [`PLACE_WAIT`].
+    pub async fn place(&self, uid: u32) -> Result<OwnedSemaphorePermit, Busy> {
+        let places = {
+            let mut running = lock(&self.running);
+            if !running.contains_key(&uid) && running.len() >= self.capacity {
+                // The connection cap keeps the uids in flight far below this.
+                running.retain(|_, places| Arc::strong_count(places) > 1);
+            }
+            let places =
+                running.entry(uid).or_insert_with(|| Arc::new(Semaphore::new(self.concurrent)));
+            Arc::clone(places)
+        };
+        match tokio::time::timeout(PLACE_WAIT, places.acquire_owned()).await {
+            Ok(place) => Ok(place.expect("the semaphore is never closed")),
+            Err(_) => Err(Busy),
+        }
+    }
+
+    /// How many of `uid`'s requests hold a place now.
+    #[cfg(test)]
+    pub fn in_flight(&self, uid: u32) -> usize {
+        lock(&self.running)
+            .get(&uid)
+            .map_or(0, |places| self.concurrent - places.available_permits())
+    }
+}
+
+/// The per-uid limits, over every authenticated route and behind authentication,
+/// which names the uid: `429 too_many_requests` with `Retry-After` past the rate,
+/// or when no place among the uid's requests in flight comes free in time.
+pub async fn per_uid(
+    State(limits): State<Arc<UidLimits>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(who) = request.extensions().get::<Authenticated>().cloned() else {
+        // Authentication always names the caller. Refused rather than served
+        // unlimited, should that ever stop being so.
+        tracing::error!("the per-uid limits were reached without an authenticated caller");
+        return auth::reply(ErrorCode::Internal);
+    };
+    if let Err(retry) = limits.admit(who.uid) {
+        return too_many_requests(&who, retry, "over its per-minute allowance");
+    }
+    let Ok(_place) = limits.place(who.uid).await else {
+        return too_many_requests(&who, Duration::from_secs(1), "no place in flight came free");
+    };
+    next.run(request).await
+}
+
+fn too_many_requests(who: &Authenticated, retry: Duration, reason: &str) -> Response {
+    tracing::debug!(uid = who.uid, access_key = %who.access_key, reason, "request refused");
+    let mut response = auth::reply(ErrorCode::TooManyRequests);
+    response
+        .headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from(retry_after_secs(retry)));
+    response
+}
+
+/// One request from `key`'s allowance of `per_minute`, refilling continuously —
+/// taken if `spend`, only looked at otherwise — or how long until there is one.
+///
+/// Refilling continuously means a key that has spent its allowance gets one more
+/// request every `60 / per_minute` seconds, not all of them back at the top of
+/// the minute.
+fn take<K: Clone + Eq + Hash>(
+    allowances: &mut HashMap<K, Allowance>,
+    key: &K,
+    per_minute: f64,
+    capacity: usize,
+    spend: bool,
+) -> Result<(), Duration> {
+    let now = Instant::now();
+    let per_second = per_minute / 60.0;
+    let refilled =
+        |a: &Allowance| (a.tokens + (now - a.updated).as_secs_f64() * per_second).min(per_minute);
+
+    if !allowances.contains_key(key) {
+        if !spend {
+            // A full allowance: nothing to record.
+            return Ok(());
+        }
+        if allowances.len() >= capacity {
+            // A full allowance is what a forgotten key gets anyway.
+            allowances.retain(|_, a| refilled(a) < per_minute);
+            evict_stalest(allowances, capacity, |a| a.updated);
+        }
+    }
+    let allowance = allowances
+        .entry(key.clone())
+        .or_insert(Allowance { tokens: per_minute, updated: now });
+    allowance.tokens = refilled(allowance);
+    allowance.updated = now;
+    if allowance.tokens < 1.0 {
+        return Err(Duration::from_secs_f64((1.0 - allowance.tokens) / per_second));
+    }
+    if spend {
+        allowance.tokens -= 1.0;
+    }
+    Ok(())
+}
+
 fn fold(username: &str) -> String {
     username.to_ascii_lowercase()
 }
@@ -234,13 +400,18 @@ mod tests {
     use std::{collections::HashSet, sync::Arc};
 
     use super::*;
-    use crate::config::{SourceLimit, UsernameLimit};
+    use crate::config::{SourceLimit, UidLimit, UsernameLimit};
 
     fn config(per_minute: u32) -> RateLimitConfig {
         RateLimitConfig {
             per_username: UsernameLimit { base_delay_ms: 500, max_delay_s: 30 },
             per_source:   SourceLimit { per_minute },
+            per_uid:      UidLimit::default(),
         }
+    }
+
+    fn uid_limits(per_minute: u32, concurrent: usize) -> UidLimits {
+        UidLimits::new(&UidLimit { per_minute, concurrent })
     }
 
     fn limits() -> RateLimits {
@@ -374,5 +545,62 @@ mod tests {
         limits.failed("c");
         let usernames: HashSet<String> = lock(&limits.usernames).keys().cloned().collect();
         assert_eq!(usernames, HashSet::from(["b".to_string(), "c".to_string()]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn looking_at_a_sources_allowance_spends_none_of_it() {
+        let limits = RateLimits::new(&config(2));
+        let source = SourceKey::Address("10.0.0.7".parse().unwrap());
+        for _ in 0..10 {
+            assert_eq!(limits.allows(&source), Ok(()));
+        }
+        assert!(lock(&limits.sources).is_empty(), "a full allowance is not even recorded");
+
+        limits.admit(&source).unwrap();
+        limits.admit(&source).unwrap();
+        assert_eq!(limits.allows(&source), Err(ms(30_000)), "spent, and told when it refills");
+        assert_eq!(limits.admit(&source), Err(ms(30_000)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_uid_past_its_rate_is_told_how_long_to_wait() {
+        let limits = uid_limits(120, 4);
+        for _ in 0..120 {
+            assert_eq!(limits.admit(4242), Ok(()));
+        }
+        assert_eq!(limits.admit(4242), Err(ms(500)));
+        assert_eq!(limits.admit(4343), Ok(()), "another uid has an allowance of its own");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_uid_waits_for_a_place_and_is_refused_if_none_comes_free() {
+        let limits = uid_limits(120, 2);
+        let first = limits.place(4242).await.unwrap();
+        let _second = limits.place(4242).await.unwrap();
+        assert_eq!(limits.in_flight(4242), 2);
+
+        let started = Instant::now();
+        assert_eq!(limits.place(4242).await.err(), Some(Busy));
+        assert_eq!(started.elapsed(), PLACE_WAIT, "waited for one first");
+        assert!(limits.place(4343).await.is_ok(), "another uid has places of its own");
+
+        drop(first);
+        assert!(limits.place(4242).await.is_ok(), "a place given back is taken again");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_table_forgets_only_uids_with_nothing_in_flight() {
+        let limits = UidLimits::with_capacity(&UidLimit { per_minute: 120, concurrent: 1 }, 2);
+        let held = limits.place(1).await.unwrap();
+        drop(limits.place(2).await.unwrap());
+        let _third = limits.place(3).await.unwrap();
+
+        let uids: HashSet<u32> = lock(&limits.running).keys().copied().collect();
+        assert_eq!(uids, HashSet::from([1, 3]));
+        assert!(
+            tokio::time::timeout(ms(10), limits.place(1)).await.is_err(),
+            "uid 1's place is still held, so its semaphore was kept"
+        );
+        drop(held);
     }
 }

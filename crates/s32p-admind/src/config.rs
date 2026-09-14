@@ -265,13 +265,22 @@ const MAX_LOGIN_DELAY_SECS: u64 = 60;
 /// past which the limit protects nothing.
 const MAX_LOGINS_PER_MINUTE: u32 = 6000;
 
-/// Login's rate limits (companion §8.3, §8.5; `crate::ratelimit`). Every key is
+/// The ceiling on `auth.rate_limit.per_uid.per_minute`, for the same reason.
+const MAX_REQUESTS_PER_MINUTE: u32 = 6000;
+
+/// The ceiling on `auth.rate_limit.per_uid.concurrent`: well under the
+/// connection cap, which one uid must not be able to take for itself.
+const MAX_CONCURRENT_PER_UID: usize = 64;
+
+/// The rate limits on login, authentication and each uid's requests (companion
+/// §8.3, §8.5; `crate::ratelimit`). Every key is
 /// optional; an absent one takes the value §11 documents.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct RateLimitConfig {
     pub per_username: UsernameLimit,
     pub per_source:   SourceLimit,
+    pub per_uid:      UidLimit,
 }
 
 /// A delay that doubles with each failed login for a username — never a
@@ -302,6 +311,22 @@ pub struct SourceLimit {
 impl Default for SourceLimit {
     fn default() -> Self {
         Self { per_minute: 60 }
+    }
+}
+
+/// A ceiling on one uid's authenticated requests, the reads included, past which
+/// they are refused with `too_many_requests`: a rate, and a number at once.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct UidLimit {
+    pub per_minute: u32,
+    /// Requests of one uid in flight at once; one more waits briefly for a place.
+    pub concurrent: usize,
+}
+
+impl Default for UidLimit {
+    fn default() -> Self {
+        Self { per_minute: 120, concurrent: 4 }
     }
 }
 
@@ -424,6 +449,18 @@ impl AdmindConfig {
             bail!(
                 "auth.rate_limit.per_source.per_minute must be between 1 and \
                  {MAX_LOGINS_PER_MINUTE}"
+            );
+        }
+        let per_uid = &self.auth.rate_limit.per_uid;
+        if !(1..=MAX_REQUESTS_PER_MINUTE).contains(&per_uid.per_minute) {
+            bail!(
+                "auth.rate_limit.per_uid.per_minute must be between 1 and \
+                 {MAX_REQUESTS_PER_MINUTE}"
+            );
+        }
+        if !(1..=MAX_CONCURRENT_PER_UID).contains(&per_uid.concurrent) {
+            bail!(
+                "auth.rate_limit.per_uid.concurrent must be between 1 and {MAX_CONCURRENT_PER_UID}"
             );
         }
 
@@ -634,6 +671,7 @@ openbao:
             RateLimitConfig {
                 per_username: UsernameLimit { base_delay_ms: 500, max_delay_s: 30 },
                 per_source:   SourceLimit { per_minute: 60 },
+                per_uid:      UidLimit { per_minute: 120, concurrent: 4 },
             }
         );
 
@@ -646,6 +684,12 @@ openbao:
             UsernameLimit { base_delay_ms: 500, max_delay_s: 10 }
         );
         assert_eq!(cfg.auth.rate_limit.per_source.per_minute, 60);
+
+        let cfg = AdmindConfig::from_yaml_str(&format!(
+            "{MINIMAL}auth:\n  rate_limit:\n    per_uid: {{ concurrent: 8 }}\n"
+        ))
+        .expect("parse");
+        assert_eq!(cfg.auth.rate_limit.per_uid, UidLimit { per_minute: 120, concurrent: 8 });
     }
 
     #[test]
@@ -660,6 +704,9 @@ openbao:
             ),
             ("per_source: { per_minute: 0 }", "per_minute must be between 1 and 6000"),
             ("per_source: { per_minute: 6001 }", "per_minute must be between 1 and 6000"),
+            ("per_uid: { per_minute: 0 }", "per_uid.per_minute must be between 1 and 6000"),
+            ("per_uid: { concurrent: 0 }", "per_uid.concurrent must be between 1 and 64"),
+            ("per_uid: { concurrent: 65 }", "per_uid.concurrent must be between 1 and 64"),
         ] {
             let err = AdmindConfig::from_yaml_str(&format!(
                 "{MINIMAL}auth:\n  rate_limit:\n    {limit}\n"

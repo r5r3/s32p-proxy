@@ -89,7 +89,7 @@ use crate::{
     audit::Event,
     auth::{self, AuthState, Authenticated},
     provider::{AuthProvider, Identity, Person},
-    ratelimit::{RateLimits, SourceKey, TooManyWaiting},
+    ratelimit::{RateLimits, SourceKey, Throttled, TooManyWaiting},
     server::PeerAddr,
     tokens::PortalTokens,
 };
@@ -152,12 +152,9 @@ async fn login(State(state): State<LoginState>, request: Request) -> Response {
     let (agent, body) = if parts.headers.contains_key(AUTHORIZATION) {
         match auth::verify(&state.auth, &parts, body).await {
             Ok((agent, body)) => (Some(agent), body),
-            Err(refused) => {
-                // Not free: a caller forging signatures spends its address's
-                // allowance like any other attempt.
-                let _ = state.limits.admit(&peer_source);
-                return event.refused_by(refused, "relaying agent's signature");
-            }
+            // Not free: a signature that failed has spent its address's
+            // allowance already, in authentication.
+            Err(refused) => return event.refused_by(refused, "relaying agent's signature"),
         }
     } else {
         match auth::read_body(body, None).await {
@@ -174,6 +171,7 @@ async fn login(State(state): State<LoginState>, request: Request) -> Response {
         refused
             .headers_mut()
             .insert(RETRY_AFTER, HeaderValue::from(retry_after_secs(retry)));
+        refused.extensions_mut().insert(Throttled);
         return refused;
     }
 
@@ -452,11 +450,11 @@ mod tests {
         let dir = Arc::new(s32p_directory::yaml::YamlDirectory::from_str(yaml).unwrap());
         let tokens = Arc::new(PortalTokens::new(&setup.tokens));
         let provider = Arc::new(setup.provider);
-        let auth = AuthState::new(dir.clone(), tokens.clone());
+        let auth = AuthState::new(dir.clone(), tokens.clone(), &setup.limits);
         let login = (!setup.no_login).then(|| LoginState {
             provider: provider.clone(),
             tokens: tokens.clone(),
-            limits: Arc::new(RateLimits::new(&setup.limits)),
+            limits: auth.limits.clone(),
             auth: auth.clone(),
             required_group: "s3-users".into(),
             never_login: Arc::from(vec!["storage-admin".to_string()]),
@@ -739,15 +737,24 @@ mod tests {
         let token = log_in(&service, "alice").await;
         assert_eq!(attempt(&service, "alice", "right").await.0, StatusCode::TOO_MANY_REQUESTS);
 
+        // Relayed from the web UI's own host. The address alice's logins came
+        // from has spent its allowance, and a key signing from there would not
+        // even be looked up (`auth`, on failed authentications).
+        fn from_the_web_ui<B>(mut request: http::Request<B>) -> http::Request<B> {
+            request.extensions_mut().insert(PeerAddr("10.0.0.9:443".parse().unwrap()));
+            request
+        }
         let login = body("alice", "right");
         let by_key = signed("POST", paths::LOGIN, login.as_bytes(), KEY, KEY_SECRET);
-        assert_eq!(call(&service.router, by_key).await.0, StatusCode::OK, "its own allowance");
+        let answered = call(&service.router, from_the_web_ui(by_key)).await.0;
+        assert_eq!(answered, StatusCode::OK, "its own allowance");
 
         // Alice's token is uid 4242 too: a fresh credential is not a fresh
         // allowance.
         let by_token =
             signed("POST", paths::LOGIN, login.as_bytes(), &token.access_key, &token.secret_key);
-        assert_eq!(call(&service.router, by_token).await.0, StatusCode::TOO_MANY_REQUESTS);
+        let answered = call(&service.router, from_the_web_ui(by_token)).await.0;
+        assert_eq!(answered, StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[tokio::test(start_paused = true)]

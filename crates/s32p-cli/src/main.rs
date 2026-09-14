@@ -492,6 +492,10 @@ fn explain(error: ClientError, call: Call) -> anyhow::Error {
         (ErrorCode::TooManyAttempts, Call::KeyChange) => {
             "too many password attempts; wait a minute and try again"
         }
+        (ErrorCode::TooManyAttempts, Call::Key | Call::Token) => {
+            "too many failed attempts to authenticate from this address; wait a minute and try \
+             again"
+        }
         (ErrorCode::RequestExpired, _) => {
             "this machine's clock is more than 15 minutes off the service's; correct it and try again"
         }
@@ -499,6 +503,9 @@ fn explain(error: ClientError, call: Call) -> anyhow::Error {
             "the service has no such endpoint; it may be older than this s32p"
         }
         (ErrorCode::Overloaded, _) => "the service is busy; try again shortly",
+        (ErrorCode::TooManyRequests, _) => {
+            "you are sending requests faster than the service allows; wait a moment and try again"
+        }
         (ErrorCode::TooManyAttempts, _) => {
             "too many login attempts from here; wait a minute and try again"
         }

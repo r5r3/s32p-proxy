@@ -72,14 +72,18 @@ pub enum ErrorCode {
     /// aimed at one caller — a client cannot act on "you are sending too much"
     /// and "everyone is" the same way (companion §8.3).
     Overloaded,
-    /// This caller has sent more login attempts than its allowance; the
-    /// `Retry-After` header says, in seconds, when there is room for another.
+    /// This caller has spent its allowance of attempts — logins, and
+    /// authentications that failed; the `Retry-After` header says, in seconds,
+    /// when there is room for another.
     ///
     /// **About this caller**, unlike [`Self::Overloaded`]: others are served, and
-    /// retrying at once fails the same way. Only `POST /v1/auth/login` answers it
-    /// so far. A username's failed logins are never answered with it — they slow
-    /// the next attempt down instead, since a refusal keyed on a username would
-    /// let anyone lock its owner out (§8.5).
+    /// retrying at once fails the same way. Login answers it, and so does a key
+    /// operation's password check; so does any route, to a request whose key
+    /// would be looked up in the directory, from a source whose failed
+    /// authentications have spent its allowance (companion §8.3). A username's
+    /// failed logins are never answered with it — they slow the next attempt down
+    /// instead, since a refusal keyed on a username would let anyone lock its
+    /// owner out (§8.5).
     TooManyAttempts,
     /// The request was addressed to a host name the service is not configured
     /// to answer to (`server_names`).
@@ -116,6 +120,15 @@ pub enum ErrorCode {
     /// A key's scope names a bucket the caller cannot see — one that does not
     /// exist, or is not shared with them. The two are not told apart.
     InvalidScope,
+    /// This caller's uid has sent more requests than its allowance, or has as
+    /// many in flight as it may; `Retry-After` says, in seconds, when to try
+    /// again.
+    ///
+    /// **About this caller**, like [`Self::TooManyAttempts`], but for requests
+    /// that authenticated: every authenticated route answers it, the reads
+    /// included (companion §8.3). Only the uid's own credentials spend the
+    /// allowance, so a refusal is never someone else's doing.
+    TooManyRequests,
 }
 
 impl ErrorCode {
@@ -142,6 +155,7 @@ impl ErrorCode {
         ErrorCode::TooManyKeys,
         ErrorCode::ConcurrentChange,
         ErrorCode::InvalidScope,
+        ErrorCode::TooManyRequests,
     ];
 
     /// The wire form — the same string serde produces, and the key the SPA's
@@ -166,6 +180,7 @@ impl ErrorCode {
             ErrorCode::TooManyKeys => "too_many_keys",
             ErrorCode::ConcurrentChange => "concurrent_change",
             ErrorCode::InvalidScope => "invalid_scope",
+            ErrorCode::TooManyRequests => "too_many_requests",
         }
     }
 
@@ -186,7 +201,9 @@ impl ErrorCode {
             ErrorCode::NotEntitled => StatusCode::FORBIDDEN,
             ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             ErrorCode::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
-            ErrorCode::TooManyAttempts => StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::TooManyAttempts | ErrorCode::TooManyRequests => {
+                StatusCode::TOO_MANY_REQUESTS
+            }
             ErrorCode::MisdirectedRequest => StatusCode::MISDIRECTED_REQUEST,
             ErrorCode::InvalidPassword | ErrorCode::PortalTokenRequired => StatusCode::FORBIDDEN,
             ErrorCode::KeyNameTaken | ErrorCode::TooManyKeys | ErrorCode::ConcurrentChange => {
@@ -317,10 +334,11 @@ mod tests {
                 | ErrorCode::InvalidKeyName
                 | ErrorCode::TooManyKeys
                 | ErrorCode::ConcurrentChange
-                | ErrorCode::InvalidScope => {}
+                | ErrorCode::InvalidScope
+                | ErrorCode::TooManyRequests => {}
             }
         }
-        assert_eq!(ErrorCode::ALL.len(), 18, "a new variant belongs in ALL too");
+        assert_eq!(ErrorCode::ALL.len(), 19, "a new variant belongs in ALL too");
 
         // No duplicates, and no two variants sharing a wire form.
         let mut seen: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();

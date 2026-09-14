@@ -19,7 +19,6 @@ use crate::{
     auth::AuthState,
     config::{PortalTokenConfig, RateLimitConfig, TlsConfig},
     login::LoginState,
-    ratelimit::RateLimits,
     server,
     source_filter::SourceFilter,
     static_users::StaticUsers,
@@ -148,7 +147,7 @@ async fn serve_with(pki: &Pki, login: bool) -> String {
     let base = format!("https://{}", listener.local_addr().unwrap());
     let directory = directory();
     let tokens = Arc::new(PortalTokens::new(&PortalTokenConfig::default()));
-    let auth = AuthState::new(directory.clone(), tokens.clone());
+    let auth = AuthState::new(directory.clone(), tokens.clone(), &RateLimitConfig::default());
     let login = login.then(|| {
         let uid = unsafe { libc::getuid() };
         let name = username_for_uid(uid).unwrap().expect("own uid resolves");
@@ -158,7 +157,7 @@ async fn serve_with(pki: &Pki, login: bool) -> String {
         LoginState {
             provider:       Arc::new(StaticUsers::from_yaml_str(&users).expect("users")),
             tokens:         tokens.clone(),
-            limits:         Arc::new(RateLimits::new(&RateLimitConfig::default())),
+            limits:         auth.limits.clone(),
             auth:           auth.clone(),
             required_group: "s3-users".into(),
             never_login:    Arc::from(Vec::new()),

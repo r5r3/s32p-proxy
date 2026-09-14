@@ -63,7 +63,8 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 pub struct PeerAddr(pub SocketAddr);
 
 /// The service: [`api::routes`], logout and the credential routes behind
-/// authentication; login beside it, when a provider is configured; all of it
+/// authentication and its per-uid limits; login beside it, when a provider is
+/// configured; all of it
 /// behind the server-name pin, and that behind the request log.
 pub fn router(
     auth_state: AuthState,
@@ -76,7 +77,11 @@ pub fn router(
     if let Some(credentials) = credentials {
         routes = routes.merge(credentials::routes(credentials));
     }
+    let uid_limits = auth_state.uid_limits.clone();
     let authenticated = routes
+        // Behind authentication, which names the uid a request counts against;
+        // over the reads too (companion §8.3).
+        .layer(axum::middleware::from_fn_with_state(uid_limits, crate::ratelimit::per_uid))
         // Over every route, the fallback included: an unauthenticated caller is
         // told it is unauthenticated, not which paths exist.
         .layer(axum::middleware::from_fn_with_state(auth_state, auth::authenticate));
@@ -124,17 +129,30 @@ async fn log_request(request: Request<axum::body::Body>, next: axum::middleware:
     let uid = who.map_or_else(|| "-".to_string(), |w| w.uid.to_string());
     let access_key = who.map_or_else(|| "-".to_string(), |w| w.access_key.clone());
     let user = who.map_or_else(|| "-".to_string(), |w| w.username.clone());
-    tracing::info!(
-        peer = %peer,
-        method = %method,
-        path = %path,
-        status = response.status().as_u16(),
-        uid = %uid,
-        access_key = %access_key,
-        user = %user,
-        duration_ms = started.elapsed().as_millis(),
-        "request"
-    );
+    let status = response.status().as_u16();
+    let duration_ms = started.elapsed().as_millis();
+    macro_rules! line {
+        ($level:ident) => {
+            tracing::$level!(
+                peer = %peer,
+                method = %method,
+                path = %path,
+                status,
+                uid = %uid,
+                access_key = %access_key,
+                user = %user,
+                duration_ms,
+                "request"
+            )
+        };
+    }
+    // A source already throttled is flooding, and its refusals are not worth a
+    // line each at `info` (companion §8.3).
+    if response.extensions().get::<crate::ratelimit::Throttled>().is_some() {
+        line!(debug);
+    } else {
+        line!(info);
+    }
     response
 }
 

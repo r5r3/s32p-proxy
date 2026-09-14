@@ -273,3 +273,61 @@ def test_failed_logins_slow_a_username_down_and_never_lock_it_out(tmp_path, tls_
         assert time.monotonic() - started < 0.7, "the success cleared the delay"
     finally:
         h.stop()
+
+
+def _unknown_key(h: AdmindHarness, cert) -> requests.Response:
+    return send_signed(h, cert, "GET", "/v1/nope", access_key="NOSUCHKEY", secret_key="x")
+
+
+def test_failed_authentications_throttle_their_source_and_a_token_is_still_served(
+    tmp_path, tls_material
+):
+    """Only failed authentications spend a source's allowance. Once they have, a
+    key the directory would be asked about is refused before the lookup — this
+    `admind` has no directory it can reach, so a request that got that far
+    answers `internal` — while a portal token, which needs no lookup, is served."""
+    cert, _ = tls_material
+    h = _limited(tmp_path, tls_material, {"per_source": {"per_minute": 3}})
+    h.start()
+    try:
+        token = _token(h, cert)  # a login spends one
+        assert _unknown_key(h, cert).status_code == 500, "went on to the directory, unspent"
+        assert _authenticates(h, cert, token), "a verified request spends nothing"
+        for _ in range(2):
+            forged = send_signed(
+                h, cert, "GET", "/v1/nope",
+                access_key=token["access_key"], secret_key="not-the-secret",
+            )  # fmt: skip
+            assert forged.status_code == 401, forged.text
+
+        refused = _unknown_key(h, cert)
+        assert (refused.status_code, refused.json()) == (429, {"error": "too_many_attempts"})
+        assert int(refused.headers["Retry-After"]) >= 1, refused.headers
+        assert _authenticates(h, cert, token), "a portal token needs no lookup"
+        throttled_lines = [
+            line for line in h.log_tail(lines=400).splitlines()
+            if "status=429" in line and "path=/v1/nope" in line
+        ]  # fmt: skip
+        assert throttled_lines == [], "a throttled source's request line is at debug"
+    finally:
+        h.stop()
+
+
+def test_a_uid_past_its_rate_is_refused_and_another_uid_is_served(tmp_path, tls_material):
+    cert, _ = tls_material
+    h = _limited(tmp_path, tls_material, {"per_uid": {"per_minute": 2}})
+    h.start()
+    try:
+        alice = _token(h, cert)
+        assert _authenticates(h, cert, alice) and _authenticates(h, cert, alice)
+        r = send_signed(
+            h, cert, "GET", "/v1/nope", access_key=alice["access_key"], secret_key=alice["secret_key"]
+        )
+        assert (r.status_code, r.json()) == (429, {"error": "too_many_requests"})
+        assert r.headers["Retry-After"] == "30", r.headers
+        assert "uid=4242" in h.log_tail(), "the refused request's line names the caller"
+
+        other = _token(h, cert, "storage-admin")
+        assert _authenticates(h, cert, other), "another uid has an allowance of its own"
+    finally:
+        h.stop()

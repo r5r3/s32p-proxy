@@ -505,7 +505,6 @@ mod tests {
         auth::AuthState,
         config::{PortalTokenConfig, RateLimitConfig},
         host_pin::ServerNames,
-        ratelimit::RateLimits,
         static_users::StaticUsers,
         tokens::PortalTokens,
     };
@@ -618,7 +617,7 @@ mod tests {
         );
         let dir = Arc::new(s32p_directory::yaml::YamlDirectory::from_str(&yaml).unwrap());
         let tokens = Arc::new(PortalTokens::new(&PortalTokenConfig::default()));
-        let auth = AuthState::new(dir.clone(), tokens.clone());
+        let auth = AuthState::new(dir.clone(), tokens.clone(), &RateLimitConfig::default());
         let users = format!(
             "users:\n  - username: alice\n    password: {PASSWORD}\n    uid: {ALICE}\n    \
              groups: [s3-users]\n"
@@ -626,7 +625,7 @@ mod tests {
         let login = with_login.then(|| LoginState {
             provider:       Arc::new(StaticUsers::from_yaml_str(&users).unwrap()),
             tokens:         tokens.clone(),
-            limits:         Arc::new(RateLimits::new(&RateLimitConfig::default())),
+            limits:         auth.limits.clone(),
             auth:           auth.clone(),
             required_group: "s3-users".into(),
             never_login:    Arc::from(Vec::new()),

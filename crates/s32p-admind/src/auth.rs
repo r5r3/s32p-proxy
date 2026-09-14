@@ -16,7 +16,9 @@
 //! 3. the body is read, bounded by [`MAX_BODY_BYTES`];
 //! 4. the access key is found — among the portal tokens in this process's
 //!    memory, or else in the directory, at most [`MAX_CONCURRENT_LOOKUPS`]
-//!    lookups at once — and the signature verified;
+//!    lookups at once and none for a source whose failed authentications have
+//!    spent its allowance — and the signature verified, a failure spending the
+//!    source's allowance;
 //! 5. the body is compared with the declared digest;
 //! 6. a portal token's use is counted.
 //!
@@ -32,6 +34,18 @@
 //! that counted as use would let anyone who read it keep the token alive
 //! without the secret. An expired token is simply not found, and its access key
 //! then goes to the directory like any unknown key.
+//!
+//! # Failed authentications
+//!
+//! The lookup cap protects the directory, not this service: a flood of invented
+//! keys still crowds out everyone while it lasts. So a failed authentication
+//! spends its source's allowance — the one every login spends too
+//! ([`crate::ratelimit`]) — and a source that has spent it is refused
+//! `too_many_attempts` before its next lookup, its request line written at
+//! `debug` rather than once per request (companion §8.3). Only failures spend it:
+//! every user of a login node, and every portal user behind the web UI's host,
+//! shares an address, and none of them should run out for succeeding. A portal
+//! token is never refused by it; it costs no lookup to protect.
 //!
 //! # What an unauthenticated caller can learn
 //!
@@ -77,7 +91,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use http::request::Parts;
+use http::{HeaderValue, header::RETRY_AFTER, request::Parts};
 use s32p_api::{ApiError, ErrorCode};
 use s32p_directory::Directory;
 use s32p_support::{
@@ -86,7 +100,13 @@ use s32p_support::{
 };
 use tokio::sync::Semaphore;
 
-use crate::tokens::PortalTokens;
+use crate::{
+    config::RateLimitConfig,
+    login::retry_after_secs,
+    ratelimit::{RateLimits, SourceKey, Throttled, UidLimits},
+    server::PeerAddr,
+    tokens::PortalTokens,
+};
 
 /// The largest request body accepted, in bytes.
 ///
@@ -161,17 +181,32 @@ pub struct Authenticated {
 pub struct AuthState {
     /// Uncached: this service answers at human request rates, and a cached
     /// answer could lag a mutation it has just made (companion §6.2).
-    pub directory: Arc<dyn Directory>,
+    pub directory:  Arc<dyn Directory>,
     /// Looked in before the directory.
-    pub tokens:    Arc<PortalTokens>,
+    pub tokens:     Arc<PortalTokens>,
+    /// Per source: spent by failed authentications here and by every login,
+    /// which shares it (`LoginState::limits`).
+    pub limits:     Arc<RateLimits>,
+    /// Per uid, over every authenticated route (`ratelimit::per_uid`).
+    pub uid_limits: Arc<UidLimits>,
     /// The slots of [`MAX_CONCURRENT_LOOKUPS`]. Shared by every clone of the
     /// state, so the cap is process-wide rather than per connection.
-    lookups:       Arc<Semaphore>,
+    lookups:        Arc<Semaphore>,
 }
 
 impl AuthState {
-    pub fn new(directory: Arc<dyn Directory>, tokens: Arc<PortalTokens>) -> Self {
-        Self { directory, tokens, lookups: Arc::new(Semaphore::new(MAX_CONCURRENT_LOOKUPS)) }
+    pub fn new(
+        directory: Arc<dyn Directory>,
+        tokens: Arc<PortalTokens>,
+        limits: &RateLimitConfig,
+    ) -> Self {
+        Self {
+            directory,
+            tokens,
+            limits: Arc::new(RateLimits::new(limits)),
+            uid_limits: Arc::new(UidLimits::new(&limits.per_uid)),
+            lookups: Arc::new(Semaphore::new(MAX_CONCURRENT_LOOKUPS)),
+        }
     }
 }
 
@@ -237,6 +272,7 @@ pub async fn verify(
     //    process's memory. Any other key is looked up in the directory, in one of
     //    a bounded number of slots, held for the lookup alone and given back
     //    before anything else.
+    let source = SourceKey::peer(parts.extensions.get::<PeerAddr>().map(|p| p.0.ip()));
     let token = state.tokens.get(&auth.access_key);
     let (caller, secret) = match &token {
         Some(token) => {
@@ -249,6 +285,11 @@ pub async fn verify(
             (Some(caller), token.secret_key.clone())
         }
         None => {
+            // Not for a source whose failed authentications have spent its
+            // allowance: see the module docs.
+            if let Err(retry) = state.limits.allows(&source) {
+                return Err(throttled(retry, &auth.access_key));
+            }
             let user = {
                 let _slot = match tokio::time::timeout(LOOKUP_WAIT, state.lookups.acquire()).await {
                     Ok(slot) => slot.expect("the semaphore is never closed"),
@@ -291,22 +332,20 @@ pub async fn verify(
         &secret,
         Some(HEADER_SIGV4_MAX_SKEW),
     );
+    // Each refusal here is a failed authentication, which spends its source's
+    // allowance: see the module docs.
+    let failed = |code, reason: &dyn std::fmt::Display| {
+        let _ = state.limits.admit(&source);
+        refuse(code, Some(&auth.access_key), reason)
+    };
     let who = match (caller, verified) {
         // Before the existence check, deliberately: see the module docs.
         (_, Err(e)) if e.downcast_ref::<RequestTimeSkewed>().is_some() => {
-            return Err(refuse(ErrorCode::RequestExpired, Some(&auth.access_key), &e));
+            return Err(failed(ErrorCode::RequestExpired, &e));
         }
         (Some(who), Ok(())) => who,
-        (Some(_), Err(e)) => {
-            return Err(refuse(ErrorCode::InvalidCredentials, Some(&auth.access_key), &e));
-        }
-        (None, _) => {
-            return Err(refuse(
-                ErrorCode::InvalidCredentials,
-                Some(&auth.access_key),
-                &"unknown access key",
-            ));
-        }
+        (Some(_), Err(e)) => return Err(failed(ErrorCode::InvalidCredentials, &e)),
+        (None, _) => return Err(failed(ErrorCode::InvalidCredentials, &"unknown access key")),
     };
 
     // 5. The body the signature covered, and no other.
@@ -364,29 +403,69 @@ fn refuse(code: ErrorCode, access_key: Option<&str>, reason: &dyn std::fmt::Disp
     reply(code)
 }
 
+/// A source whose failed authentications have spent its allowance:
+/// `429 too_many_attempts` with `Retry-After`, marked for the request log to
+/// write at `debug`.
+fn throttled(retry: Duration, access_key: &str) -> Response {
+    let reason = "the source's failed authentications have spent its allowance";
+    let mut response = refuse(ErrorCode::TooManyAttempts, Some(access_key), &reason);
+    response
+        .headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from(retry_after_secs(retry)));
+    response.extensions_mut().insert(Throttled);
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use http::StatusCode;
     use tower::ServiceExt;
 
     use super::*;
+    use crate::{
+        config::{SourceLimit, UidLimit},
+        ratelimit::PLACE_WAIT,
+    };
 
     const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-    /// A directory with one known key. Nothing here gets far enough to need a
-    /// correct signature, so no signer is involved.
     fn app() -> axum::Router {
+        app_with(&RateLimitConfig::default()).0
+    }
+
+    /// A directory with one known key, `KNOWNKEY` of uid 4242, behind `limits`.
+    fn app_with(limits: &RateLimitConfig) -> (axum::Router, AuthState) {
         let yaml = "version: 1\nusers:\n  - access_key: KNOWNKEY\n    secret_key: known-secret\n    \
                     username: someone\n    uid: 4242\n    gid: 4242\nbuckets: []\n";
         let dir = s32p_directory::yaml::YamlDirectory::from_str(yaml).expect("test directory");
         let dir = Arc::new(dir);
-        crate::server::router(
-            AuthState::new(dir.clone(), tokens()),
+        let state = AuthState::new(dir.clone(), tokens(), limits);
+        let router = crate::server::router(
+            state.clone(),
             crate::api::ApiState::new(dir),
             None,
             names(),
             None,
-        )
+        );
+        (router, state)
+    }
+
+    /// `request`, as if it arrived from `address`.
+    fn from(address: &str, mut request: Request<Body>) -> Request<Body> {
+        let peer = format!("{address}:40000").parse().unwrap();
+        request.extensions_mut().insert(PeerAddr(peer));
+        request
+    }
+
+    fn per_source(per_minute: u32) -> RateLimitConfig {
+        RateLimitConfig { per_source: SourceLimit { per_minute }, ..RateLimitConfig::default() }
+    }
+
+    fn per_uid(per_minute: u32, concurrent: usize) -> RateLimitConfig {
+        RateLimitConfig {
+            per_uid: UidLimit { per_minute, concurrent },
+            ..RateLimitConfig::default()
+        }
     }
 
     fn tokens() -> Arc<PortalTokens> {
@@ -404,7 +483,7 @@ mod tests {
     fn stalled_with(tokens: Arc<PortalTokens>) -> axum::Router {
         let stalled = Arc::new(Stalled);
         crate::server::router(
-            AuthState::new(stalled.clone(), tokens),
+            AuthState::new(stalled.clone(), tokens, &RateLimitConfig::default()),
             crate::api::ApiState::new(stalled),
             None,
             names(),
@@ -415,9 +494,14 @@ mod tests {
     /// A request signed as `s32p` signs one, to a route that does not exist: past
     /// authentication, the fallback answers `not_found`.
     fn signed(access_key: &str, secret_key: &str, body: &[u8]) -> Request<Body> {
+        signed_to("/v1/nope", access_key, secret_key, body)
+    }
+
+    /// A request for `path`, signed as `s32p` signs one.
+    fn signed_to(path: &str, access_key: &str, secret_key: &str, body: &[u8]) -> Request<Body> {
         let mut request = http::Request::builder()
             .method("GET")
-            .uri("https://admind.example:8081/v1/nope")
+            .uri(format!("https://admind.example:8081{path}"))
             .body(body.to_vec())
             .unwrap();
         let now = std::time::SystemTime::now();
@@ -425,7 +509,7 @@ mod tests {
             .unwrap();
         let (mut parts, body) = request.into_parts();
         // Origin-form, as hyper hands a request to the router.
-        parts.uri = "/v1/nope".parse().unwrap();
+        parts.uri = path.parse().unwrap();
         Request::from_parts(parts, Body::from(body))
     }
 
@@ -628,7 +712,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_lookup_beyond_the_cap_is_refused_as_overloaded() {
         let stalled = Arc::new(Stalled);
-        let state = AuthState::new(stalled.clone(), tokens());
+        let state = AuthState::new(stalled.clone(), tokens(), &RateLimitConfig::default());
         let router = crate::server::router(
             state.clone(),
             crate::api::ApiState::new(stalled),
@@ -723,5 +807,109 @@ mod tests {
                 (StatusCode::UNAUTHORIZED, code("invalid_credentials"))
             );
         }
+    }
+
+    async fn body_of(response: Response) -> String {
+        let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_authentications_spend_their_source_and_then_its_lookups_are_refused() {
+        let (router, state) = app_with(&per_source(2));
+        let here = |request| from("10.0.0.7", request);
+        let unknown = shaped("NOSUCHKEY", "s3", amz_now(), Some(EMPTY_SHA256), vec![]);
+        for request in [unknown, signed("KNOWNKEY", "not-the-secret", b"")] {
+            let answered = answer_with(router.clone(), here(request)).await;
+            assert_eq!(answered, (StatusCode::UNAUTHORIZED, code("invalid_credentials")));
+        }
+
+        // The right secret, from the spent source: refused before the lookup.
+        let right = here(signed("KNOWNKEY", "known-secret", b""));
+        let response = router.clone().oneshot(right).await.unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[RETRY_AFTER], "30");
+        assert!(response.extensions().get::<Throttled>().is_some(), "for the log, at debug");
+        assert_eq!(body_of(response).await, code("too_many_attempts"));
+
+        // Another source is served, and so is a portal token from this one.
+        let elsewhere = from("10.0.0.8", signed("KNOWNKEY", "known-secret", b""));
+        let answered = answer_with(router.clone(), elsewhere).await;
+        assert_eq!(answered, (StatusCode::NOT_FOUND, code("not_found")));
+        let token = state.tokens.issue(4242, "someone").unwrap();
+        let with_token = here(signed(&token.access_key, &token.secret_key, b""));
+        let answered = answer_with(router.clone(), with_token).await;
+        assert_eq!(answered, (StatusCode::NOT_FOUND, code("not_found")));
+
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let again = here(signed("KNOWNKEY", "known-secret", b""));
+        let answered = answer_with(router, again).await;
+        assert_eq!(answered, (StatusCode::NOT_FOUND, code("not_found")), "it refills");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_verified_request_spends_nothing_of_its_source() {
+        let (router, _) = app_with(&per_source(1));
+        for _ in 0..5 {
+            let request = from("10.0.0.7", signed("KNOWNKEY", "known-secret", b""));
+            assert_eq!(answer_with(router.clone(), request).await.0, StatusCode::NOT_FOUND);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_uid_past_its_rate_is_refused_and_another_is_served() {
+        let (router, state) = app_with(&per_uid(2, 4));
+        for _ in 0..2 {
+            let answered =
+                answer_with(router.clone(), signed("KNOWNKEY", "known-secret", b"")).await;
+            assert_eq!(answered, (StatusCode::NOT_FOUND, code("not_found")));
+        }
+        let response =
+            router.clone().oneshot(signed("KNOWNKEY", "known-secret", b"")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[RETRY_AFTER], "30");
+        let who = response.extensions().get::<Authenticated>().expect("the caller, for the log");
+        assert_eq!(who.uid, 4242);
+        assert_eq!(body_of(response).await, code("too_many_requests"));
+
+        let token = state.tokens.issue(4343, "other").unwrap();
+        let other = signed(&token.access_key, &token.secret_key, b"");
+        assert_eq!(answer_with(router, other).await, (StatusCode::NOT_FOUND, code("not_found")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_uid_with_every_place_taken_waits_and_is_then_refused() {
+        let stalled = Arc::new(Stalled);
+        let state = AuthState::new(stalled.clone(), tokens(), &per_uid(120, 2));
+        let router = crate::server::router(
+            state.clone(),
+            crate::api::ApiState::new(stalled),
+            None,
+            names(),
+            None,
+        );
+        // A resolution that never finishes holds its place.
+        let alice = state.tokens.issue(4242, "alice").unwrap();
+        let buckets = || signed_to("/v1/buckets", &alice.access_key, &alice.secret_key, b"");
+        for _ in 0..2 {
+            let (r, req) = (router.clone(), buckets());
+            tokio::spawn(async move { answer_with(r, req).await });
+        }
+        for _ in 0..100_000 {
+            if state.uid_limits.in_flight(4242) == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(state.uid_limits.in_flight(4242), 2, "the stalled requests must hold them");
+
+        let answered = tokio::time::timeout(PLACE_WAIT * 2, answer_with(router.clone(), buckets()))
+            .await
+            .expect("a request beyond the places must be refused, not queued indefinitely");
+        assert_eq!(answered, (StatusCode::TOO_MANY_REQUESTS, code("too_many_requests")));
+
+        let bob = state.tokens.issue(4343, "bob").unwrap();
+        let other = signed(&bob.access_key, &bob.secret_key, b"");
+        assert_eq!(answer_with(router, other).await, (StatusCode::NOT_FOUND, code("not_found")));
     }
 }
