@@ -8,6 +8,7 @@
 mod api;
 mod auth;
 mod config;
+mod host_pin;
 mod ldap;
 mod login;
 mod provider;
@@ -98,6 +99,7 @@ fn main() -> Result<()> {
     let tls = tls::server_config(&cfg.tls)?;
     let directory = open_directory(&cfg.openbao)?;
     let sources = SourceFilter::new(cfg.allowed_source_cidrs.clone());
+    let names = host_pin::ServerNames::new(&cfg.server_names)?;
     let portal_tokens = Arc::new(tokens::PortalTokens::new(&cfg.auth.portal_tokens));
     let login_provider = open_login_provider(&cfg)?;
     if login_provider.is_none() {
@@ -125,6 +127,7 @@ fn main() -> Result<()> {
             tracing::info!(
                 bind = %cfg.bind,
                 source_filter = cfg.allowed_source_cidrs.len(),
+                server_names = %cfg.server_names.join(","),
                 "s32p-admind listening (TLS only)"
             );
 
@@ -142,7 +145,7 @@ fn main() -> Result<()> {
                 never_login: Arc::from(cfg.auth.never_login.clone()),
                 accounts: login::account_of,
             });
-            let app = server::router(auth_state, api::ApiState::new(directory), login);
+            let app = server::router(auth_state, api::ApiState::new(directory), login, names);
             server::serve(listener, tls, sources, app, server::shutdown_signal()).await
         })
 }

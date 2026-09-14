@@ -14,6 +14,7 @@ use tower::Service;
 use crate::{
     api::{self, ApiState},
     auth::{self, AuthState, Authenticated},
+    host_pin::{self, ServerNames},
     login::{self, LoginState},
     source_filter::SourceFilter,
 };
@@ -61,8 +62,14 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 pub struct PeerAddr(pub SocketAddr);
 
 /// The service: [`api::routes`] and logout behind authentication; login beside
-/// it, when a provider is configured; all of it behind the request log.
-pub fn router(auth_state: AuthState, api_state: ApiState, login: Option<LoginState>) -> Router {
+/// it, when a provider is configured; all of it behind the server-name pin, and
+/// that behind the request log.
+pub fn router(
+    auth_state: AuthState,
+    api_state: ApiState,
+    login: Option<LoginState>,
+    names: ServerNames,
+) -> Router {
     let authenticated = api::routes(api_state)
         .merge(login::logout_routes(auth_state.tokens.clone()))
         // Over every route, the fallback included: an unauthenticated caller is
@@ -74,6 +81,9 @@ pub fn router(auth_state: AuthState, api_state: ApiState, login: Option<LoginSta
         Some(login) => login::login_routes(login).merge(authenticated),
         None => authenticated,
     };
+    // In front of login and authentication alike: a request addressed to another
+    // listener is not looked at further (companion §8.1).
+    let service = service.layer(axum::middleware::from_fn_with_state(names, host_pin::pin));
     // Outermost, so the line is written for every request — including the ones
     // authentication refuses, which are the ones worth tracing.
     service.layer(axum::middleware::from_fn(log_request))

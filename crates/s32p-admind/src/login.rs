@@ -425,6 +425,9 @@ mod tests {
         config::{PortalTokenConfig, RateLimitConfig, SourceLimit},
     };
 
+    /// The service's name, which every request here is addressed to.
+    const HOST: &str = "admind.example";
+
     /// A long-term key in the test directory, of uid 4242 — alice's uid.
     const KEY: &str = "KNOWNKEY";
     const KEY_SECRET: &str = "known-secret"; // a test fixture, not a real secret
@@ -518,7 +521,8 @@ mod tests {
             never_login: Arc::from(vec!["storage-admin".to_string()]),
             accounts,
         });
-        let router = crate::server::router(auth, ApiState::new(dir), login);
+        let names = crate::host_pin::ServerNames::new(&[HOST.to_string()]).unwrap();
+        let router = crate::server::router(auth, ApiState::new(dir), login, names);
         Service { router, tokens, provider }
     }
 
@@ -535,7 +539,12 @@ mod tests {
     }
 
     fn unsigned(path: &str, body: String) -> Request<Body> {
-        Request::builder().method("POST").uri(path).body(Body::from(body)).unwrap()
+        Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("host", HOST)
+            .body(Body::from(body))
+            .unwrap()
     }
 
     /// Signed as `s32p` signs, then in origin-form, as hyper hands it over.
@@ -723,6 +732,7 @@ mod tests {
         let with_query = Request::builder()
             .method("POST")
             .uri("/v1/auth/login?X-Amz-Signature=00")
+            .header("host", HOST)
             .body(Body::from(body("alice", "right")))
             .unwrap();
         let answer = call(&service.router, with_query).await;
@@ -889,12 +899,24 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn another_method_answers_the_error_contract() {
         let service = service();
-        let get = |path: &str| Request::builder().uri(path).body(Body::empty()).unwrap();
+        let get = |path: &str| {
+            Request::builder().uri(path).header("host", HOST).body(Body::empty()).unwrap()
+        };
         let answer = call(&service.router, get(paths::LOGIN)).await;
         assert_eq!(answer, (StatusCode::NOT_FOUND, code(ErrorCode::NotFound)));
         // Logout is behind authentication: unsigned, it says only that.
         let answer = call(&service.router, get(paths::LOGOUT)).await;
         assert_eq!(answer, (StatusCode::UNAUTHORIZED, code(ErrorCode::InvalidCredentials)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_login_addressed_to_another_host_tries_no_password() {
+        let service = service();
+        let mut request = unsigned(paths::LOGIN, body("alice", "right"));
+        request.headers_mut().insert("host", "bucket.s3.example".parse().unwrap());
+        let answer = call(&service.router, request).await;
+        assert_eq!(answer, (StatusCode::MISDIRECTED_REQUEST, code(ErrorCode::MisdirectedRequest)));
+        assert_eq!(service.provider.calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]

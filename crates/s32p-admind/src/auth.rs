@@ -53,22 +53,21 @@
 //!
 //! # Replay across listeners
 //!
-//! `Host` is not checked, and the proxy's S3 listener accepts the same
-//! credentials under the same service name, so a header-signed request is valid
-//! on both for the length of the skew window. What keeps that from mattering
-//! today is worth knowing before any of it changes:
+//! The proxy's S3 listener accepts the same credentials under the same service
+//! name, so a header-signed request is valid on both for the length of the skew
+//! window, wherever the paths overlap:
 //!
-//! - A replay needs the signed request itself, which TLS on both listeners keeps
-//!   between the client and the endpoint it chose.
-//! - The paths overlap only partly. Every route here is under `/v1/`; with
-//!   path-style S3 addressing that is a bucket named `v1`, which cannot exist
-//!   (bucket names are 3–63 characters). With **virtual-hosted** addressing they
-//!   do overlap: an object key starting `v1/` produces exactly such a path, and
-//!   the proxy reads a request carrying this service's `Host` as addressing a
-//!   bucket whenever that hostname ends in one of its `virtual_hosted_suffixes`.
+//! - Every route here is under `/v1/`; with path-style S3 addressing that is a
+//!   bucket named `v1`, which cannot exist (bucket names are 3–63 characters).
+//! - With **virtual-hosted** addressing they do overlap: an object key starting
+//!   `v1/` produces exactly such a path.
 //!
-//! Pinning `Host` to this service's configured name closes both directions, and
-//! is required before the first endpoint that mutates (companion §8.1).
+//! A replay needs the signed request itself, which TLS on both listeners keeps
+//! between the client and the endpoint it chose. Beyond that, this service
+//! refuses any request not addressed to one of its `server_names` before it gets
+//! here (`crate::host_pin`), so a request made for the proxy carries the wrong
+//! name. The other direction is the proxy's to refuse, and rests on this
+//! service's name not ending in one of the proxy's `virtual_hosted_suffixes`.
 
 use std::{sync::Arc, time::Duration};
 
@@ -385,11 +384,17 @@ mod tests {
             AuthState::new(dir.clone(), tokens()),
             crate::api::ApiState::new(dir),
             None,
+            names(),
         )
     }
 
     fn tokens() -> Arc<PortalTokens> {
         Arc::new(PortalTokens::new(&crate::config::PortalTokenConfig::default()))
+    }
+
+    /// The name every test request is addressed to.
+    fn names() -> crate::host_pin::ServerNames {
+        crate::host_pin::ServerNames::new(&["admind.example".to_string()]).unwrap()
     }
 
     /// The service with `tokens`, over a directory that never answers. A request
@@ -401,6 +406,7 @@ mod tests {
             AuthState::new(stalled.clone(), tokens),
             crate::api::ApiState::new(stalled),
             None,
+            names(),
         )
     }
 
@@ -516,8 +522,42 @@ mod tests {
 
     #[tokio::test]
     async fn no_authorization_is_invalid_credentials() {
-        let request = Request::builder().uri("/v1/nope").body(Body::empty()).unwrap();
+        let request = Request::builder()
+            .uri("/v1/nope")
+            .header("host", "admind.example")
+            .body(Body::empty())
+            .unwrap();
         assert_eq!(answer(request).await, (StatusCode::UNAUTHORIZED, code("invalid_credentials")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_for_another_host_is_refused_before_authentication() {
+        // Correctly signed, and for the proxy's name: a replay across listeners.
+        // The directory never answers, so reaching authentication would hang.
+        let tokens = tokens();
+        let token = tokens.issue(4242, "alice").unwrap();
+        let mut request = http::Request::builder()
+            .method("GET")
+            .uri("https://bucket.s3.example/v1/nope")
+            .body(Vec::new())
+            .unwrap();
+        s32p_support::sign_request(
+            &mut request,
+            &token.access_key,
+            &token.secret_key,
+            "us-east-1",
+            "s3",
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
+        let (mut parts, body) = request.into_parts();
+        parts.uri = "/v1/nope".parse().unwrap();
+        let request = Request::from_parts(parts, Body::from(body));
+
+        let answered = answer_without_the_directory(stalled_with(tokens.clone()), request).await;
+        assert_eq!(answered, (StatusCode::MISDIRECTED_REQUEST, code("misdirected_request")));
+        let now = tokens.get(&token.access_key).expect("live");
+        assert_eq!(now.expires_at, token.expires_at, "never authenticated, so no use");
     }
 
     #[tokio::test]
@@ -587,7 +627,8 @@ mod tests {
     async fn a_lookup_beyond_the_cap_is_refused_as_overloaded() {
         let stalled = Arc::new(Stalled);
         let state = AuthState::new(stalled.clone(), tokens());
-        let router = crate::server::router(state.clone(), crate::api::ApiState::new(stalled), None);
+        let router =
+            crate::server::router(state.clone(), crate::api::ApiState::new(stalled), None, names());
         let request = || shaped("ANYKEY", "s3", amz_now(), Some(EMPTY_SHA256), vec![]);
 
         for _ in 0..MAX_CONCURRENT_LOOKUPS {

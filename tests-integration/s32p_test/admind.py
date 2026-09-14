@@ -83,6 +83,8 @@ class AdmindHarness:
         cfg: dict = {
             "bind": f"{self.host}:{self.port}",
             "tls": {"cert": str(self.cert), "key": str(self.key)},
+            # The name `base_url` reaches it by; `extra_config` may replace it.
+            "server_names": [self.host],
             "openbao": {
                 "address": self.openbao_address,
                 "role_id_file": str(role_id),

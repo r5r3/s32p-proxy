@@ -28,6 +28,7 @@ import ssl
 import time
 
 import pytest
+import yaml
 
 from s32p_test.admind import AdmindHarness
 
@@ -95,6 +96,44 @@ def test_the_request_log_names_the_peer(admind, tls_material):
     assert "status=401" in log, log
     assert "uid=- access_key=-" in log, f"an unauthenticated line names no caller: {log}"
     assert "10.9.9.9" not in log, f"a client-supplied address must never be used: {log}"
+
+
+def test_a_request_for_another_host_is_refused_before_authentication(admind, tls_material):
+    """`server_names` (companion §8.1): a request made for the proxy's S3
+    listener, which accepts the same credentials, is not looked at here. Both
+    the `Host` header and an absolute-form target count."""
+    cert, _ = tls_material
+    for headers in [{"Host": "bucket.s3.example"}, {"Host": f"{admind.host}.evil"}]:
+        status, body = _get(admind, "/v1/nope", cert=str(cert), headers=headers)
+        assert (status, json.loads(body)) == (421, {"error": "misdirected_request"}), headers
+    assert "status=421" in admind.log_tail(), "the refusal is in the request log"
+
+    ctx = ssl.create_default_context(cafile=str(cert))
+    raw = socket.create_connection((admind.host, admind.port), timeout=10)
+    with ctx.wrap_socket(raw, server_hostname=admind.host) as sock:
+        sock.sendall(
+            b"GET https://bucket.s3.example/v1/nope HTTP/1.1\r\n"
+            b"Host: " + admind.host.encode() + b"\r\nConnection: close\r\n\r\n"
+        )
+        head, body = _read_response(sock)
+    assert head.startswith(b"HTTP/1.1 421"), head
+    assert json.loads(body) == {"error": "misdirected_request"}
+
+    # The name it is configured with is served: refused only for the signature.
+    status, _ = _get(admind, "/v1/nope", cert=str(cert), headers={"Host": admind.host.upper()})
+    assert status == 401
+
+
+def test_server_names_are_required(tmp_path_factory, tls_material):
+    cert, key = tls_material
+    h = AdmindHarness(session_dir=tmp_path_factory.mktemp("admind-nonames"), cert=cert, key=key)
+    h.write_config()
+    config = yaml.safe_load(h.config_path.read_text())
+    del config["server_names"]
+    h.config_path.write_text(yaml.safe_dump(config))
+    rc, log = h.run_until_exit(write_config=False)
+    assert rc != 0, log
+    assert "server_names" in log, log
 
 
 def test_the_certificate_is_the_configured_one(admind, tls_material):
@@ -308,11 +347,12 @@ def test_a_client_that_stops_sending_is_disconnected(admind, tls_material):
     probes: dict[str, socket.socket] = {}
     probes["handshake"] = socket.create_connection((admind.host, admind.port), timeout=30)
 
+    host = admind.host.encode()
     probes["header"] = tls()
-    probes["header"].sendall(b"GET /v1/nope HTTP/1.1\r\nHost: admind\r\n")
+    probes["header"].sendall(b"GET /v1/nope HTTP/1.1\r\nHost: " + host + b"\r\n")
 
     probes["keep-alive"] = tls()
-    probes["keep-alive"].sendall(b"GET /v1/nope HTTP/1.1\r\nHost: admind\r\n\r\n")
+    probes["keep-alive"].sendall(b"GET /v1/nope HTTP/1.1\r\nHost: " + host + b"\r\n\r\n")
     assert _read_response(probes["keep-alive"])[0].startswith(b"HTTP/1.1 401")
 
     probes["body"] = tls()

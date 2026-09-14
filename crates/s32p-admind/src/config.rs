@@ -27,6 +27,12 @@ pub struct AdmindConfig {
     /// Required. There is no plaintext listener and no flag to ask for one.
     pub tls: TlsConfig,
 
+    /// The names clients reach this service by, `host` or `host:port`; a request
+    /// addressed to any other is refused (`crate::host_pin`, companion §8.1).
+    /// Required: it is what keeps a request signed for the proxy from being
+    /// replayed here.
+    pub server_names: Vec<String>,
+
     /// Defence in depth, and **not authentication**. Once the CLI runs on login
     /// nodes, "reachable from a login node" means "reachable by every user on
     /// the cluster", so per-user authentication is mandatory whatever this says
@@ -331,6 +337,8 @@ impl AdmindConfig {
     /// Checks that need no filesystem access, so they can be unit-tested and so
     /// a malformed config is refused before anything is opened.
     fn validate(&self) -> Result<()> {
+        crate::host_pin::ServerNames::new(&self.server_names)?;
+
         if self.openbao.address.trim().is_empty() {
             bail!("openbao.address must not be empty");
         }
@@ -446,6 +454,7 @@ bind: "127.0.0.1:8081"
 tls:
   cert: /etc/s32p/admind.crt
   key: /etc/s32p/admind.key
+server_names: [admind.example.org]
 openbao:
   address: https://openbao.example.org:8200
   role_id_file: /etc/s32p/admind.role-id
@@ -468,6 +477,24 @@ openbao:
             .replace("tls:\n  cert: /etc/s32p/admind.crt\n  key: /etc/s32p/admind.key\n", "");
         let err = AdmindConfig::from_yaml_str(&without).expect_err("tls is required");
         assert!(format!("{err:#}").contains("tls"), "the error should name the section: {err:#}");
+    }
+
+    #[test]
+    fn server_names_are_required_and_checked() {
+        let cfg = AdmindConfig::from_yaml_str(MINIMAL).expect("parse");
+        assert_eq!(cfg.server_names, ["admind.example.org"]);
+
+        let line = "server_names: [admind.example.org]\n";
+        for (replacement, named) in [
+            ("", "missing field `server_names`"),
+            ("server_names: []\n", "at least one"),
+            ("server_names: [\"https://admind.example.org\"]\n", "server_names entry"),
+        ] {
+            let yaml = MINIMAL.replace(line, replacement);
+            assert_ne!(yaml, MINIMAL, "the fixture must carry {line:?}");
+            let err = AdmindConfig::from_yaml_str(&yaml).expect_err(replacement);
+            assert!(format!("{err:#}").contains(named), "{replacement:?}: {err:#}");
+        }
     }
 
     #[test]

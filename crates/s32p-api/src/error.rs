@@ -81,6 +81,14 @@ pub enum ErrorCode {
     /// the next attempt down instead, since a refusal keyed on a username would
     /// let anyone lock its owner out (§8.5).
     TooManyAttempts,
+    /// The request was addressed to a host name the service is not configured
+    /// to answer to (`server_names`).
+    ///
+    /// Refused before authentication: a request signed for another listener —
+    /// the proxy's S3 one, which accepts the same credentials — must not be
+    /// replayable here (companion §8.1). For an honest client it means one fix,
+    /// the admin URL, which no other code would point at.
+    MisdirectedRequest,
 }
 
 impl ErrorCode {
@@ -99,6 +107,7 @@ impl ErrorCode {
         ErrorCode::Internal,
         ErrorCode::Overloaded,
         ErrorCode::TooManyAttempts,
+        ErrorCode::MisdirectedRequest,
     ];
 
     /// The wire form — the same string serde produces, and the key the SPA's
@@ -115,6 +124,7 @@ impl ErrorCode {
             ErrorCode::Internal => "internal",
             ErrorCode::Overloaded => "overloaded",
             ErrorCode::TooManyAttempts => "too_many_attempts",
+            ErrorCode::MisdirectedRequest => "misdirected_request",
         }
     }
 
@@ -136,6 +146,7 @@ impl ErrorCode {
             ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             ErrorCode::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
             ErrorCode::TooManyAttempts => StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::MisdirectedRequest => StatusCode::MISDIRECTED_REQUEST,
         }
     }
 }
@@ -252,10 +263,11 @@ mod tests {
                 | ErrorCode::NotEntitled
                 | ErrorCode::Internal
                 | ErrorCode::Overloaded
-                | ErrorCode::TooManyAttempts => {}
+                | ErrorCode::TooManyAttempts
+                | ErrorCode::MisdirectedRequest => {}
             }
         }
-        assert_eq!(ErrorCode::ALL.len(), 10, "a new variant belongs in ALL too");
+        assert_eq!(ErrorCode::ALL.len(), 11, "a new variant belongs in ALL too");
 
         // No duplicates, and no two variants sharing a wire form.
         let mut seen: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();

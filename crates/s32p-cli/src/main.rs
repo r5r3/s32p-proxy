@@ -327,6 +327,10 @@ fn explain(error: ClientError, call: Call) -> anyhow::Error {
             "too many login attempts from here; wait a minute and try again"
         }
         (ErrorCode::Internal, _) => "the service failed; its log has the details",
+        (ErrorCode::MisdirectedRequest, _) => {
+            "the service does not answer to the host name in the admin URL; use the name your \
+             site's client configuration gives"
+        }
         (
             ErrorCode::MalformedRequest | ErrorCode::UnsignedPayload | ErrorCode::BodyHashMismatch,
             _,
