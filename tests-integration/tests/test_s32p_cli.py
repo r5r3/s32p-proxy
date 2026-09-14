@@ -8,7 +8,9 @@ the service shows:
 * the site file and the flags that override it decide where `s32p` connects and
   which CA it trusts, and the service's certificate really is verified;
 * a refusal reaches the person as a sentence with the contract's code, exit 1,
-  and never with the secret in it.
+  and never with the secret in it;
+* `s32p login` keeps a private token that later commands sign with, for that
+  service only, and a login that has ended is explained and forgotten.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ import json
 import os
 import pwd
 import re
+import stat
 import subprocess
 import uuid
 from dataclasses import dataclass
@@ -35,6 +38,7 @@ pytestmark = pytest.mark.requires_openbao
 KEY = "S32PCLIUSER1"
 NOBODY_KEY = "S32PCLINOBODY1"
 SECRET = "s32p-cli-secret"  # a test fixture, not a real secret
+PASSWORD = "s32p-cli-password"  # the running user's, for the static login provider
 
 # An owner with no passwd entry: reported by uid, without a username.
 OTHER_UID = 525252
@@ -116,6 +120,17 @@ def world(openbao_server, tmp_path_factory, tls_material, tls_ca):
         owner_uid=OTHER_UID,
     ))
 
+    # The running user can log in too, through the static provider the suite's
+    # build carries.
+    users = session / "users.yaml"
+    users.write_text(yaml.safe_dump({"users": [{
+        "username": me.pw_name,
+        "password": PASSWORD,
+        "uid": me.pw_uid,
+        "groups": ["s3-users"],
+    }]}))
+    users.chmod(0o600)
+
     h = AdmindHarness(
         session_dir=session,
         cert=cert,
@@ -124,6 +139,7 @@ def world(openbao_server, tmp_path_factory, tls_material, tls_ca):
         openbao_prefix=prefix,
         role_id_file=creds / "admin-role-id",
         secret_id_file=creds / "admin-secret-id",
+        extra_config={"auth": {"required_group": "s3-users", "static_users": str(users)}},
     )
     site = session / "client.yaml"
     site.write_text(yaml.safe_dump({"admin_url": h.base_url, "ca_file": str(tls_ca)}))
@@ -134,16 +150,21 @@ def world(openbao_server, tmp_path_factory, tls_material, tls_ca):
         h.stop()
 
 
-def s32p(*args: str, stdin: str = SECRET + "\n") -> subprocess.CompletedProcess[str]:
-    """Run `s32p`. Its stdin is a pipe, not a terminal, so it reads the secret
-    from there — as a script would pipe one in."""
+def s32p(
+    *args: str, stdin: str = SECRET + "\n", home: Path | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run `s32p`. Its stdin is a pipe, not a terminal, so it reads a secret or a
+    password from there — as a script would pipe one in. `home` is where it keeps
+    its login."""
+    env = None if home is None else {**os.environ, "HOME": str(home)}
     return subprocess.run(
         [str(s32p_binary()), *args],
         input=stdin,
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=120,
         check=False,
+        env=env,
     )
 
 
@@ -233,6 +254,107 @@ def test_a_key_whose_account_does_not_exist_here_is_not_entitled(world):
         "s32p: the account this key belongs to does not exist on the service's host (not_entitled"
     ), run.stderr
     assert SECRET not in run.stderr
+
+
+def _login(world, home: Path, password: str = PASSWORD) -> subprocess.CompletedProcess[str]:
+    return s32p("--config", str(world.site), "login", stdin=password + "\n", home=home)
+
+
+def _token_file(home: Path) -> Path:
+    return home / ".s32p" / "token.json"
+
+
+def test_login_keeps_a_private_token_that_later_commands_sign_with(world, tls_material, tmp_path):
+    run = _login(world, tmp_path)
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.startswith(f"Logged in as {world.me.pw_name}."), run.stdout
+
+    token_file = _token_file(tmp_path)
+    assert stat.S_IMODE(token_file.stat().st_mode) == 0o600
+    assert stat.S_IMODE(token_file.parent.stat().st_mode) == 0o700
+    assert PASSWORD not in token_file.read_text(), "the password is never kept"
+
+    # Nothing on stdin: the token signs, and no secret is asked for.
+    listed = s32p("--config", str(world.site), "--json", "buckets", stdin="", home=tmp_path)
+    assert listed.returncode == 0, listed.stderr
+    cert, _ = tls_material
+    direct = send_signed(
+        world.harness, cert, "GET", "/v1/buckets", access_key=KEY, secret_key=SECRET
+    )
+    assert json.loads(listed.stdout) == direct.json(), "the same person, whichever credential"
+
+
+def test_logout_ends_the_token_on_the_service_and_here(world, tls_material, tmp_path):
+    assert _login(world, tmp_path).returncode == 0
+    token = json.loads(_token_file(tmp_path).read_text())
+
+    out = s32p("--config", str(world.site), "logout", stdin="", home=tmp_path)
+    assert (out.returncode, out.stdout) == (0, "logged out\n"), out.stderr
+    assert not _token_file(tmp_path).exists()
+
+    cert, _ = tls_material
+    r = send_signed(
+        world.harness,
+        cert,
+        "GET",
+        "/v1/buckets",
+        access_key=token["access_key"],
+        secret_key=token["secret_key"],
+    )
+    assert (r.status_code, r.json()) == (401, {"error": "invalid_credentials"})
+
+    after = s32p("--config", str(world.site), "buckets", stdin="", home=tmp_path)
+    assert after.returncode == 1 and "not logged in" in after.stderr, after.stderr
+
+
+def test_a_login_ended_elsewhere_is_explained_and_forgotten(world, tls_material, tmp_path):
+    assert _login(world, tmp_path).returncode == 0
+    token = json.loads(_token_file(tmp_path).read_text())
+    cert, _ = tls_material
+    ended = send_signed(
+        world.harness,
+        cert,
+        "POST",
+        "/v1/auth/logout",
+        access_key=token["access_key"],
+        secret_key=token["secret_key"],
+    )
+    assert ended.status_code == 204, ended.text
+
+    run = s32p("--config", str(world.site), "buckets", stdin="", home=tmp_path)
+    assert run.returncode == 1, run.stdout
+    assert run.stderr.startswith("s32p: your login has ended"), run.stderr
+    assert "(invalid_credentials)" in run.stderr, run.stderr
+    assert not _token_file(tmp_path).exists(), "a token that will never work again is removed"
+
+
+def test_a_wrong_password_keeps_nothing(world, tmp_path):
+    run = _login(world, tmp_path, password="not-the-password")
+    assert run.returncode == 1, run.stdout
+    assert run.stderr.startswith(
+        "s32p: the username or password is wrong (invalid_credentials"
+    ), run.stderr
+    assert "not-the-password" not in run.stderr
+    assert not _token_file(tmp_path).exists()
+
+
+def test_a_token_others_can_read_is_not_used(world, tmp_path):
+    assert _login(world, tmp_path).returncode == 0
+    _token_file(tmp_path).chmod(0o644)
+    run = s32p("--config", str(world.site), "buckets", stdin="", home=tmp_path)
+    assert run.returncode == 1, run.stdout
+    assert "open to other users" in run.stderr, run.stderr
+
+
+def test_a_token_is_sent_only_to_the_service_that_issued_it(world, tmp_path):
+    assert _login(world, tmp_path).returncode == 0
+    run = s32p(
+        "--config", str(world.site), "--admin-url", "https://127.0.0.1:1", "buckets",
+        stdin="", home=tmp_path,
+    )  # fmt: skip
+    assert run.returncode == 1, run.stdout
+    assert "run `s32p login` for this service" in run.stderr, run.stderr
+    assert "could not reach" not in run.stderr, "refused before anything was sent"
 
 
 def test_an_unusable_address_is_refused_before_the_secret_is_read(world):

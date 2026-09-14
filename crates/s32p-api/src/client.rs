@@ -20,7 +20,7 @@ use std::{
 use http::{Method, Request, StatusCode, Uri};
 use serde::de::DeserializeOwned;
 
-use crate::{ApiError, BucketsResponse, ConflictsResponse, paths};
+use crate::{ApiError, BucketsResponse, ConflictsResponse, LoginRequest, LoginResponse, paths};
 
 /// The region in the SigV4 scope. `admind` does not check it, but a scope needs
 /// one, and this is the value S3 signers default to.
@@ -28,7 +28,17 @@ const REGION: &str = "us-east-1";
 /// The SigV4 service `admind` requires: a client signs with an S3 credential.
 const SERVICE: &str = "s3";
 
-/// An S3 credential, which signs a request until login exists (companion §8.1).
+/// How long a login may take, where every other call has 30 seconds.
+///
+/// A login for a username with recent failures waits out its delay on the
+/// service before the password is checked — up to a minute, the ceiling on
+/// `admind`'s `auth.rate_limit.per_username.max_delay_s` — and the directory's
+/// check comes after that. A client that gave up sooner would turn a slowed
+/// login into a failed one.
+pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// An S3-shaped credential that signs a request (companion §8.1): a long-term
+/// key, or the portal token login returns.
 #[derive(Clone)]
 pub struct Credentials {
     access_key: String,
@@ -42,6 +52,12 @@ impl Credentials {
 
     pub fn access_key(&self) -> &str {
         &self.access_key
+    }
+}
+
+impl From<&LoginResponse> for Credentials {
+    fn from(token: &LoginResponse) -> Self {
+        Self::new(token.access_key.clone(), token.secret_key.clone())
     }
 }
 
@@ -161,16 +177,54 @@ impl Client {
         self.get(credentials, paths::CONFLICTS).await
     }
 
+    /// `POST /v1/auth/login`: a portal token, if the password is right.
+    ///
+    /// Unsigned: whoever logs in has no credential yet. Allowed
+    /// [`LOGIN_TIMEOUT`].
+    pub async fn login(&self, login: &LoginRequest) -> Result<LoginResponse, ClientError> {
+        let (status, body) = self.send(self.login_request(login)?).await?;
+        decode(status, &body)
+    }
+
+    /// `POST /v1/auth/logout`: end the portal token that signs the request.
+    pub async fn logout(&self, token: &Credentials) -> Result<(), ClientError> {
+        let request = self.signed(token, Method::POST, paths::LOGOUT, Vec::new())?;
+        let (status, body) = self.send(request).await?;
+        decode_no_content(status, &body)
+    }
+
     async fn get<T: DeserializeOwned>(
         &self,
         credentials: &Credentials,
         path: &str,
     ) -> Result<T, ClientError> {
         let request = self.signed(credentials, Method::GET, path, Vec::new())?;
+        let (status, body) = self.send(request).await?;
+        decode(status, &body)
+    }
+
+    async fn send(&self, request: reqwest::Request) -> Result<(StatusCode, Vec<u8>), ClientError> {
         let response = self.http.execute(request).await.map_err(ClientError::Transport)?;
         let status = response.status();
         let body = response.bytes().await.map_err(ClientError::Transport)?;
-        decode(status, &body)
+        Ok((status, body.to_vec()))
+    }
+
+    /// The login request: JSON, unsigned, with the longer timeout.
+    fn login_request(&self, login: &LoginRequest) -> Result<reqwest::Request, ClientError> {
+        // Neither error can carry the password: serialising two strings does not
+        // fail, and the builder's errors are about the URI and headers.
+        let body = serde_json::to_vec(login)
+            .map_err(|e| ClientError::InvalidConfig(format!("login request: {e}")))?;
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("{}{}", self.base, paths::LOGIN))
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .map_err(|e| ClientError::InvalidConfig(format!("login request: {e}")))?;
+        let mut request = reqwest::Request::try_from(request).map_err(ClientError::Transport)?;
+        *request.timeout_mut() = Some(LOGIN_TIMEOUT);
+        Ok(request)
     }
 
     /// A request for `path`, signed now with `credentials`.
@@ -231,20 +285,38 @@ fn decode<T: DeserializeOwned>(status: StatusCode, body: &[u8]) -> Result<T, Cli
             reason: format!("the body is not the contract's response: {e}"),
         });
     }
+    Err(refusal(status, body))
+}
+
+/// `204 No Content`, or the error the answer carries.
+fn decode_no_content(status: StatusCode, body: &[u8]) -> Result<(), ClientError> {
+    match status {
+        StatusCode::NO_CONTENT => Ok(()),
+        status if status.is_success() => Err(ClientError::UnexpectedResponse {
+            status,
+            reason: "expected no content".to_string(),
+        }),
+        status => Err(refusal(status, body)),
+    }
+}
+
+/// The error an unsuccessful answer carries: the contract's code when its status
+/// agrees, and otherwise the drift.
+fn refusal(status: StatusCode, body: &[u8]) -> ClientError {
     match serde_json::from_slice::<ApiError>(body) {
-        Ok(error) if error.http_status() == status => Err(ClientError::Api(error)),
-        Ok(error) => Err(ClientError::UnexpectedResponse {
+        Ok(error) if error.http_status() == status => ClientError::Api(error),
+        Ok(error) => ClientError::UnexpectedResponse {
             status,
             reason: format!(
                 "code {} arrived with this status, but the contract maps it to {}",
                 error.error,
                 error.http_status()
             ),
-        }),
-        Err(_) => Err(ClientError::UnexpectedResponse {
+        },
+        Err(_) => ClientError::UnexpectedResponse {
             status,
             reason: "the body is not the contract's error".to_string(),
-        }),
+        },
     }
 }
 
@@ -335,6 +407,59 @@ mod tests {
         let built =
             Client::new("https://admind.example", Trust::OnlyCa(b"not a certificate".to_vec()));
         assert!(matches!(built, Err(ClientError::InvalidConfig(_))));
+    }
+
+    #[test]
+    fn a_login_is_unsigned_json_with_the_longer_timeout() {
+        let client = Client::new("https://admind.example:8443", Trust::SystemRoots).unwrap();
+        let login = LoginRequest { username: "alice".into(), password: "pw".into() };
+        let request = client.login_request(&login).unwrap();
+
+        assert_eq!(request.method(), Method::POST);
+        assert_eq!(request.url().as_str(), "https://admind.example:8443/v1/auth/login");
+        assert!(
+            request.headers().get("authorization").is_none(),
+            "whoever logs in has nothing to sign with"
+        );
+        assert_eq!(request.headers()["content-type"], "application/json");
+        assert_eq!(request.timeout(), Some(&LOGIN_TIMEOUT));
+        let sent = request.body().and_then(|b| b.as_bytes()).expect("a buffered body");
+        assert_eq!(serde_json::from_slice::<LoginRequest>(sent).unwrap(), login);
+    }
+
+    #[test]
+    fn logout_answers_no_content_or_a_code() {
+        assert!(decode_no_content(StatusCode::NO_CONTENT, b"").is_ok());
+        assert!(matches!(
+            decode_no_content(StatusCode::OK, b"{}"),
+            Err(ClientError::UnexpectedResponse { .. })
+        ));
+        let gone =
+            decode_no_content(StatusCode::UNAUTHORIZED, br#"{"error":"invalid_credentials"}"#);
+        assert!(
+            matches!(
+                gone,
+                Err(ClientError::Api(ApiError { error: ErrorCode::InvalidCredentials, .. }))
+            ),
+            "{gone:?}"
+        );
+    }
+
+    #[test]
+    fn a_login_response_signs_as_its_token() {
+        let token = LoginResponse {
+            access_key:            "ASIATOKEN".into(),
+            secret_key:            "token-secret".into(),
+            username:              "alice".into(),
+            idle_timeout_secs:     3600,
+            expires_at_epoch_secs: 1,
+        };
+        let client = Client::new("https://admind.example", Trust::SystemRoots).unwrap();
+        let request = client
+            .signed(&Credentials::from(&token), Method::POST, paths::LOGOUT, Vec::new())
+            .unwrap();
+        let authorization = request.headers()["authorization"].to_str().unwrap();
+        assert!(authorization.contains("Credential=ASIATOKEN/"), "{authorization}");
     }
 
     #[test]

@@ -10,16 +10,19 @@ use std::{
     sync::Arc,
 };
 
-use s32p_api::{Client, ClientError, Credentials, ErrorCode, Trust};
+use s32p_api::{Client, ClientError, Credentials, ErrorCode, LoginRequest, Trust};
 use s32p_directory::{posix_users::username_for_uid, yaml::YamlDirectory};
 use tempfile::TempDir;
 
 use crate::{
     api::ApiState,
     auth::AuthState,
-    config::{PortalTokenConfig, TlsConfig},
+    config::{PortalTokenConfig, RateLimitConfig, TlsConfig},
+    login::LoginState,
+    ratelimit::RateLimits,
     server,
     source_filter::SourceFilter,
+    static_users::StaticUsers,
     tls,
     tokens::PortalTokens,
 };
@@ -127,9 +130,17 @@ fn directory() -> Arc<YamlDirectory> {
     Arc::new(YamlDirectory::from_str(&yaml).expect("test directory"))
 }
 
+/// The running user's password, for the static login provider.
+const PASSWORD: &str = "alice-password"; // a test fixture, not a real secret
+
 /// The service as `main` runs it, on an ephemeral port, until the test's runtime
 /// ends. Returns its base URL.
 async fn serve(pki: &Pki) -> String {
+    serve_with(pki, false).await
+}
+
+/// With `login`, the running user can also log in, with [`PASSWORD`].
+async fn serve_with(pki: &Pki, login: bool) -> String {
     crate::install_crypto_provider();
     let tls = tls::server_config(&TlsConfig { cert: pki.cert.clone(), key: pki.key.clone() })
         .expect("server TLS");
@@ -137,8 +148,23 @@ async fn serve(pki: &Pki) -> String {
     let base = format!("https://{}", listener.local_addr().unwrap());
     let directory = directory();
     let tokens = Arc::new(PortalTokens::new(&PortalTokenConfig::default()));
-    let app =
-        server::router(AuthState::new(directory.clone(), tokens), ApiState::new(directory), None);
+    let auth = AuthState::new(directory.clone(), tokens.clone());
+    let login = login.then(|| {
+        let uid = unsafe { libc::getuid() };
+        let name = username_for_uid(uid).unwrap().expect("own uid resolves");
+        let users = format!(
+            "users:\n  - username: {name}\n    password: {PASSWORD}\n    uid: {uid}\n    groups: [s3-users]\n"
+        );
+        LoginState {
+            provider:       Arc::new(StaticUsers::from_yaml_str(&users).expect("users")),
+            tokens:         tokens.clone(),
+            limits:         Arc::new(RateLimits::new(&RateLimitConfig::default())),
+            auth:           auth.clone(),
+            required_group: "s3-users".into(),
+            never_login:    Arc::from(Vec::new()),
+        }
+    });
+    let app = server::router(auth, ApiState::new(directory), login);
     tokio::spawn(server::serve(
         listener,
         tls,
@@ -175,6 +201,36 @@ async fn a_wrong_secret_comes_back_as_the_contracts_code() {
     let base = serve(&pki).await;
     let wrong = Credentials::new(ACCESS_KEY, "not-the-secret");
     let refused = client(&base, &pki.ca).buckets(&wrong).await;
+    assert!(
+        matches!(refused, Err(ClientError::Api(ref e)) if e.error == ErrorCode::InvalidCredentials),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_token_from_login_reads_buckets_until_logout() {
+    let Some(pki) = pki() else { return };
+    let base = serve_with(&pki, true).await;
+    let client = client(&base, &pki.ca);
+    let name = username_for_uid(unsafe { libc::getuid() }).unwrap().expect("own uid resolves");
+
+    let login = LoginRequest { username: name.clone(), password: PASSWORD.into() };
+    let token = client.login(&login).await.expect("POST /v1/auth/login");
+    assert_eq!(token.username, name);
+    let signed_by_token = Credentials::from(&token);
+    let buckets = client.buckets(&signed_by_token).await.expect("GET /v1/buckets with the token");
+    let ids: Vec<&str> = buckets.buckets.iter().map(|b| b.bucket_id.as_str()).collect();
+    assert_eq!(ids, ["mine"], "the token reads as the person it was issued to");
+
+    client.logout(&signed_by_token).await.expect("POST /v1/auth/logout");
+    let after = client.buckets(&signed_by_token).await;
+    assert!(
+        matches!(after, Err(ClientError::Api(ref e)) if e.error == ErrorCode::InvalidCredentials),
+        "{after:?}"
+    );
+
+    let wrong = LoginRequest { username: name, password: "not-the-password".into() };
+    let refused = client.login(&wrong).await;
     assert!(
         matches!(refused, Err(ClientError::Api(ref e)) if e.error == ErrorCode::InvalidCredentials),
         "{refused:?}"

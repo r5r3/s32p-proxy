@@ -3,9 +3,12 @@
 //! The JSON is the contract's wire form, unchanged, so a script depends on the
 //! API's stability rather than on this program's layout.
 
+use std::path::Path;
+
 use anyhow::Result;
 use s32p_api::{
-    AccessLevel, BucketsResponse, ConflictEntry, ConflictsResponse, NameSource, Principal, UserRef,
+    AccessLevel, BucketsResponse, ConflictEntry, ConflictsResponse, LoginResponse, NameSource,
+    Principal, UserRef,
 };
 use serde::Serialize;
 
@@ -45,6 +48,39 @@ pub fn conflicts(response: &ConflictsResponse) -> String {
         return "no name conflicts\n".to_string();
     }
     conflict_table(&response.conflicts)
+}
+
+/// What `s32p login` did: as whom, where the login is kept, and how long it
+/// lasts.
+pub fn logged_in(login: &LoginResponse, kept_in: &Path) -> String {
+    format!(
+        "Logged in as {}. The login is kept in {}; it ends after {} unused, and at {} at the \
+         latest.\n",
+        printable(&login.username),
+        kept_in.display(),
+        duration(login.idle_timeout_secs),
+        utc(login.expires_at_epoch_secs),
+    )
+}
+
+fn duration(secs: u64) -> String {
+    let (n, unit) = match secs {
+        s if s >= 3600 && s % 3600 == 0 => (s / 3600, "hour"),
+        s if s >= 60 && s % 60 == 0 => (s / 60, "minute"),
+        s => (s, "second"),
+    };
+    if n == 1 { format!("1 {unit}") } else { format!("{n} {unit}s") }
+}
+
+fn utc(epoch_secs: u64) -> String {
+    i64::try_from(epoch_secs)
+        .ok()
+        .and_then(|secs| time::OffsetDateTime::from_unix_timestamp(secs).ok())
+        .and_then(|t| {
+            t.format(time::macros::format_description!("[year]-[month]-[day] [hour]:[minute] UTC"))
+                .ok()
+        })
+        .unwrap_or_else(|| format!("{epoch_secs} seconds after the Unix epoch"))
 }
 
 fn conflict_table(conflicts: &[ConflictEntry]) -> String {
@@ -243,6 +279,33 @@ mod tests {
         let text = buckets(&response);
         assert!(!text.contains('\u{1b}') && !text.contains('\u{7}'), "{text:?}");
         assert!(text.contains("/srv/?]0;owned?"), "{text:?}");
+    }
+
+    #[test]
+    fn a_login_says_as_whom_where_and_until_when() {
+        let login = LoginResponse {
+            access_key:            "ASIAEXAMPLE".into(),
+            secret_key:            "token-secret".into(),
+            username:              "alice".into(),
+            idle_timeout_secs:     3600,
+            // 1971-01-01 12:00 UTC.
+            expires_at_epoch_secs: 365 * 86_400 + 12 * 3600,
+        };
+        let text = logged_in(&login, Path::new("/home/alice/.s32p/token.json"));
+        assert_eq!(
+            text,
+            "Logged in as alice. The login is kept in /home/alice/.s32p/token.json; it ends after \
+             1 hour unused, and at 1971-01-01 12:00 UTC at the latest.\n"
+        );
+        assert!(!text.contains("token-secret"));
+    }
+
+    #[test]
+    fn a_duration_is_said_in_its_largest_whole_unit() {
+        assert_eq!(duration(90), "90 seconds");
+        assert_eq!(duration(60), "1 minute");
+        assert_eq!(duration(600), "10 minutes");
+        assert_eq!(duration(7200), "2 hours");
     }
 
     #[test]

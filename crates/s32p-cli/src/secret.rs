@@ -1,9 +1,10 @@
-//! The secret key: typed at a prompt that does not echo, or read from stdin.
+//! A secret — a key's secret, or a password at login — typed at a prompt that
+//! does not echo, or read from stdin.
 //!
 //! Never a flag or an environment variable. A flag lands in shell history and in
 //! every user's `ps`; an environment variable is inherited by everything the
-//! shell starts. Nothing is stored, and 2b's `s32p login` replaces this for
-//! interactive use (companion §13, phase 2).
+//! shell starts. Nothing read here is stored: what `s32p login` keeps is the
+//! token the password bought ([`crate::session`]), never the password.
 
 use std::{
     io::{self, BufRead, Read, Write},
@@ -12,13 +13,13 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 
-/// Read the secret for `access_key`: at a prompt when stdin is a terminal,
-/// otherwise from stdin — a pipe, a file, a here-string.
-pub fn read(access_key: &str) -> Result<String> {
+/// Read a secret: after `prompt` when stdin is a terminal, otherwise from stdin —
+/// a pipe, a file, a here-string.
+pub fn read(prompt: &str) -> Result<String> {
     let stdin = io::stdin();
     let mut text = String::new();
     if unsafe { libc::isatty(libc::STDIN_FILENO) } == 1 {
-        eprint!("Secret for {access_key}: ");
+        eprint!("{prompt}");
         let _ = io::stderr().flush();
         let _echo = EchoOff::on(libc::STDIN_FILENO).context("turn terminal echo off")?;
         stdin.lock().read_line(&mut text).context("read the secret")?;
