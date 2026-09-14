@@ -10,6 +10,7 @@ mod auth;
 mod config;
 mod login;
 mod provider;
+mod ratelimit;
 mod server;
 mod source_filter;
 #[cfg(any(test, feature = "static-auth"))]
@@ -134,6 +135,7 @@ fn main() -> Result<()> {
             let login = login_provider.map(|(provider, required_group)| login::LoginState {
                 provider,
                 tokens: portal_tokens,
+                limits: Arc::new(ratelimit::RateLimits::new(&cfg.auth.rate_limit)),
                 auth: auth_state.clone(),
                 required_group,
                 never_login: Arc::from(cfg.auth.never_login.clone()),

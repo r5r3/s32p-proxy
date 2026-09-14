@@ -133,6 +133,9 @@ fn explain(error: ClientError) -> anyhow::Error {
         }
         ErrorCode::NotFound => "the service has no such endpoint; it may be older than this s32p",
         ErrorCode::Overloaded => "the service is busy; try again shortly",
+        ErrorCode::TooManyAttempts => {
+            "too many login attempts from here; wait a minute and try again"
+        }
         ErrorCode::Internal => "the service failed; its log has the details",
         ErrorCode::MalformedRequest | ErrorCode::UnsignedPayload | ErrorCode::BodyHashMismatch => {
             "the service refused the request as malformed, which is a bug in s32p"

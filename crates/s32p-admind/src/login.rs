@@ -10,7 +10,8 @@
 //! 1. a signature that is present must verify — a bad one is `401`, never a
 //!    fall-through to the unsigned path;
 //! 2. the signer is never compared with the username and authorises nothing: it
-//!    is recorded in the audit event as the relaying agent, and that is all;
+//!    is recorded in the audit event as the relaying agent, and it names the
+//!    allowance the request is counted against ([`crate::ratelimit`]);
 //! 3. a signed request's body must be the one it signed, as on every route.
 //!
 //! A query string is refused outright, so that a presigned-URL signature cannot
@@ -19,26 +20,30 @@
 //! Then, cheapest first, and the password reaches the provider only if nothing
 //! else refuses it:
 //!
-//! 1. an empty or whitespace-only password is refused. Most directories bind
-//!    anonymously on an empty password; this line is what stands between that
-//!    and a token;
+//! 1. a source past its ceiling is `429 too_many_attempts`, with `Retry-After`;
 //! 2. a username outside the access-key charset is refused: usernames name keys
 //!    later, and one must never reach a DN or a search filter in a form that
 //!    could change its meaning;
-//! 3. `root`, and every account in `auth.never_login`, is refused — compared
+//! 3. the username's delay is waited out, if its recent logins failed. Every
+//!    attempt naming it waits alike, whatever it is refused for next;
+//! 4. an empty or whitespace-only password is refused. Most directories bind
+//!    anonymously on an empty password; this line is what stands between that
+//!    and a token;
+//! 5. `root`, and every account in `auth.never_login`, is refused — compared
 //!    case-insensitively, since a directory may accept `Root`. **Before the
 //!    provider**, so that such an account's password is never tried here, and a
 //!    directory's lockout policy cannot be tripped for it through this endpoint;
-//! 4. the provider checks the password;
-//! 5. the canonical username is checked against the same list, and uid 0
+//! 6. the provider checks the password;
+//! 7. the canonical username is checked against the same list, and uid 0
 //!    refused, whatever was typed;
-//! 6. a user outside `required_group` is `403 not_entitled`. Safe to tell apart:
+//! 8. a user outside `required_group` is `403 not_entitled`. Safe to tell apart:
 //!    only someone holding the password gets this far;
-//! 7. a token is issued; a full store is `503 overloaded`.
+//! 9. a token is issued; a full store is `503 overloaded`.
 //!
-//! Every refusal before step 6 is the same `401 invalid_credentials`. A wrong
-//! password and an unknown user take the same steps in the provider; steps 1 to
-//! 3 take fewer, which tells a caller only that no password was tried.
+//! Every refusal from step 2 to step 7 is the same `401 invalid_credentials`,
+//! and those from step 4 on count as the username's failures. A wrong password
+//! and an unknown user take the same steps in the provider; steps 4 and 5 take
+//! fewer, which tells a caller only that no password was tried.
 //!
 //! # Logout
 //!
@@ -53,13 +58,13 @@
 //! One event per login and per logout, successful or not, at `info` under the
 //! `audit` target (companion §8.3): action, outcome, status, the reason for a
 //! refusal, the username as typed — quoted, since it is the caller's text — and
-//! the canonical one, the uid and token once known, the relaying agent, and the
-//! peer address. Never the password.
+//! the canonical one, the uid and token once known, how long a delay held the
+//! login, the relaying agent, and the peer address. Never the password.
 
 use std::{
     net::SocketAddr,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -68,13 +73,17 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use http::{StatusCode, header::AUTHORIZATION};
+use http::{
+    HeaderValue, StatusCode,
+    header::{AUTHORIZATION, RETRY_AFTER},
+};
 use s32p_api::{ErrorCode, LoginRequest, LoginResponse, paths};
 use s32p_directory::directory::layout::validate_access_key;
 
 use crate::{
     auth::{self, AuthState, Authenticated},
-    provider::AuthProvider,
+    provider::{AuthProvider, Person},
+    ratelimit::{RateLimits, SourceKey, TooManyWaiting},
     server::PeerAddr,
     tokens::PortalTokens,
 };
@@ -86,6 +95,7 @@ const ALWAYS_BARRED: &str = "root";
 pub struct LoginState {
     pub provider:       Arc<dyn AuthProvider>,
     pub tokens:         Arc<PortalTokens>,
+    pub limits:         Arc<RateLimits>,
     /// Verifies a relaying agent's signature, when a login carries one.
     pub auth:           AuthState,
     pub required_group: String,
@@ -123,67 +133,78 @@ async fn not_found() -> Response {
 
 async fn login(State(state): State<LoginState>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
-    let mut event = Event::new("login", parts.extensions.get::<PeerAddr>().map(|p| p.0));
+    let peer = parts.extensions.get::<PeerAddr>().map(|p| p.0);
+    let peer_source = SourceKey::peer(peer.map(|p| p.ip()));
+    let mut event = Event::new("login", peer);
 
     if parts.uri.query().is_some() {
         return event.refuse(ErrorCode::MalformedRequest, "query string");
     }
-    let body = if parts.headers.contains_key(AUTHORIZATION) {
+    let (agent, body) = if parts.headers.contains_key(AUTHORIZATION) {
         match auth::verify(&state.auth, &parts, body).await {
-            Ok((agent, body)) => {
-                event.agent = Some(agent.access_key);
-                body
+            Ok((agent, body)) => (Some(agent), body),
+            Err(refused) => {
+                // Not free: a caller forging signatures spends its address's
+                // allowance like any other attempt.
+                let _ = state.limits.admit(&peer_source);
+                return event.refused_by(refused, "relaying agent's signature");
             }
-            Err(refused) => return event.refused_by(refused, "relaying agent's signature"),
         }
     } else {
         match auth::read_body(body, None).await {
-            Ok(body) => body,
+            Ok(body) => (None, body),
             Err(refused) => return event.refused_by(refused, "body unreadable"),
         }
     };
+    event.agent = agent.as_ref().map(|a| a.access_key.clone());
+
+    // 1. The source's ceiling.
+    let source = agent.as_ref().map_or(peer_source, |a| SourceKey::Agent(a.uid));
+    if let Err(retry) = state.limits.admit(&source) {
+        let mut refused = event.refuse(ErrorCode::TooManyAttempts, "source over its ceiling");
+        refused
+            .headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from(retry_after_secs(retry)));
+        return refused;
+    }
+
     let Ok(LoginRequest { username, password }) = serde_json::from_slice(&body) else {
         return event.refuse(ErrorCode::MalformedRequest, "not a login request");
     };
     event.typed = Some(username.clone());
 
-    // 1–3: refused before any password is tried.
-    if password.trim().is_empty() {
-        return event.refuse(ErrorCode::InvalidCredentials, "empty password");
-    }
+    // 2. A name that can be one.
     if validate_access_key(&username).is_err() {
         return event.refuse(ErrorCode::InvalidCredentials, "username outside the charset");
     }
-    if state.barred(&username) {
-        return event.refuse(ErrorCode::InvalidCredentials, "never_login");
+
+    // 3. The username's delay.
+    match state.limits.wait_turn(&username).await {
+        Ok(waited) => event.waited = Some(waited),
+        Err(TooManyWaiting) => {
+            return event.refuse(ErrorCode::Overloaded, "too many logins waiting");
+        }
     }
 
-    // 4. The password.
-    let person = match state.provider.authenticate(&username, &password).await {
-        Ok(Some(person)) => person,
-        Ok(None) => return event.refuse(ErrorCode::InvalidCredentials, "not authenticated"),
-        Err(e) => {
-            tracing::warn!(
-                provider = state.provider.name(),
-                error = %format!("{e:#}"),
-                "the login provider could not answer"
-            );
-            return event.refuse(ErrorCode::Internal, "provider failed");
+    // 4–8.
+    let person = match check(&state, &username, &password, &mut event).await {
+        Ok(person) => {
+            state.limits.succeeded(&username);
+            person
+        }
+        Err((code, reason)) => {
+            match code {
+                ErrorCode::InvalidCredentials => state.limits.failed(&username),
+                // The password was right.
+                ErrorCode::NotEntitled => state.limits.succeeded(&username),
+                _ => {}
+            }
+            return event.refuse(code, reason);
         }
     };
     drop(password);
-    event.username = Some(person.username.clone());
-    event.uid = Some(person.uid);
 
-    // 5–6. Who that turned out to be.
-    if person.uid == 0 || state.barred(&person.username) {
-        return event.refuse(ErrorCode::InvalidCredentials, "never_login");
-    }
-    if !person.groups.contains(&state.required_group) {
-        return event.refuse(ErrorCode::NotEntitled, "required_group");
-    }
-
-    // 7. The token.
+    // 9. The token.
     let Ok(token) = state.tokens.issue(person.uid, &person.username) else {
         return event.refuse(ErrorCode::Overloaded, "portal token store full");
     };
@@ -197,6 +218,44 @@ async fn login(State(state): State<LoginState>, request: Request) -> Response {
         expires_at_epoch_secs: epoch_secs(token.ends_at),
     })
     .into_response()
+}
+
+/// Steps 4 to 8: whether `password` makes `username` someone who may log in.
+async fn check(
+    state: &LoginState,
+    username: &str,
+    password: &str,
+    event: &mut Event,
+) -> Result<Person, (ErrorCode, &'static str)> {
+    if password.trim().is_empty() {
+        return Err((ErrorCode::InvalidCredentials, "empty password"));
+    }
+    if state.barred(username) {
+        return Err((ErrorCode::InvalidCredentials, "never_login"));
+    }
+
+    let person = match state.provider.authenticate(username, password).await {
+        Ok(Some(person)) => person,
+        Ok(None) => return Err((ErrorCode::InvalidCredentials, "not authenticated")),
+        Err(e) => {
+            tracing::warn!(
+                provider = state.provider.name(),
+                error = %format!("{e:#}"),
+                "the login provider could not answer"
+            );
+            return Err((ErrorCode::Internal, "provider failed"));
+        }
+    };
+    event.username = Some(person.username.clone());
+    event.uid = Some(person.uid);
+
+    if person.uid == 0 || state.barred(&person.username) {
+        return Err((ErrorCode::InvalidCredentials, "never_login"));
+    }
+    if !person.groups.contains(&state.required_group) {
+        return Err((ErrorCode::NotEntitled, "required_group"));
+    }
+    Ok(person)
 }
 
 async fn logout(
@@ -222,6 +281,12 @@ fn epoch_secs(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// Whole seconds, rounded up: a client that retries after exactly this long
+/// finds an allowance there.
+fn retry_after_secs(retry: Duration) -> u64 {
+    retry.as_secs() + u64::from(retry.subsec_nanos() > 0)
+}
+
 /// One audit event, filled in as the request reveals who is asking.
 struct Event {
     action:   &'static str,
@@ -231,11 +296,21 @@ struct Event {
     username: Option<String>,
     uid:      Option<u32>,
     token:    Option<String>,
+    waited:   Option<Duration>,
 }
 
 impl Event {
     fn new(action: &'static str, peer: Option<SocketAddr>) -> Self {
-        Self { action, peer, agent: None, typed: None, username: None, uid: None, token: None }
+        Self {
+            action,
+            peer,
+            agent: None,
+            typed: None,
+            username: None,
+            uid: None,
+            token: None,
+            waited: None,
+        }
     }
 
     fn refuse(&self, code: ErrorCode, reason: &str) -> Response {
@@ -265,6 +340,7 @@ impl Event {
             username = %shown(self.username.clone()),
             uid = %shown(self.uid.map(|u| u.to_string())),
             token = %shown(self.token.clone()),
+            waited_ms = %shown(self.waited.map(|w| w.as_millis().to_string())),
             agent = %shown(self.agent.clone()),
             peer = %shown(self.peer.map(|p| p.to_string())),
             "{}",
@@ -278,12 +354,16 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use axum::body::Body;
+    use tokio::time::Instant;
     use tower::ServiceExt;
 
     use super::*;
-    use crate::{api::ApiState, config::PortalTokenConfig, provider::Person};
+    use crate::{
+        api::ApiState,
+        config::{PortalTokenConfig, RateLimitConfig, SourceLimit},
+    };
 
-    /// A long-term key in the test directory.
+    /// A long-term key in the test directory, of uid 4242 — alice's uid.
     const KEY: &str = "KNOWNKEY";
     const KEY_SECRET: &str = "known-secret"; // a test fixture, not a real secret
 
@@ -328,22 +408,31 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct Setup {
+        provider: Table,
+        tokens:   PortalTokenConfig,
+        limits:   RateLimitConfig,
+        no_login: bool,
+    }
+
     struct Service {
         router:   Router,
         tokens:   Arc<PortalTokens>,
         provider: Arc<Table>,
     }
 
-    fn service_with(provider: Table, cfg: PortalTokenConfig, login: bool) -> Service {
+    fn service_with(setup: Setup) -> Service {
         let yaml = "version: 1\nusers:\n  - access_key: KNOWNKEY\n    secret_key: known-secret\n    \
                     username: someone\n    uid: 4242\n    gid: 4242\nbuckets: []\n";
         let dir = Arc::new(s32p_directory::yaml::YamlDirectory::from_str(yaml).unwrap());
-        let tokens = Arc::new(PortalTokens::new(&cfg));
-        let provider = Arc::new(provider);
+        let tokens = Arc::new(PortalTokens::new(&setup.tokens));
+        let provider = Arc::new(setup.provider);
         let auth = AuthState::new(dir.clone(), tokens.clone());
-        let login = login.then(|| LoginState {
+        let login = (!setup.no_login).then(|| LoginState {
             provider:       provider.clone(),
             tokens:         tokens.clone(),
+            limits:         Arc::new(RateLimits::new(&setup.limits)),
             auth:           auth.clone(),
             required_group: "s3-users".into(),
             never_login:    Arc::from(vec!["storage-admin".to_string()]),
@@ -353,7 +442,11 @@ mod tests {
     }
 
     fn service() -> Service {
-        service_with(Table::default(), PortalTokenConfig::default(), true)
+        service_with(Setup::default())
+    }
+
+    fn per_minute(per_minute: u32) -> RateLimitConfig {
+        RateLimitConfig { per_source: SourceLimit { per_minute }, ..RateLimitConfig::default() }
     }
 
     fn body(username: &str, password: &str) -> String {
@@ -378,10 +471,18 @@ mod tests {
         Request::from_parts(parts, Body::from(body))
     }
 
+    async fn respond(router: &Router, request: Request<Body>) -> Response {
+        router.clone().oneshot(request).await.expect("the router is infallible")
+    }
+
     async fn call(router: &Router, request: Request<Body>) -> (StatusCode, Vec<u8>) {
-        let response = router.clone().oneshot(request).await.expect("the router is infallible");
+        let response = respond(router, request).await;
         let status = response.status();
         (status, axum::body::to_bytes(response.into_body(), 1 << 16).await.unwrap().to_vec())
+    }
+
+    async fn attempt(service: &Service, username: &str, password: &str) -> (StatusCode, Vec<u8>) {
+        call(&service.router, unsigned(paths::LOGIN, body(username, password))).await
     }
 
     fn code(c: ErrorCode) -> Vec<u8> {
@@ -389,8 +490,7 @@ mod tests {
     }
 
     async fn log_in(service: &Service, username: &str) -> LoginResponse {
-        let request = unsigned(paths::LOGIN, body(username, "right"));
-        let (status, body) = call(&service.router, request).await;
+        let (status, body) = attempt(service, username, "right").await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         serde_json::from_slice(&body).unwrap()
     }
@@ -406,7 +506,10 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    // Every test runs on a paused clock, so that a delay a test causes costs no
+    // time; the ones about delays measure them on it.
+
+    #[tokio::test(start_paused = true)]
     async fn the_right_password_gets_a_portal_token_that_authenticates() {
         let service = service();
         let before = SystemTime::now();
@@ -420,7 +523,7 @@ mod tests {
         assert!(authenticates(&service, &token).await);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_wrong_password_an_unknown_user_and_a_barred_account_are_refused_alike() {
         let service = service();
         for (username, password) in [
@@ -431,17 +534,15 @@ mod tests {
             ("admin-alias", "right"),
             ("toor", "right"),
         ] {
-            let answer =
-                call(&service.router, unsigned(paths::LOGIN, body(username, password))).await;
             assert_eq!(
-                answer,
+                attempt(&service, username, password).await,
                 (StatusCode::UNAUTHORIZED, code(ErrorCode::InvalidCredentials)),
                 "{username}"
             );
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn no_password_is_tried_for_a_blank_password_a_bad_username_or_a_barred_account() {
         let service = service();
         for (username, password) in [
@@ -459,42 +560,40 @@ mod tests {
             // useless.
             ("Storage-Admin", "right"),
         ] {
-            let answer =
-                call(&service.router, unsigned(paths::LOGIN, body(username, password))).await;
+            let answer = attempt(&service, username, password).await;
             assert_eq!(answer.0, StatusCode::UNAUTHORIZED, "{username:?} {password:?}");
         }
         assert_eq!(service.provider.calls.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn outside_the_required_group_is_not_entitled() {
         let service = service();
-        let answer = call(&service.router, unsigned(paths::LOGIN, body("bob", "right"))).await;
+        let answer = attempt(&service, "bob", "right").await;
         assert_eq!(answer, (StatusCode::FORBIDDEN, code(ErrorCode::NotEntitled)));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_provider_that_cannot_answer_is_internal_not_a_wrong_password() {
-        let service = service_with(
-            Table { down: true, ..Table::default() },
-            PortalTokenConfig::default(),
-            true,
-        );
-        let answer = call(&service.router, unsigned(paths::LOGIN, body("alice", "right"))).await;
+        let service = service_with(Setup {
+            provider: Table { down: true, ..Table::default() },
+            ..Setup::default()
+        });
+        let answer = attempt(&service, "alice", "right").await;
         assert_eq!(answer, (StatusCode::INTERNAL_SERVER_ERROR, code(ErrorCode::Internal)));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_full_token_store_is_overloaded() {
-        let cfg =
+        let tokens =
             PortalTokenConfig { max_active: 1, max_per_uid: 1, ..PortalTokenConfig::default() };
-        let service = service_with(Table::default(), cfg, true);
+        let service = service_with(Setup { tokens, ..Setup::default() });
         log_in(&service, "alice").await;
-        let answer = call(&service.router, unsigned(paths::LOGIN, body("dave", "right"))).await;
+        let answer = attempt(&service, "dave", "right").await;
         assert_eq!(answer, (StatusCode::SERVICE_UNAVAILABLE, code(ErrorCode::Overloaded)));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn anything_but_a_login_request_is_malformed() {
         let service = service();
         let with_query = Request::builder()
@@ -520,7 +619,7 @@ mod tests {
         assert_eq!(service.provider.calls.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_signature_that_is_present_must_verify_even_with_the_right_password() {
         let service = service();
         let login = body("alice", "right");
@@ -530,7 +629,7 @@ mod tests {
         assert_eq!(service.provider.calls.load(Ordering::SeqCst), 0, "no password was tried");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_login_relayed_under_a_valid_signature_is_served() {
         let service = service();
         let login = body("alice", "right");
@@ -541,7 +640,94 @@ mod tests {
         assert_eq!(token.username, "alice", "the signer is not who logs in");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn a_source_past_its_ceiling_is_refused_and_told_when_to_retry() {
+        let service = service_with(Setup { limits: per_minute(2), ..Setup::default() });
+        for _ in 0..2 {
+            assert_eq!(attempt(&service, "bob", "right").await.0, StatusCode::FORBIDDEN);
+        }
+        let response =
+            respond(&service.router, unsigned(paths::LOGIN, body("alice", "right"))).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[RETRY_AFTER], "30", "one request every 30 seconds refills");
+        let answer = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(answer.to_vec(), code(ErrorCode::TooManyAttempts));
+        assert_eq!(service.provider.calls.load(Ordering::SeqCst), 2, "no password was tried");
+
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert_eq!(attempt(&service, "alice", "right").await.0, StatusCode::OK);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_relayed_login_counts_against_its_signers_uid() {
+        let service = service_with(Setup { limits: per_minute(1), ..Setup::default() });
+        let token = log_in(&service, "alice").await;
+        assert_eq!(attempt(&service, "alice", "right").await.0, StatusCode::TOO_MANY_REQUESTS);
+
+        let login = body("alice", "right");
+        let by_key = signed("POST", paths::LOGIN, login.as_bytes(), KEY, KEY_SECRET);
+        assert_eq!(call(&service.router, by_key).await.0, StatusCode::OK, "its own allowance");
+
+        // Alice's token is uid 4242 too: a fresh credential is not a fresh
+        // allowance.
+        let by_token =
+            signed("POST", paths::LOGIN, login.as_bytes(), &token.access_key, &token.secret_key);
+        assert_eq!(call(&service.router, by_token).await.0, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_login_under_a_bad_signature_still_spends_the_allowance() {
+        let service = service_with(Setup { limits: per_minute(1), ..Setup::default() });
+        let login = body("alice", "right");
+        let forged = signed("POST", paths::LOGIN, login.as_bytes(), KEY, "not-the-secret");
+        assert_eq!(call(&service.router, forged).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            attempt(&service, "alice", "right").await.0,
+            StatusCode::TOO_MANY_REQUESTS,
+            "forging signatures is not a free way to try"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_right_password_outside_the_group_is_not_slowed_down() {
+        let service = service();
+        for _ in 0..3 {
+            assert_eq!(attempt(&service, "bob", "right").await.0, StatusCode::FORBIDDEN);
+        }
+        let started = Instant::now();
+        assert_eq!(attempt(&service, "bob", "right").await.0, StatusCode::FORBIDDEN);
+        assert_eq!(started.elapsed(), Duration::ZERO, "a right password is not a failure");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failures_slow_the_next_attempt_and_never_refuse_it() {
+        let service = service();
+        for _ in 0..3 {
+            assert_eq!(attempt(&service, "alice", "wrong").await.0, StatusCode::UNAUTHORIZED);
+        }
+        let started = Instant::now();
+        assert_eq!(attempt(&service, "alice", "right").await.0, StatusCode::OK);
+        assert_eq!(started.elapsed(), Duration::from_secs(2), "500 ms, doubled twice");
+
+        let started = Instant::now();
+        assert_eq!(attempt(&service, "alice", "wrong").await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(started.elapsed(), Duration::ZERO, "the success cleared the delay");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_refusal_for_a_slowed_username_waits_alike() {
+        let service = service();
+        for _ in 0..2 {
+            let answer = attempt(&service, "Storage-Admin", "right").await;
+            assert_eq!(answer.0, StatusCode::UNAUTHORIZED);
+        }
+        let started = Instant::now();
+        assert_eq!(attempt(&service, "storage-admin", "").await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(started.elapsed(), Duration::from_secs(1), "barred, blank, or wrong: all wait");
+        assert_eq!(service.provider.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn logout_revokes_exactly_the_token_that_signed_it() {
         let service = service();
         let first = log_in(&service, "alice").await;
@@ -558,7 +744,7 @@ mod tests {
         assert_eq!(answer, (StatusCode::UNAUTHORIZED, code(ErrorCode::InvalidCredentials)));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn logout_signed_with_a_long_term_key_ends_nothing() {
         let service = service();
         let token = log_in(&service, "alice").await;
@@ -568,15 +754,15 @@ mod tests {
         assert!(authenticates(&service, &token).await, "the same uid's portal session stands");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn without_a_provider_login_is_not_served() {
-        let service = service_with(Table::default(), PortalTokenConfig::default(), false);
-        let answer = call(&service.router, unsigned(paths::LOGIN, body("alice", "right"))).await;
+        let service = service_with(Setup { no_login: true, ..Setup::default() });
+        let answer = attempt(&service, "alice", "right").await;
         assert_eq!(answer, (StatusCode::UNAUTHORIZED, code(ErrorCode::InvalidCredentials)));
         assert_eq!(service.provider.calls.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn another_method_answers_the_error_contract() {
         let service = service();
         let get = |path: &str| Request::builder().uri(path).body(Body::empty()).unwrap();
@@ -585,5 +771,12 @@ mod tests {
         // Logout is behind authentication: unsigned, it says only that.
         let answer = call(&service.router, get(paths::LOGOUT)).await;
         assert_eq!(answer, (StatusCode::UNAUTHORIZED, code(ErrorCode::InvalidCredentials)));
+    }
+
+    #[test]
+    fn retry_after_rounds_up_to_whole_seconds() {
+        assert_eq!(retry_after_secs(Duration::from_millis(1)), 1);
+        assert_eq!(retry_after_secs(Duration::from_secs(30)), 30);
+        assert_eq!(retry_after_secs(Duration::from_millis(30_001)), 31);
     }
 }

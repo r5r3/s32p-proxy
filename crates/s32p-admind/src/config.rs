@@ -39,8 +39,8 @@ pub struct AdmindConfig {
     /// the read-only one, and neither holds both (companion §10.8).
     pub openbao: OpenBaoConfig,
 
-    /// Logging in, and the credentials it issues (companion §8.5, §10.3). The
-    /// rate limits are still to come.
+    /// Logging in, its rate limits, and the credentials it issues (companion
+    /// §8.3, §8.5, §10.3).
     #[serde(default)]
     pub auth: AuthConfig,
 }
@@ -84,6 +84,9 @@ pub struct AuthConfig {
     #[serde(default)]
     pub portal_tokens: PortalTokenConfig,
 
+    #[serde(default)]
+    pub rate_limit: RateLimitConfig,
+
     /// The group a user must be in to log in, checked once the password is
     /// (companion §8.5): login is gated, not only key creation. Required whenever
     /// a login provider is configured.
@@ -115,6 +118,54 @@ impl AuthConfig {
         {
             false
         }
+    }
+}
+
+/// The ceiling on `auth.rate_limit.per_username.max_delay_s`. A delayed login
+/// holds its connection for the delay, and a client's timeout has to outlast it.
+const MAX_LOGIN_DELAY_SECS: u64 = 60;
+
+/// The ceiling on `auth.rate_limit.per_source.per_minute`: a hundred a second,
+/// past which the limit protects nothing.
+const MAX_LOGINS_PER_MINUTE: u32 = 6000;
+
+/// Login's rate limits (companion §8.3, §8.5; `crate::ratelimit`). Every key is
+/// optional; an absent one takes the value §11 documents.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RateLimitConfig {
+    pub per_username: UsernameLimit,
+    pub per_source:   SourceLimit,
+}
+
+/// A delay that doubles with each failed login for a username — never a
+/// refusal.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct UsernameLimit {
+    /// The wait after one failure.
+    pub base_delay_ms: u64,
+    /// The longest wait, however many failures.
+    pub max_delay_s:   u64,
+}
+
+impl Default for UsernameLimit {
+    fn default() -> Self {
+        Self { base_delay_ms: 500, max_delay_s: 30 }
+    }
+}
+
+/// A ceiling on login requests from one source, past which they are refused
+/// with `too_many_attempts`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SourceLimit {
+    pub per_minute: u32,
+}
+
+impl Default for SourceLimit {
+    fn default() -> Self {
+        Self { per_minute: 60 }
     }
 }
 
@@ -209,6 +260,27 @@ impl AdmindConfig {
                 "auth.portal_tokens.max_per_uid ({}) must not exceed max_active ({})",
                 tokens.max_per_uid,
                 tokens.max_active
+            );
+        }
+
+        let per_username = &self.auth.rate_limit.per_username;
+        if per_username.base_delay_ms == 0 {
+            bail!("auth.rate_limit.per_username.base_delay_ms must be at least 1");
+        }
+        if !(1..=MAX_LOGIN_DELAY_SECS).contains(&per_username.max_delay_s) {
+            bail!(
+                "auth.rate_limit.per_username.max_delay_s must be between 1 and \
+                 {MAX_LOGIN_DELAY_SECS}"
+            );
+        }
+        if per_username.base_delay_ms > per_username.max_delay_s * 1000 {
+            bail!("auth.rate_limit.per_username.base_delay_ms must not exceed max_delay_s");
+        }
+        let per_minute = self.auth.rate_limit.per_source.per_minute;
+        if !(1..=MAX_LOGINS_PER_MINUTE).contains(&per_minute) {
+            bail!(
+                "auth.rate_limit.per_source.per_minute must be between 1 and \
+                 {MAX_LOGINS_PER_MINUTE}"
             );
         }
 
@@ -310,7 +382,8 @@ openbao:
         // and a setting from a later version both land here.
         for extra in [
             "requred_group: s3-users\n",
-            "auth:\n  rate_limit:\n    per_source: { per_minute: 60 }\n",
+            "credentials:\n  max_keys_per_user: 5\n",
+            "auth:\n  rate_limit:\n    per_source: { per_hour: 60 }\n",
             "sharing:\n  deny_groups: [users]\n",
             "auth:\n  portal_tokens:\n    idle_sec: 60\n",
         ] {
@@ -378,6 +451,49 @@ openbao:
             ))
             .expect_err(&format!("must refuse {limits:?}"));
             assert!(format!("{err:#}").contains(named), "{limits:?}: {err:#}");
+        }
+    }
+
+    #[test]
+    fn rate_limits_default_to_the_documented_values_and_are_read() {
+        let cfg = AdmindConfig::from_yaml_str(MINIMAL).expect("parse");
+        assert_eq!(
+            cfg.auth.rate_limit,
+            RateLimitConfig {
+                per_username: UsernameLimit { base_delay_ms: 500, max_delay_s: 30 },
+                per_source:   SourceLimit { per_minute: 60 },
+            }
+        );
+
+        let cfg = AdmindConfig::from_yaml_str(&format!(
+            "{MINIMAL}auth:\n  rate_limit:\n    per_username: {{ max_delay_s: 10 }}\n"
+        ))
+        .expect("parse");
+        assert_eq!(
+            cfg.auth.rate_limit.per_username,
+            UsernameLimit { base_delay_ms: 500, max_delay_s: 10 }
+        );
+        assert_eq!(cfg.auth.rate_limit.per_source.per_minute, 60);
+    }
+
+    #[test]
+    fn a_rate_limit_that_cannot_work_is_refused() {
+        for (limit, named) in [
+            ("per_username: { base_delay_ms: 0 }", "base_delay_ms must be at least 1"),
+            ("per_username: { max_delay_s: 0 }", "max_delay_s must be between 1 and 60"),
+            ("per_username: { max_delay_s: 61 }", "max_delay_s must be between 1 and 60"),
+            (
+                "per_username: { base_delay_ms: 5000, max_delay_s: 4 }",
+                "base_delay_ms must not exceed max_delay_s",
+            ),
+            ("per_source: { per_minute: 0 }", "per_minute must be between 1 and 6000"),
+            ("per_source: { per_minute: 6001 }", "per_minute must be between 1 and 6000"),
+        ] {
+            let err = AdmindConfig::from_yaml_str(&format!(
+                "{MINIMAL}auth:\n  rate_limit:\n    {limit}\n"
+            ))
+            .expect_err(&format!("must refuse {limit:?}"));
+            assert!(format!("{err:#}").contains(named), "{limit:?}: {err:#}");
         }
     }
 

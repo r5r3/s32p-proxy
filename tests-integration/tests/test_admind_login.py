@@ -12,12 +12,15 @@ What only a running service shows:
 * every refusal before the group check is the same response;
 * a signature on a login must verify when it is there;
 * every attempt is in the audit log, and the password never is;
-* a login provider without `required_group` does not start.
+* a login provider without `required_group` does not start;
+* a source past its ceiling is told when to retry, and failed logins slow a
+  username down without ever locking it out.
 """
 
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -217,3 +220,56 @@ def test_a_login_provider_without_a_required_group_does_not_start(tmp_path, tls_
     rc, log = h.run_until_exit()
     assert rc != 0, log
     assert "auth.required_group must be set" in log, log
+
+
+def _limited(tmp_path: Path, tls_material, rate_limit: dict) -> AdmindHarness:
+    """An `admind` of its own, so that its allowances and delays start fresh."""
+    cert, key = tls_material
+    return AdmindHarness(
+        session_dir=tmp_path,
+        cert=cert,
+        key=key,
+        extra_config={
+            "auth": {
+                "required_group": "s3-users",
+                "static_users": str(_users_file(tmp_path)),
+                "rate_limit": rate_limit,
+            }
+        },
+    )
+
+
+def test_a_source_past_its_ceiling_is_told_when_to_retry(tmp_path, tls_material):
+    cert, _ = tls_material
+    h = _limited(tmp_path, tls_material, {"per_source": {"per_minute": 2}})
+    h.start()
+    try:
+        assert [_login(h, cert, "bob").status_code for _ in range(2)] == [403, 403]
+        r = _login(h, cert, "alice")
+        assert (r.status_code, r.json()) == (429, {"error": "too_many_attempts"})
+        assert r.headers["Retry-After"] == "30", r.headers
+        assert "reason=source over its ceiling" in h.log_tail(), h.log_tail()
+    finally:
+        h.stop()
+
+
+def test_failed_logins_slow_a_username_down_and_never_lock_it_out(tmp_path, tls_material):
+    """Two wrong passwords, then the right one: it waits out the delay, and is
+    served. A success clears the delay for whatever comes next."""
+    cert, _ = tls_material
+    h = _limited(tmp_path, tls_material, {"per_username": {"base_delay_ms": 800, "max_delay_s": 5}})
+    h.start()
+    try:
+        assert _login(h, cert, "alice", WRONG).status_code == 401
+        assert _login(h, cert, "alice", WRONG).status_code == 401  # after 0.8 s
+
+        started = time.monotonic()
+        r = _login(h, cert, "alice")  # after 1.6 s
+        assert r.status_code == 200, r.text
+        assert time.monotonic() - started >= 1.4
+
+        started = time.monotonic()
+        assert _login(h, cert, "alice", WRONG).status_code == 401
+        assert time.monotonic() - started < 0.7, "the success cleared the delay"
+    finally:
+        h.stop()

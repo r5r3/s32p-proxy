@@ -68,10 +68,19 @@ pub enum ErrorCode {
     /// refused the request rather than queue it further.
     ///
     /// **Not about this client**: nothing it sent was wrong, and a retry after a
-    /// moment may succeed. Distinct from a throttle aimed at one caller, which
-    /// would be a code of its own — a client cannot act on "you are sending too
-    /// much" and "everyone is" the same way (companion §8.3).
+    /// moment may succeed. Distinct from [`Self::TooManyAttempts`], a throttle
+    /// aimed at one caller — a client cannot act on "you are sending too much"
+    /// and "everyone is" the same way (companion §8.3).
     Overloaded,
+    /// This caller has sent more login attempts than its allowance; the
+    /// `Retry-After` header says, in seconds, when there is room for another.
+    ///
+    /// **About this caller**, unlike [`Self::Overloaded`]: others are served, and
+    /// retrying at once fails the same way. Only `POST /v1/auth/login` answers it
+    /// so far. A username's failed logins are never answered with it — they slow
+    /// the next attempt down instead, since a refusal keyed on a username would
+    /// let anyone lock its owner out (§8.5).
+    TooManyAttempts,
 }
 
 impl ErrorCode {
@@ -89,6 +98,7 @@ impl ErrorCode {
         ErrorCode::NotEntitled,
         ErrorCode::Internal,
         ErrorCode::Overloaded,
+        ErrorCode::TooManyAttempts,
     ];
 
     /// The wire form — the same string serde produces, and the key the SPA's
@@ -104,6 +114,7 @@ impl ErrorCode {
             ErrorCode::NotEntitled => "not_entitled",
             ErrorCode::Internal => "internal",
             ErrorCode::Overloaded => "overloaded",
+            ErrorCode::TooManyAttempts => "too_many_attempts",
         }
     }
 
@@ -124,6 +135,7 @@ impl ErrorCode {
             ErrorCode::NotEntitled => StatusCode::FORBIDDEN,
             ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             ErrorCode::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::TooManyAttempts => StatusCode::TOO_MANY_REQUESTS,
         }
     }
 }
@@ -239,10 +251,11 @@ mod tests {
                 | ErrorCode::NotFound
                 | ErrorCode::NotEntitled
                 | ErrorCode::Internal
-                | ErrorCode::Overloaded => {}
+                | ErrorCode::Overloaded
+                | ErrorCode::TooManyAttempts => {}
             }
         }
-        assert_eq!(ErrorCode::ALL.len(), 9, "a new variant belongs in ALL too");
+        assert_eq!(ErrorCode::ALL.len(), 10, "a new variant belongs in ALL too");
 
         // No duplicates, and no two variants sharing a wire form.
         let mut seen: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();
