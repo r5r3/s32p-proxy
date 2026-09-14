@@ -327,6 +327,21 @@ fn explain(error: ClientError, call: Call) -> anyhow::Error {
             "too many login attempts from here; wait a minute and try again"
         }
         (ErrorCode::Internal, _) => "the service failed; its log has the details",
+        (ErrorCode::InvalidPassword, _) => "the password is wrong",
+        (ErrorCode::PortalTokenRequired, _) => {
+            "changing keys needs a login, not an access key: run `s32p login` and try again"
+        }
+        (ErrorCode::KeyNameTaken, _) => {
+            "a key by that name already exists, or the name is another account's; choose a \
+             different suffix"
+        }
+        (ErrorCode::InvalidKeyName, _) => {
+            "that suffix cannot name a key: use letters, digits, '.', '_' and '-'"
+        }
+        (ErrorCode::TooManyKeys, _) => "you hold as many keys as you may; delete one first",
+        (ErrorCode::ConcurrentChange, _) => {
+            "the key was changed by something else at the same time; try again"
+        }
         (ErrorCode::MisdirectedRequest, _) => {
             "the service does not answer to the host name in the admin URL; use the name your \
              site's client configuration gives"

@@ -32,6 +32,9 @@ s32p-api = { path = "../s32p-api" }
 # its answers must not lag a mutation (companion §6.2).
 s32p-directory = { path = "../s32p-directory" }
 s32p-support = { path = "../s32p-support" }
+# People's keys are written through it, so the key index is kept as every other
+# writer keeps it.
+s32p-admin = { path = "../s32p-admin" }
 
 # The login provider trait, and login request bodies.
 async-trait = { workspace = true }

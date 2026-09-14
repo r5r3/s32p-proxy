@@ -385,6 +385,7 @@ mod tests {
             crate::api::ApiState::new(dir),
             None,
             names(),
+            None,
         )
     }
 
@@ -407,6 +408,7 @@ mod tests {
             crate::api::ApiState::new(stalled),
             None,
             names(),
+            None,
         )
     }
 
@@ -627,8 +629,13 @@ mod tests {
     async fn a_lookup_beyond_the_cap_is_refused_as_overloaded() {
         let stalled = Arc::new(Stalled);
         let state = AuthState::new(stalled.clone(), tokens());
-        let router =
-            crate::server::router(state.clone(), crate::api::ApiState::new(stalled), None, names());
+        let router = crate::server::router(
+            state.clone(),
+            crate::api::ApiState::new(stalled),
+            None,
+            names(),
+            None,
+        );
         let request = || shaped("ANYKEY", "s3", amz_now(), Some(EMPTY_SHA256), vec![]);
 
         for _ in 0..MAX_CONCURRENT_LOOKUPS {

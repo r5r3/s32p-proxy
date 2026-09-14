@@ -14,6 +14,7 @@ use tower::Service;
 use crate::{
     api::{self, ApiState},
     auth::{self, AuthState, Authenticated},
+    credentials::{self, CredentialState},
     host_pin::{self, ServerNames},
     login::{self, LoginState},
     source_filter::SourceFilter,
@@ -61,17 +62,21 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 #[derive(Clone, Copy, Debug)]
 pub struct PeerAddr(pub SocketAddr);
 
-/// The service: [`api::routes`] and logout behind authentication; login beside
-/// it, when a provider is configured; all of it behind the server-name pin, and
-/// that behind the request log.
+/// The service: [`api::routes`], logout and the credential routes behind
+/// authentication; login beside it, when a provider is configured; all of it
+/// behind the server-name pin, and that behind the request log.
 pub fn router(
     auth_state: AuthState,
     api_state: ApiState,
     login: Option<LoginState>,
     names: ServerNames,
+    credentials: Option<CredentialState>,
 ) -> Router {
-    let authenticated = api::routes(api_state)
-        .merge(login::logout_routes(auth_state.tokens.clone()))
+    let mut routes = api::routes(api_state).merge(login::logout_routes(auth_state.tokens.clone()));
+    if let Some(credentials) = credentials {
+        routes = routes.merge(credentials::routes(credentials));
+    }
+    let authenticated = routes
         // Over every route, the fallback included: an unauthenticated caller is
         // told it is unauthenticated, not which paths exist.
         .layer(axum::middleware::from_fn_with_state(auth_state, auth::authenticate));

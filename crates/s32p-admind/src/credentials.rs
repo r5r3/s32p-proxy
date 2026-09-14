@@ -1,0 +1,882 @@
+//! `/v1/credentials`: a person's long-term keys (companion §10.6).
+//!
+//! - `GET /v1/credentials/self` — the caller's keys, from any of their
+//!   credentials. Never a secret.
+//! - `POST /v1/credentials {suffix?, password}` — a new key, named like the
+//!   username or `<username>-<suffix>` (§10.1). `201`, with the secret.
+//! - `POST /v1/credentials/{access_key}/rotate {password}` — a new secret for one
+//!   of the caller's keys. `200`, with the secret.
+//! - `DELETE /v1/credentials/{access_key} {password}` — `204`.
+//!
+//! # Who may change a key
+//!
+//! Only a **portal token** signs a change, and the **password** comes with it,
+//! checked as login checks it — the same provider, the same per-username delay,
+//! and a ceiling per caller (§8.6 measure 4). The token says who; the password
+//! authorises. So neither a web UI holding a user's token nor a leaked long-term
+//! key can mint a credential. A wrong password is `invalid_password`, never
+//! `invalid_credentials`, which a client would take for an ended login.
+//!
+//! A key is the caller's when its document names the caller's uid **and**
+//! username and is a person's key, not a service's (§10.1). Any other key, and a
+//! key that does not exist, is `not_found` alike, so no answer confirms another
+//! person's key name.
+//!
+//! # Order
+//!
+//! Cheapest refusal first, and nothing that can be refused without the password
+//! costs a password attempt: no login provider (`not_found`), a long-term key
+//! signing, a malformed body, and — for a creation — a suffix that cannot name a
+//! key. Then the password. Then what only a caller holding it may learn: whether
+//! the name is taken, whether the key is theirs, whether they hold too many.
+//!
+//! # What this does not do yet
+//!
+//! The proxy caches a key for up to `user_ttl` (30 s), so a rotated-away secret
+//! keeps working there, and a new one does not yet, for that long (§10.5). This
+//! service reads the directory uncached and is current at once.
+
+use std::sync::Arc;
+
+use axum::{
+    Extension, Json, Router,
+    body::Bytes,
+    extract::{Path, State},
+    response::{IntoResponse, Response},
+    routing::{delete, get, post},
+};
+use http::{
+    HeaderValue, StatusCode,
+    header::{CACHE_CONTROL, RETRY_AFTER},
+};
+use s32p_api::{
+    CreateKeyRequest, ErrorCode, IssuedKey, KeyView, KeysResponse, PasswordRequest, paths,
+};
+use s32p_directory::{
+    KeyKind, UserDoc,
+    directory::{
+        layout::validate_access_key,
+        posix_users::{PosixIds, ids_for_username},
+    },
+    now_unix,
+};
+
+use crate::{
+    audit::Event,
+    auth::{self, Authenticated},
+    keys::KeyStore,
+    login::{self, LoginState},
+    provider::Person,
+    ratelimit::{SourceKey, TooManyWaiting},
+    server::PeerAddr,
+};
+
+#[derive(Clone)]
+pub struct CredentialState {
+    pub keys:     Arc<dyn KeyStore>,
+    /// Login's password check. `None` when no login provider is configured:
+    /// keys are listed, and never changed.
+    pub login:    Option<LoginState>,
+    /// `credentials.max_keys_per_user`.
+    pub max_keys: u32,
+    /// A passwd entry by name — for whether a key name is another account's, and
+    /// a new key's gid. [`ids_for_username`], unless a test stands in for NSS.
+    pub passwd:   fn(&str) -> anyhow::Result<Option<PosixIds>>,
+    /// Held from counting a person's keys to storing a new one, so the limit is
+    /// exact for this process. Two creations at once are rare; one waiting for
+    /// the other costs nothing.
+    pub creating: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl CredentialState {
+    pub fn new(keys: Arc<dyn KeyStore>, login: Option<LoginState>, max_keys: u32) -> Self {
+        Self { keys, login, max_keys, passwd: ids_for_username, creating: Arc::default() }
+    }
+}
+
+/// The routes, for behind authentication.
+pub fn routes(state: CredentialState) -> Router {
+    Router::new()
+        .route(paths::CREDENTIALS_SELF, get(list))
+        .route(paths::CREDENTIALS, post(create))
+        .route(paths::CREDENTIAL, delete(remove))
+        .route(paths::CREDENTIAL_ROTATE, post(rotate))
+        .method_not_allowed_fallback(not_found)
+        .with_state(state)
+}
+
+async fn not_found() -> Response {
+    auth::reply(ErrorCode::NotFound)
+}
+
+async fn list(
+    State(state): State<CredentialState>,
+    Extension(who): Extension<Authenticated>,
+) -> Response {
+    let keys = match state.keys.keys_of(who.uid).await {
+        Ok(keys) => keys,
+        Err(e) => {
+            tracing::warn!(uid = who.uid, error = %format!("{e:#}"), "listing a caller's keys failed");
+            return auth::reply(ErrorCode::Internal);
+        }
+    };
+    let mut keys: Vec<KeyView> =
+        keys.iter().filter(|key| owned_by(key, &who)).map(KeyView::from).collect();
+    keys.sort_by(|a, b| a.access_key.cmp(&b.access_key));
+    no_store(Json(KeysResponse { keys, max_keys: state.max_keys }).into_response())
+}
+
+async fn create(
+    State(state): State<CredentialState>,
+    Extension(who): Extension<Authenticated>,
+    peer: Option<Extension<PeerAddr>>,
+    body: Bytes,
+) -> Response {
+    let mut event = Event::for_caller("credential.create", peer.map(|p| p.0.0), &who);
+    let login = match permitted(&state, &who, &event) {
+        Ok(login) => login,
+        Err(refused) => return refused,
+    };
+    let Ok(CreateKeyRequest { suffix, password }) = serde_json::from_slice(&body) else {
+        return event.refuse(ErrorCode::MalformedRequest, "not a key request");
+    };
+    let Some(access_key) = key_name(&who.username, suffix.as_deref()) else {
+        return event.refuse(ErrorCode::InvalidKeyName, "suffix cannot name a key");
+    };
+    event.target = Some(access_key.clone());
+
+    let person = match recheck(login, &who, &password, &mut event).await {
+        Ok(person) => person,
+        Err(refused) => return refused,
+    };
+    drop(password);
+
+    // On the blocking pool: NSS can stall while SSSD waits on its directory.
+    let (passwd, name, own) = (state.passwd, access_key.clone(), person.username.clone());
+    let looked_up =
+        tokio::task::spawn_blocking(move || anyhow::Ok((passwd(&name)?, passwd(&own)?))).await;
+    let (holder, own) = match looked_up {
+        Ok(Ok(found)) => found,
+        Ok(Err(e)) => return failed(&event, "passwd lookup failed", &e),
+        Err(e) => return failed(&event, "passwd lookup did not finish", &e.into()),
+    };
+    // `alice-ci` may be a person of its own.
+    if holder.is_some_and(|ids| ids.uid != person.uid) {
+        return event.refuse(ErrorCode::KeyNameTaken, "the name is another account's");
+    }
+    let Some(own) = own else {
+        return event.refuse(ErrorCode::NotEntitled, "no passwd account");
+    };
+
+    let _creating = state.creating.lock().await;
+    let held = match state.keys.keys_of(person.uid).await {
+        Ok(held) => held,
+        Err(e) => return failed(&event, "listing the caller's keys failed", &e),
+    };
+    // A service's credential under the same uid is the operator's, not the
+    // person's to count.
+    if held.iter().filter(|key| key.kind == KeyKind::LongTerm).count() >= state.max_keys as usize {
+        return event.refuse(ErrorCode::TooManyKeys, "max_keys_per_user");
+    }
+
+    let key = UserDoc {
+        access_key,
+        secret_key: s32p_support::keygen::secret_key(),
+        username: person.username,
+        uid: person.uid,
+        gid: own.gid,
+        kind: KeyKind::LongTerm,
+        created_at: Some(now_unix()),
+        rotated_at: None,
+    };
+    match state.keys.create(&key).await {
+        Ok(true) => {}
+        Ok(false) => return event.refuse(ErrorCode::KeyNameTaken, "a key by that name exists"),
+        Err(e) => return failed(&event, "storing the key failed", &e),
+    }
+    event.succeed(StatusCode::CREATED);
+    issued(StatusCode::CREATED, &key)
+}
+
+async fn rotate(
+    State(state): State<CredentialState>,
+    Extension(who): Extension<Authenticated>,
+    Path(access_key): Path<String>,
+    peer: Option<Extension<PeerAddr>>,
+    body: Bytes,
+) -> Response {
+    let mut event = Event::for_caller("credential.rotate", peer.map(|p| p.0.0), &who);
+    event.target = Some(access_key.clone());
+    let (key, version) = match checked_key(&state, &who, &access_key, &body, &mut event).await {
+        Ok(found) => found,
+        Err(refused) => return refused,
+    };
+
+    let rotated = UserDoc {
+        secret_key: s32p_support::keygen::secret_key(),
+        rotated_at: Some(now_unix()),
+        ..key
+    };
+    match state.keys.replace(&rotated, version).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return event.refuse(ErrorCode::ConcurrentChange, "the key changed since it was read");
+        }
+        Err(e) => return failed(&event, "storing the rotated key failed", &e),
+    }
+    event.succeed(StatusCode::OK);
+    issued(StatusCode::OK, &rotated)
+}
+
+async fn remove(
+    State(state): State<CredentialState>,
+    Extension(who): Extension<Authenticated>,
+    Path(access_key): Path<String>,
+    peer: Option<Extension<PeerAddr>>,
+    body: Bytes,
+) -> Response {
+    let mut event = Event::for_caller("credential.delete", peer.map(|p| p.0.0), &who);
+    event.target = Some(access_key.clone());
+    let (key, _) = match checked_key(&state, &who, &access_key, &body, &mut event).await {
+        Ok(found) => found,
+        Err(refused) => return refused,
+    };
+
+    if let Err(e) = state.keys.delete(&key.access_key).await {
+        return failed(&event, "deleting the key failed", &e);
+    }
+    event.succeed(StatusCode::NO_CONTENT);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// The first refusals of every change: nothing to check a password with, or a
+/// caller not signing with a portal token.
+#[expect(
+    clippy::result_large_err,
+    reason = "the refusal is the response itself, built once per refused request"
+)]
+fn permitted<'a>(
+    state: &'a CredentialState,
+    who: &Authenticated,
+    event: &Event,
+) -> Result<&'a LoginState, Response> {
+    let Some(login) = &state.login else {
+        return Err(event.refuse(ErrorCode::NotFound, "no login provider"));
+    };
+    if !who.portal_token {
+        return Err(event.refuse(ErrorCode::PortalTokenRequired, "signed with a long-term key"));
+    }
+    Ok(login)
+}
+
+/// For a rotation or a deletion: the key the path names, once the password is
+/// checked, and only if it is the caller's.
+#[expect(
+    clippy::result_large_err,
+    reason = "the refusal is the response itself, built once per refused request"
+)]
+async fn checked_key(
+    state: &CredentialState,
+    who: &Authenticated,
+    access_key: &str,
+    body: &[u8],
+    event: &mut Event,
+) -> Result<(UserDoc, u64), Response> {
+    let login = permitted(state, who, event)?;
+    let Ok(PasswordRequest { password }) = serde_json::from_slice(body) else {
+        return Err(event.refuse(ErrorCode::MalformedRequest, "not a password request"));
+    };
+    recheck(login, who, &password, event).await?;
+    drop(password);
+
+    const NOT_THEIRS: &str = "no such key of the caller's";
+    if validate_access_key(access_key).is_err() {
+        return Err(event.refuse(ErrorCode::NotFound, NOT_THEIRS));
+    }
+    match state.keys.get(access_key).await {
+        Ok(Some((key, version))) if owned_by(&key, who) => Ok((key, version)),
+        Ok(_) => Err(event.refuse(ErrorCode::NotFound, NOT_THEIRS)),
+        Err(e) => Err(failed(event, "reading the key failed", &e)),
+    }
+}
+
+/// The password, checked again, for the person the portal token names: login's
+/// own check, with login's limits.
+#[expect(
+    clippy::result_large_err,
+    reason = "the refusal is the response itself, built once per refused request"
+)]
+async fn recheck(
+    login: &LoginState,
+    who: &Authenticated,
+    password: &str,
+    event: &mut Event,
+) -> Result<Person, Response> {
+    if let Err(retry) = login.limits.admit(&SourceKey::Agent(who.uid)) {
+        let mut refused = event.refuse(ErrorCode::TooManyAttempts, "caller over its ceiling");
+        refused
+            .headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from(login::retry_after_secs(retry)));
+        return Err(refused);
+    }
+    match login.limits.wait_turn(&who.username).await {
+        Ok(waited) => event.waited = Some(waited),
+        Err(TooManyWaiting) => {
+            return Err(event.refuse(ErrorCode::Overloaded, "too many password checks waiting"));
+        }
+    }
+
+    match login::check(login, &who.username, password, event).await {
+        Ok(person) => {
+            login.limits.succeeded(&who.username);
+            if person.uid != who.uid {
+                // The name is another account now than when the token was issued.
+                return Err(event.refuse(ErrorCode::NotEntitled, "the username is another uid"));
+            }
+            Ok(person)
+        }
+        Err((ErrorCode::InvalidCredentials, reason)) => {
+            login.limits.failed(&who.username);
+            Err(event.refuse(ErrorCode::InvalidPassword, reason))
+        }
+        Err((code, reason)) => {
+            if code == ErrorCode::NotEntitled {
+                login.limits.succeeded(&who.username);
+            }
+            Err(event.refuse(code, reason))
+        }
+    }
+}
+
+/// Whether `key` is one of the caller's own: a person's key naming their uid and
+/// their username. A key naming another username under the same uid belongs to
+/// whoever held that name (companion §10.1).
+fn owned_by(key: &UserDoc, who: &Authenticated) -> bool {
+    key.kind == KeyKind::LongTerm && key.uid == who.uid && key.username == who.username
+}
+
+/// The key a creation names: the username, or `<username>-<suffix>`. `None` for
+/// an empty suffix, or a name outside the access-key charset.
+fn key_name(username: &str, suffix: Option<&str>) -> Option<String> {
+    let name = match suffix {
+        None => username.to_string(),
+        Some("") => return None,
+        Some(suffix) => format!("{username}-{suffix}"),
+    };
+    validate_access_key(&name).is_ok().then_some(name)
+}
+
+/// An internal failure: logged with its cause, answered without one.
+fn failed(event: &Event, what: &'static str, error: &anyhow::Error) -> Response {
+    tracing::warn!(action = event.action, error = %format!("{error:#}"), "{what}");
+    event.refuse(ErrorCode::Internal, what)
+}
+
+fn issued(status: StatusCode, key: &UserDoc) -> Response {
+    no_store((status, Json(IssuedKey::from(key))).into_response())
+}
+
+/// Nothing along the way may keep a copy: a secret, or a listing of keys.
+fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::BTreeMap,
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::SystemTime,
+    };
+
+    use axum::body::Body;
+    use http::{HeaderMap, Request};
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::{
+        api::ApiState,
+        auth::AuthState,
+        config::{PortalTokenConfig, RateLimitConfig},
+        host_pin::ServerNames,
+        ratelimit::RateLimits,
+        static_users::StaticUsers,
+        tokens::PortalTokens,
+    };
+
+    const ALICE: u32 = 4242;
+    const BOB: u32 = 4343;
+    const PASSWORD: &str = "right"; // a test fixture, not a real secret
+    /// Alice's long-term key in the test directory.
+    const KEY: &str = "KNOWNKEY";
+    const KEY_SECRET: &str = "known-secret"; // a test fixture, not a real secret
+
+    /// A directory's keys in memory, each at a version.
+    #[derive(Default)]
+    struct Memory {
+        keys:  Mutex<BTreeMap<String, (UserDoc, u64)>>,
+        /// Every replacement loses a race.
+        raced: AtomicBool,
+    }
+
+    impl Memory {
+        fn with(keys: &[UserDoc]) -> Arc<Self> {
+            let memory = Self::default();
+            for key in keys {
+                memory.keys.lock().unwrap().insert(key.access_key.clone(), (key.clone(), 1));
+            }
+            Arc::new(memory)
+        }
+
+        fn key(&self, access_key: &str) -> Option<UserDoc> {
+            self.keys.lock().unwrap().get(access_key).map(|(key, _)| key.clone())
+        }
+
+        fn names(&self) -> Vec<String> {
+            self.keys.lock().unwrap().keys().cloned().collect()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl KeyStore for Memory {
+        async fn keys_of(&self, uid: u32) -> anyhow::Result<Vec<UserDoc>> {
+            let keys = self.keys.lock().unwrap();
+            Ok(keys
+                .values()
+                .filter(|(key, _)| key.uid == uid)
+                .map(|(key, _)| key.clone())
+                .collect())
+        }
+
+        async fn get(&self, access_key: &str) -> anyhow::Result<Option<(UserDoc, u64)>> {
+            Ok(self.keys.lock().unwrap().get(access_key).cloned())
+        }
+
+        async fn create(&self, key: &UserDoc) -> anyhow::Result<bool> {
+            let mut keys = self.keys.lock().unwrap();
+            if keys.contains_key(&key.access_key) {
+                return Ok(false);
+            }
+            keys.insert(key.access_key.clone(), (key.clone(), 1));
+            Ok(true)
+        }
+
+        async fn replace(&self, key: &UserDoc, version: u64) -> anyhow::Result<bool> {
+            let mut keys = self.keys.lock().unwrap();
+            let current = keys.get(&key.access_key).map(|(_, v)| *v);
+            if self.raced.load(Ordering::SeqCst) || current != Some(version) {
+                return Ok(false);
+            }
+            keys.insert(key.access_key.clone(), (key.clone(), version + 1));
+            Ok(true)
+        }
+
+        async fn delete(&self, access_key: &str) -> anyhow::Result<()> {
+            self.keys.lock().unwrap().remove(access_key);
+            Ok(())
+        }
+    }
+
+    fn key(access_key: &str, uid: u32, username: &str, kind: KeyKind) -> UserDoc {
+        UserDoc {
+            access_key: access_key.into(),
+            secret_key: format!("{access_key}-old-secret"),
+            username: username.into(),
+            uid,
+            gid: uid,
+            kind,
+            created_at: Some(1_700_000_000),
+            rotated_at: None,
+        }
+    }
+
+    /// NSS as these tests see it: alice, and an account `alice-taken`.
+    fn passwd(name: &str) -> anyhow::Result<Option<PosixIds>> {
+        Ok(match name {
+            "alice" => Some(PosixIds { uid: ALICE, gid: 4200 }),
+            "alice-taken" => Some(PosixIds { uid: 9999, gid: 9999 }),
+            _ => None,
+        })
+    }
+
+    struct Service {
+        router: Router,
+        tokens: Arc<PortalTokens>,
+    }
+
+    fn service_with(keys: Arc<Memory>, max_keys: u32, with_login: bool) -> Service {
+        let yaml = format!(
+            "version: 1\nusers:\n  - access_key: {KEY}\n    secret_key: {KEY_SECRET}\n    \
+             username: alice\n    uid: {ALICE}\n    gid: {ALICE}\nbuckets: []\n"
+        );
+        let dir = Arc::new(s32p_directory::yaml::YamlDirectory::from_str(&yaml).unwrap());
+        let tokens = Arc::new(PortalTokens::new(&PortalTokenConfig::default()));
+        let auth = AuthState::new(dir.clone(), tokens.clone());
+        let users = format!(
+            "users:\n  - username: alice\n    password: {PASSWORD}\n    uid: {ALICE}\n    \
+             groups: [s3-users]\n"
+        );
+        let login = with_login.then(|| LoginState {
+            provider:       Arc::new(StaticUsers::from_yaml_str(&users).unwrap()),
+            tokens:         tokens.clone(),
+            limits:         Arc::new(RateLimits::new(&RateLimitConfig::default())),
+            auth:           auth.clone(),
+            required_group: "s3-users".into(),
+            never_login:    Arc::from(Vec::new()),
+            accounts:       crate::login::account_of,
+        });
+        let credentials = CredentialState {
+            keys,
+            login: login.clone(),
+            max_keys,
+            passwd,
+            creating: Arc::default(),
+        };
+        let names = ServerNames::new(&["admind.example".to_string()]).unwrap();
+        let router =
+            crate::server::router(auth, ApiState::new(dir), login, names, Some(credentials));
+        Service { router, tokens }
+    }
+
+    fn service(keys: Arc<Memory>) -> Service {
+        service_with(keys, 5, true)
+    }
+
+    /// Alice's portal token.
+    fn token(service: &Service) -> (String, String) {
+        let token = service.tokens.issue(ALICE, "alice").unwrap();
+        (token.access_key, token.secret_key)
+    }
+
+    fn long_term() -> (String, String) {
+        (KEY.to_string(), KEY_SECRET.to_string())
+    }
+
+    /// Signed as `s32p` signs, then in origin-form, as hyper hands it over.
+    fn signed(
+        method: &str,
+        path: &str,
+        body: &str,
+        (key, secret): &(String, String),
+    ) -> Request<Body> {
+        let mut request = http::Request::builder()
+            .method(method)
+            .uri(format!("https://admind.example:8081{path}"))
+            .body(body.as_bytes().to_vec())
+            .unwrap();
+        s32p_support::sign_request(&mut request, key, secret, "us-east-1", "s3", SystemTime::now())
+            .unwrap();
+        let (mut parts, body) = request.into_parts();
+        parts.uri = path.parse().unwrap();
+        Request::from_parts(parts, Body::from(body))
+    }
+
+    async fn call(service: &Service, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let response = service.router.clone().oneshot(request).await.expect("infallible");
+        let (status, headers) = (response.status(), response.headers().clone());
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16).await.unwrap().to_vec();
+        (status, headers, body)
+    }
+
+    async fn answer(service: &Service, request: Request<Body>) -> (StatusCode, Vec<u8>) {
+        let (status, _, body) = call(service, request).await;
+        (status, body)
+    }
+
+    fn code(c: ErrorCode) -> (StatusCode, Vec<u8>) {
+        (c.http_status(), format!(r#"{{"error":"{}"}}"#, c.as_str()).into_bytes())
+    }
+
+    fn password(p: &str) -> String {
+        serde_json::json!({ "password": p }).to_string()
+    }
+
+    fn create_body(suffix: Option<&str>, p: &str) -> String {
+        match suffix {
+            Some(s) => serde_json::json!({ "suffix": s, "password": p }).to_string(),
+            None => password(p),
+        }
+    }
+
+    fn rotate_path(access_key: &str) -> String {
+        paths::credential_rotate(access_key)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_callers_keys_are_listed_without_a_secret_whichever_credential_signs() {
+        let keys = Memory::with(&[
+            key("alice", ALICE, "alice", KeyKind::LongTerm),
+            key("alice-ci", ALICE, "alice", KeyKind::LongTerm),
+            key("webui", ALICE, "alice", KeyKind::Service),
+            key("bob", BOB, "bob", KeyKind::LongTerm),
+            // A previous holder of the uid, by another name.
+            key("olduser", ALICE, "olduser", KeyKind::LongTerm),
+        ]);
+        let service = service(keys);
+
+        for signer in [token(&service), long_term()] {
+            let (status, headers, body) =
+                call(&service, signed("GET", paths::CREDENTIALS_SELF, "", &signer)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(headers[CACHE_CONTROL], "no-store");
+            let listed: KeysResponse = serde_json::from_slice(&body).unwrap();
+            let names: Vec<&str> = listed.keys.iter().map(|k| k.access_key.as_str()).collect();
+            assert_eq!(names, ["alice", "alice-ci"]);
+            assert_eq!(listed.max_keys, 5);
+            assert!(!String::from_utf8(body).unwrap().contains("secret"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_key_is_created_named_like_the_username_and_its_secret_shown_once() {
+        let keys = Memory::with(&[]);
+        let service = service(keys.clone());
+        let request = signed("POST", paths::CREDENTIALS, &password(PASSWORD), &token(&service));
+        let (status, headers, body) = call(&service, request).await;
+        assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(headers[CACHE_CONTROL], "no-store");
+
+        let issued: IssuedKey = serde_json::from_slice(&body).unwrap();
+        assert_eq!(issued.access_key, "alice");
+        assert_eq!(issued.secret_key.len(), 43);
+        let stored = keys.key("alice").expect("stored");
+        assert_eq!(stored.secret_key, issued.secret_key);
+        assert_eq!((stored.username.as_str(), stored.uid, stored.gid), ("alice", ALICE, 4200));
+        assert_eq!((stored.kind, stored.rotated_at), (KeyKind::LongTerm, None));
+        assert!(stored.created_at.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_suffix_names_a_key_after_the_username() {
+        let keys = Memory::with(&[]);
+        let service = service(keys.clone());
+        let body = create_body(Some("ci"), PASSWORD);
+        let (status, _) =
+            answer(&service, signed("POST", paths::CREDENTIALS, &body, &token(&service))).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(keys.names(), ["alice-ci"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_suffix_that_cannot_name_a_key_is_refused_before_the_password() {
+        let keys = Memory::with(&[]);
+        let service = service(keys.clone());
+        let too_long = "x".repeat(128);
+        for suffix in ["", "a/b", " ci", "ci?version=1", too_long.as_str()] {
+            // The wrong password: had it been tried, this would be `invalid_password`.
+            let body = create_body(Some(suffix), "wrong");
+            let answered =
+                answer(&service, signed("POST", paths::CREDENTIALS, &body, &token(&service))).await;
+            assert_eq!(answered, code(ErrorCode::InvalidKeyName), "{suffix:?}");
+        }
+        assert!(keys.names().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_portal_token_may_create_rotate_or_delete() {
+        let keys = Memory::with(&[key("alice-ci", ALICE, "alice", KeyKind::LongTerm)]);
+        let service = service(keys.clone());
+        let body = password(PASSWORD);
+        for (method, path) in [
+            ("POST", paths::CREDENTIALS.to_string()),
+            ("POST", rotate_path("alice-ci")),
+            ("DELETE", paths::credential("alice-ci")),
+        ] {
+            let answered = answer(&service, signed(method, &path, &body, &long_term())).await;
+            assert_eq!(answered, code(ErrorCode::PortalTokenRequired), "{method} {path}");
+        }
+        assert_eq!(keys.key("alice-ci").unwrap().secret_key, "alice-ci-old-secret");
+        assert_eq!(keys.names(), ["alice-ci"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wrong_password_is_invalid_password_and_changes_nothing() {
+        let keys = Memory::with(&[key("alice-ci", ALICE, "alice", KeyKind::LongTerm)]);
+        let service = service(keys.clone());
+        let body = password("wrong");
+        for (method, path) in [
+            ("POST", paths::CREDENTIALS.to_string()),
+            ("POST", rotate_path("alice-ci")),
+            ("DELETE", paths::credential("alice-ci")),
+        ] {
+            let answered = answer(&service, signed(method, &path, &body, &token(&service))).await;
+            assert_eq!(answered, code(ErrorCode::InvalidPassword), "{method} {path}");
+        }
+        assert_eq!(keys.names(), ["alice-ci"]);
+        assert_eq!(keys.key("alice-ci").unwrap().secret_key, "alice-ci-old-secret");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_name_that_is_a_key_or_another_account_is_taken() {
+        let keys = Memory::with(&[key("alice", BOB, "previous-alice", KeyKind::LongTerm)]);
+        let service = service(keys.clone());
+        for suffix in [None, Some("taken")] {
+            let body = create_body(suffix, PASSWORD);
+            let answered =
+                answer(&service, signed("POST", paths::CREDENTIALS, &body, &token(&service))).await;
+            assert_eq!(answered, code(ErrorCode::KeyNameTaken), "{suffix:?}");
+        }
+        assert_eq!(keys.names(), ["alice"]);
+        assert_eq!(keys.key("alice").unwrap().uid, BOB, "the holder's key is untouched");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_one_holds_more_than_max_keys_per_user() {
+        // A service credential under the same uid is not counted.
+        let keys = Memory::with(&[key("webui", ALICE, "alice", KeyKind::Service)]);
+        let service = service_with(keys.clone(), 2, true);
+        for suffix in [None, Some("ci")] {
+            let body = create_body(suffix, PASSWORD);
+            let (status, _) =
+                answer(&service, signed("POST", paths::CREDENTIALS, &body, &token(&service))).await;
+            assert_eq!(status, StatusCode::CREATED, "{suffix:?}");
+        }
+        let body = create_body(Some("laptop"), PASSWORD);
+        let answered =
+            answer(&service, signed("POST", paths::CREDENTIALS, &body, &token(&service))).await;
+        assert_eq!(answered, code(ErrorCode::TooManyKeys));
+        assert_eq!(keys.names(), ["alice", "alice-ci", "webui"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rotation_replaces_the_secret_and_keeps_the_name_and_date() {
+        let keys = Memory::with(&[key("alice-ci", ALICE, "alice", KeyKind::LongTerm)]);
+        let service = service(keys.clone());
+        let request =
+            signed("POST", &rotate_path("alice-ci"), &password(PASSWORD), &token(&service));
+        let (status, headers, body) = call(&service, request).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(headers[CACHE_CONTROL], "no-store");
+
+        let issued: IssuedKey = serde_json::from_slice(&body).unwrap();
+        let stored = keys.key("alice-ci").unwrap();
+        assert_eq!(
+            (issued.access_key.as_str(), &issued.secret_key),
+            ("alice-ci", &stored.secret_key)
+        );
+        assert_ne!(stored.secret_key, "alice-ci-old-secret");
+        assert_eq!(stored.created_at, Some(1_700_000_000));
+        assert!(stored.rotated_at.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_token_whose_username_is_another_uid_now_changes_nothing() {
+        // Issued when `alice` was uid 9999; passwd, through the provider, now
+        // says 4242 — a recycled name, and the token's holder is not that person.
+        let keys = Memory::with(&[key("alice-ci", 9999, "alice", KeyKind::LongTerm)]);
+        let service = service(keys.clone());
+        let token = service.tokens.issue(9999, "alice").unwrap();
+        let signer = (token.access_key, token.secret_key);
+        let body = password(PASSWORD);
+        for (method, path) in [
+            ("POST", paths::CREDENTIALS.to_string()),
+            ("POST", rotate_path("alice-ci")),
+            ("DELETE", paths::credential("alice-ci")),
+        ] {
+            let answered = answer(&service, signed(method, &path, &body, &signer)).await;
+            assert_eq!(answered, code(ErrorCode::NotEntitled), "{method} {path}");
+        }
+        assert_eq!(keys.names(), ["alice-ci"]);
+        assert_eq!(keys.key("alice-ci").unwrap().secret_key, "alice-ci-old-secret");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rotation_that_loses_a_race_writes_nothing() {
+        let keys = Memory::with(&[key("alice-ci", ALICE, "alice", KeyKind::LongTerm)]);
+        keys.raced.store(true, Ordering::SeqCst);
+        let service = service(keys.clone());
+        let request =
+            signed("POST", &rotate_path("alice-ci"), &password(PASSWORD), &token(&service));
+        assert_eq!(answer(&service, request).await, code(ErrorCode::ConcurrentChange));
+        assert_eq!(keys.key("alice-ci").unwrap().secret_key, "alice-ci-old-secret");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_key_that_is_not_the_callers_is_not_found() {
+        let keys = Memory::with(&[
+            key("bob", BOB, "bob", KeyKind::LongTerm),
+            key("webui", ALICE, "alice", KeyKind::Service),
+            key("olduser", ALICE, "olduser", KeyKind::LongTerm),
+        ]);
+        let service = service(keys.clone());
+        let body = password(PASSWORD);
+        for access_key in ["bob", "webui", "olduser", "nosuchkey", "..x"] {
+            for (method, path) in
+                [("POST", rotate_path(access_key)), ("DELETE", paths::credential(access_key))]
+            {
+                let answered =
+                    answer(&service, signed(method, &path, &body, &token(&service))).await;
+                assert_eq!(answered, code(ErrorCode::NotFound), "{method} {path}");
+            }
+        }
+        assert_eq!(keys.names(), ["bob", "olduser", "webui"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_deletion_removes_the_key() {
+        let keys = Memory::with(&[
+            key("alice", ALICE, "alice", KeyKind::LongTerm),
+            key("alice-ci", ALICE, "alice", KeyKind::LongTerm),
+        ]);
+        let service = service(keys.clone());
+        let request =
+            signed("DELETE", &paths::credential("alice-ci"), &password(PASSWORD), &token(&service));
+        let (status, _) = answer(&service, request).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(keys.names(), ["alice"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_login_provider_keys_are_listed_but_never_changed() {
+        let keys = Memory::with(&[key("alice", ALICE, "alice", KeyKind::LongTerm)]);
+        let service = service_with(keys.clone(), 5, false);
+        let (status, _) =
+            answer(&service, signed("GET", paths::CREDENTIALS_SELF, "", &token(&service))).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let body = password(PASSWORD);
+        for (method, path) in [
+            ("POST", paths::CREDENTIALS.to_string()),
+            ("POST", rotate_path("alice")),
+            ("DELETE", paths::credential("alice")),
+        ] {
+            let answered = answer(&service, signed(method, &path, &body, &token(&service))).await;
+            assert_eq!(answered, code(ErrorCode::NotFound), "{method} {path}");
+        }
+        assert_eq!(keys.key("alice").unwrap().secret_key, "alice-old-secret");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_is_not_the_request_is_malformed() {
+        let keys = Memory::with(&[key("alice", ALICE, "alice", KeyKind::LongTerm)]);
+        let service = service(keys.clone());
+        for body in ["", "not json", r#"{"password":"right","uid":0}"#] {
+            for (method, path) in [
+                ("POST", paths::CREDENTIALS.to_string()),
+                ("POST", rotate_path("alice")),
+                ("DELETE", paths::credential("alice")),
+            ] {
+                let answered =
+                    answer(&service, signed(method, &path, body, &token(&service))).await;
+                assert_eq!(answered, code(ErrorCode::MalformedRequest), "{method} {path} {body}");
+            }
+        }
+        assert_eq!(keys.key("alice").unwrap().secret_key, "alice-old-secret");
+    }
+
+    #[test]
+    fn a_key_is_named_like_the_username_or_after_it() {
+        assert_eq!(key_name("alice", None).as_deref(), Some("alice"));
+        assert_eq!(key_name("alice", Some("ci")).as_deref(), Some("alice-ci"));
+        assert_eq!(key_name("alice", Some("ci.2_x-y")).as_deref(), Some("alice-ci.2_x-y"));
+        for refused in ["", "a/b", "a b", "a\u{e9}"] {
+            assert_eq!(key_name("alice", Some(refused)), None, "{refused:?}");
+        }
+    }
+}

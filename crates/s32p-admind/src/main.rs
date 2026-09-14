@@ -6,9 +6,12 @@
 //! ask for one.
 
 mod api;
+mod audit;
 mod auth;
 mod config;
+mod credentials;
 mod host_pin;
+mod keys;
 mod ldap;
 mod login;
 mod provider;
@@ -28,6 +31,7 @@ use std::{path::Path, sync::Arc};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use config::AdmindConfig;
+use s32p_admin::OpenBaoAdmin;
 use s32p_directory::openbao::OpenBaoDirectory;
 use source_filter::SourceFilter;
 
@@ -98,6 +102,7 @@ fn main() -> Result<()> {
     cfg.check_secret_files()?;
     let tls = tls::server_config(&cfg.tls)?;
     let directory = open_directory(&cfg.openbao)?;
+    let key_store = open_key_store(&cfg.openbao)?;
     let sources = SourceFilter::new(cfg.allowed_source_cidrs.clone());
     let names = host_pin::ServerNames::new(&cfg.server_names)?;
     let portal_tokens = Arc::new(tokens::PortalTokens::new(&cfg.auth.portal_tokens));
@@ -145,7 +150,18 @@ fn main() -> Result<()> {
                 never_login: Arc::from(cfg.auth.never_login.clone()),
                 accounts: login::account_of,
             });
-            let app = server::router(auth_state, api::ApiState::new(directory), login, names);
+            let credentials = credentials::CredentialState::new(
+                key_store,
+                login.clone(),
+                cfg.credentials.max_keys_per_user,
+            );
+            let app = server::router(
+                auth_state,
+                api::ApiState::new(directory),
+                login,
+                names,
+                Some(credentials),
+            );
             server::serve(listener, tls, sources, app, server::shutdown_signal()).await
         })
 }
@@ -195,25 +211,40 @@ fn open_login_provider(
 /// `internal`, not as a refusal to start; this service should come up and say
 /// what is wrong rather than restart-loop while OpenBao is down.
 fn open_directory(cfg: &config::OpenBaoConfig) -> Result<Arc<OpenBaoDirectory>> {
-    let read = |what: &str, path: &Path| -> Result<String> {
-        let value = std::fs::read_to_string(path)
-            .with_context(|| format!("read {what} {}", path.display()))?
-            .trim()
-            .to_string();
-        if value.is_empty() {
-            bail!("{what} {} is empty", path.display());
-        }
-        Ok(value)
-    };
-
     let directory = OpenBaoDirectory::new(
         cfg.address.clone(),
         cfg.approle_mount.clone(),
-        read("openbao.role_id_file", &cfg.role_id_file)?,
-        read("openbao.secret_id_file", &cfg.secret_id_file)?,
+        read_approle_file("openbao.role_id_file", &cfg.role_id_file)?,
+        read_approle_file("openbao.secret_id_file", &cfg.secret_id_file)?,
         cfg.kv_mount.clone(),
         cfg.prefix.clone(),
     )
     .context("build the OpenBao directory client")?;
     Ok(Arc::new(directory))
+}
+
+/// The directory again, as the writer of people's keys: the same AppRole, and a
+/// client of its own that logs in lazily like the reader's.
+fn open_key_store(cfg: &config::OpenBaoConfig) -> Result<Arc<OpenBaoAdmin>> {
+    let admin = OpenBaoAdmin::new_approle(
+        cfg.address.clone(),
+        cfg.approle_mount.clone(),
+        read_approle_file("openbao.role_id_file", &cfg.role_id_file)?,
+        read_approle_file("openbao.secret_id_file", &cfg.secret_id_file)?,
+        cfg.kv_mount.clone(),
+        cfg.prefix.clone(),
+    )
+    .context("build the OpenBao key store client")?;
+    Ok(Arc::new(admin))
+}
+
+fn read_approle_file(what: &str, path: &Path) -> Result<String> {
+    let value = std::fs::read_to_string(path)
+        .with_context(|| format!("read {what} {}", path.display()))?
+        .trim()
+        .to_string();
+    if value.is_empty() {
+        bail!("{what} {} is empty", path.display());
+    }
+    Ok(value)
 }

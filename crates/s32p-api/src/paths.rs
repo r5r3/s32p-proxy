@@ -24,8 +24,47 @@ pub const LOGIN: &str = "/v1/auth/login";
 /// `POST`, signed with a portal token — ends that token.
 pub const LOGOUT: &str = "/v1/auth/logout";
 
+/// `GET` — the caller's long-term keys, never a secret (companion §10.6).
+pub const CREDENTIALS_SELF: &str = "/v1/credentials/self";
+
+/// `POST`, signed with a portal token, with the password — a new long-term key.
+pub const CREDENTIALS: &str = "/v1/credentials";
+
+/// `DELETE`, signed with a portal token, with the password — one of the caller's
+/// keys. A route pattern, which [`credential`] fills in.
+///
+/// A key named `self` would share its path with [`CREDENTIALS_SELF`]. The two
+/// differ by method, and a person whose username is `self` is not one to plan
+/// for.
+pub const CREDENTIAL: &str = "/v1/credentials/{access_key}";
+
+/// `POST`, signed with a portal token, with the password — a new secret for one
+/// of the caller's keys. A route pattern, which [`credential_rotate`] fills in.
+pub const CREDENTIAL_ROTATE: &str = "/v1/credentials/{access_key}/rotate";
+
 /// Every route above, for tests and for a service that wants to log its surface.
-pub const ALL: &[&str] = &[BUCKETS, CONFLICTS, LOGIN, LOGOUT];
+pub const ALL: &[&str] = &[
+    BUCKETS,
+    CONFLICTS,
+    LOGIN,
+    LOGOUT,
+    CREDENTIALS_SELF,
+    CREDENTIALS,
+    CREDENTIAL,
+    CREDENTIAL_ROTATE,
+];
+
+const ACCESS_KEY: &str = "{access_key}";
+
+/// [`CREDENTIAL`] for one key. Access keys are path-safe by their charset.
+pub fn credential(access_key: &str) -> String {
+    CREDENTIAL.replace(ACCESS_KEY, access_key)
+}
+
+/// [`CREDENTIAL_ROTATE`] for one key.
+pub fn credential_rotate(access_key: &str) -> String {
+    CREDENTIAL_ROTATE.replace(ACCESS_KEY, access_key)
+}
 
 #[cfg(test)]
 mod tests {
@@ -37,6 +76,12 @@ mod tests {
             assert!(p.starts_with("/v1/"), "{p} is not under the versioned prefix");
             assert!(!p.ends_with('/'), "{p} has a trailing slash");
         }
+    }
+
+    #[test]
+    fn a_key_route_is_filled_in_with_the_key() {
+        assert_eq!(credential("alice-ci"), "/v1/credentials/alice-ci");
+        assert_eq!(credential_rotate("robert.redl"), "/v1/credentials/robert.redl/rotate");
     }
 
     #[test]

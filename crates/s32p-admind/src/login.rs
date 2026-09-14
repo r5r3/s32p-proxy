@@ -64,7 +64,6 @@
 //! login, the relaying agent, and the peer address. Never the password.
 
 use std::{
-    net::SocketAddr,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -87,6 +86,7 @@ use s32p_directory::directory::{
 };
 
 use crate::{
+    audit::Event,
     auth::{self, AuthState, Authenticated},
     provider::{AuthProvider, Identity, Person},
     ratelimit::{RateLimits, SourceKey, TooManyWaiting},
@@ -230,7 +230,10 @@ async fn login(State(state): State<LoginState>, request: Request) -> Response {
 }
 
 /// Steps 4 to 8: whether `password` makes `username` someone who may log in.
-async fn check(
+///
+/// Also the check a change to a key makes of the password it carries
+/// (`crate::credentials`), so the two cannot come to disagree.
+pub(crate) async fn check(
     state: &LoginState,
     username: &str,
     password: &str,
@@ -345,70 +348,8 @@ fn epoch_secs(t: SystemTime) -> u64 {
 
 /// Whole seconds, rounded up: a client that retries after exactly this long
 /// finds an allowance there.
-fn retry_after_secs(retry: Duration) -> u64 {
+pub(crate) fn retry_after_secs(retry: Duration) -> u64 {
     retry.as_secs() + u64::from(retry.subsec_nanos() > 0)
-}
-
-/// One audit event, filled in as the request reveals who is asking.
-struct Event {
-    action:   &'static str,
-    peer:     Option<SocketAddr>,
-    agent:    Option<String>,
-    typed:    Option<String>,
-    username: Option<String>,
-    uid:      Option<u32>,
-    token:    Option<String>,
-    waited:   Option<Duration>,
-}
-
-impl Event {
-    fn new(action: &'static str, peer: Option<SocketAddr>) -> Self {
-        Self {
-            action,
-            peer,
-            agent: None,
-            typed: None,
-            username: None,
-            uid: None,
-            token: None,
-            waited: None,
-        }
-    }
-
-    fn refuse(&self, code: ErrorCode, reason: &str) -> Response {
-        self.emit("refused", code.http_status(), reason);
-        auth::reply(code)
-    }
-
-    /// A refusal authentication has already answered.
-    fn refused_by(&self, response: Response, reason: &str) -> Response {
-        self.emit("refused", response.status(), reason);
-        response
-    }
-
-    fn succeed(&self, status: StatusCode) {
-        self.emit("success", status, "-");
-    }
-
-    fn emit(&self, outcome: &str, status: StatusCode, reason: &str) {
-        let shown = |value: Option<String>| value.unwrap_or_else(|| "-".to_string());
-        tracing::info!(
-            target: "audit",
-            action = %self.action,
-            outcome = %outcome,
-            status = status.as_u16(),
-            reason = %reason,
-            typed = %shown(self.typed.as_ref().map(|t| format!("{t:?}"))),
-            username = %shown(self.username.clone()),
-            uid = %shown(self.uid.map(|u| u.to_string())),
-            token = %shown(self.token.clone()),
-            waited_ms = %shown(self.waited.map(|w| w.as_millis().to_string())),
-            agent = %shown(self.agent.clone()),
-            peer = %shown(self.peer.map(|p| p.to_string())),
-            "{}",
-            self.action
-        );
-    }
 }
 
 #[cfg(test)]
@@ -522,7 +463,7 @@ mod tests {
             accounts,
         });
         let names = crate::host_pin::ServerNames::new(&[HOST.to_string()]).unwrap();
-        let router = crate::server::router(auth, ApiState::new(dir), login, names);
+        let router = crate::server::router(auth, ApiState::new(dir), login, names, None);
         Service { router, tokens, provider }
     }
 

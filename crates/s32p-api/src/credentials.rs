@@ -1,0 +1,171 @@
+//! `/v1/credentials`: a person's long-term keys (companion §10.6).
+//!
+//! Listing is a read any of the caller's credentials may sign, and never carries
+//! a secret. Creating, rotating and deleting a key each carry the password again
+//! and must be signed with a portal token (§8.6 measure 4). The responses to
+//! creating and rotating are the only ones on this API that carry a long-term
+//! key's secret, and they carry it once.
+
+use std::fmt;
+
+use s32p_directory::UserDoc;
+use serde::{Deserialize, Serialize};
+
+/// One of the caller's keys, as the profile page and `s32p keys` show it. Never
+/// its secret: the type has no field for one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyView {
+    pub access_key:            String,
+    /// When the key was created, in seconds since the Unix epoch. Absent for a
+    /// key created before the date was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_epoch_secs: Option<i64>,
+    /// When its secret last changed. Absent if it has not since it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotated_at_epoch_secs: Option<i64>,
+}
+
+impl From<&UserDoc> for KeyView {
+    fn from(key: &UserDoc) -> Self {
+        Self {
+            access_key:            key.access_key.clone(),
+            created_at_epoch_secs: key.created_at,
+            rotated_at_epoch_secs: key.rotated_at,
+        }
+    }
+}
+
+/// `GET /v1/credentials/self`: the caller's keys, sorted by access key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeysResponse {
+    pub keys:     Vec<KeyView>,
+    /// How many keys the caller may hold (`max_keys_per_user`), so a client can
+    /// say so before a creation is refused.
+    pub max_keys: u32,
+}
+
+/// `POST /v1/credentials`: a new key, named after the caller (companion §10.1).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateKeyRequest {
+    /// Absent, the key is named like the username; present, `<username>-<suffix>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suffix:   Option<String>,
+    pub password: String,
+}
+
+impl fmt::Debug for CreateKeyRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateKeyRequest")
+            .field("suffix", &self.suffix)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+/// `POST /v1/credentials/{access_key}/rotate` and
+/// `DELETE /v1/credentials/{access_key}`: the password, and nothing else.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasswordRequest {
+    pub password: String,
+}
+
+impl fmt::Debug for PasswordRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswordRequest").field("password", &"<redacted>").finish()
+    }
+}
+
+/// A key with its secret: the answer to creating one (`201`) and to rotating
+/// one (`200`), sent with `Cache-Control: no-store`. The secret is shown this
+/// once; nothing on the API returns it again (companion §8.6 measure 3).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssuedKey {
+    pub access_key:            String,
+    pub secret_key:            String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_epoch_secs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotated_at_epoch_secs: Option<i64>,
+}
+
+impl From<&UserDoc> for IssuedKey {
+    fn from(key: &UserDoc) -> Self {
+        Self {
+            access_key:            key.access_key.clone(),
+            secret_key:            key.secret_key.clone(),
+            created_at_epoch_secs: key.created_at,
+            rotated_at_epoch_secs: key.rotated_at,
+        }
+    }
+}
+
+impl fmt::Debug for IssuedKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IssuedKey")
+            .field("access_key", &self.access_key)
+            .field("secret_key", &"<redacted>")
+            .field("created_at_epoch_secs", &self.created_at_epoch_secs)
+            .field("rotated_at_epoch_secs", &self.rotated_at_epoch_secs)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use s32p_directory::KeyKind;
+
+    use super::*;
+
+    fn key() -> UserDoc {
+        UserDoc {
+            access_key: "alice-ci".into(),
+            secret_key: "the-secret".into(),
+            username:   "alice".into(),
+            uid:        4242,
+            gid:        4242,
+            kind:       KeyKind::LongTerm,
+            created_at: Some(1_700_000_000),
+            rotated_at: None,
+        }
+    }
+
+    #[test]
+    fn a_listed_key_carries_no_secret() {
+        let json = serde_json::to_value(KeyView::from(&key())).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"access_key": "alice-ci", "created_at_epoch_secs": 1_700_000_000})
+        );
+    }
+
+    #[test]
+    fn requests_take_their_fields_and_nothing_else() {
+        let create: CreateKeyRequest = serde_json::from_str(r#"{"password":"pw"}"#).unwrap();
+        assert_eq!((create.suffix, create.password.as_str()), (None, "pw"));
+        let create: CreateKeyRequest =
+            serde_json::from_str(r#"{"suffix":"ci","password":"pw"}"#).unwrap();
+        assert_eq!(create.suffix.as_deref(), Some("ci"));
+
+        for extra in [
+            r#"{"password":"pw","uid":0}"#,
+            r#"{"suffix":"ci","password":"pw","access_key":"bob"}"#,
+        ] {
+            assert!(serde_json::from_str::<CreateKeyRequest>(extra).is_err(), "{extra}");
+        }
+        assert!(serde_json::from_str::<PasswordRequest>(r#"{"password":"pw","x":1}"#).is_err());
+        assert!(serde_json::from_str::<PasswordRequest>(r#"{}"#).is_err());
+    }
+
+    #[test]
+    fn no_debug_form_shows_a_password_or_a_secret() {
+        let create = CreateKeyRequest { suffix: Some("ci".into()), password: "hunter2".into() };
+        let password = PasswordRequest { password: "hunter2".into() };
+        let issued = IssuedKey::from(&key());
+        for shown in [format!("{create:?}"), format!("{password:?}"), format!("{issued:?}")] {
+            assert!(!shown.contains("hunter2") && !shown.contains("the-secret"), "{shown}");
+        }
+        assert_eq!(issued.secret_key, "the-secret", "the response itself carries it");
+    }
+}

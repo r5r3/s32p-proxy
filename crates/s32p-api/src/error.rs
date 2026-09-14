@@ -89,6 +89,30 @@ pub enum ErrorCode {
     /// replayable here (companion §8.1). For an honest client it means one fix,
     /// the admin URL, which no other code would point at.
     MisdirectedRequest,
+    /// The password a key operation carried is wrong.
+    ///
+    /// Creating, rotating and deleting a key check the password again (companion
+    /// §8.6 measure 4). Not [`Self::InvalidCredentials`]: that says the request's
+    /// signature was refused, which a client reads as "the login has ended" —
+    /// and a typo must not log anyone out. It counts towards the username's
+    /// login delay all the same.
+    InvalidPassword,
+    /// A key operation was signed with a long-term key; it needs a portal token.
+    ///
+    /// Only a login can create, rotate or delete a key, so that a credential that
+    /// leaks cannot mint more of itself.
+    PortalTokenRequired,
+    /// The key name is already a key, or `passwd` gives it to another account
+    /// (companion §10.1: `alice-ci` may be a person).
+    KeyNameTaken,
+    /// The suffix cannot name a key: empty, or outside the access-key charset
+    /// once appended to the username.
+    InvalidKeyName,
+    /// The caller already holds `max_keys_per_user` keys.
+    TooManyKeys,
+    /// The key changed between reading and writing it, as when two rotations
+    /// race; nothing was written, and a retry reads it afresh.
+    ConcurrentChange,
 }
 
 impl ErrorCode {
@@ -108,6 +132,12 @@ impl ErrorCode {
         ErrorCode::Overloaded,
         ErrorCode::TooManyAttempts,
         ErrorCode::MisdirectedRequest,
+        ErrorCode::InvalidPassword,
+        ErrorCode::PortalTokenRequired,
+        ErrorCode::KeyNameTaken,
+        ErrorCode::InvalidKeyName,
+        ErrorCode::TooManyKeys,
+        ErrorCode::ConcurrentChange,
     ];
 
     /// The wire form — the same string serde produces, and the key the SPA's
@@ -125,6 +155,12 @@ impl ErrorCode {
             ErrorCode::Overloaded => "overloaded",
             ErrorCode::TooManyAttempts => "too_many_attempts",
             ErrorCode::MisdirectedRequest => "misdirected_request",
+            ErrorCode::InvalidPassword => "invalid_password",
+            ErrorCode::PortalTokenRequired => "portal_token_required",
+            ErrorCode::KeyNameTaken => "key_name_taken",
+            ErrorCode::InvalidKeyName => "invalid_key_name",
+            ErrorCode::TooManyKeys => "too_many_keys",
+            ErrorCode::ConcurrentChange => "concurrent_change",
         }
     }
 
@@ -147,6 +183,11 @@ impl ErrorCode {
             ErrorCode::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
             ErrorCode::TooManyAttempts => StatusCode::TOO_MANY_REQUESTS,
             ErrorCode::MisdirectedRequest => StatusCode::MISDIRECTED_REQUEST,
+            ErrorCode::InvalidPassword | ErrorCode::PortalTokenRequired => StatusCode::FORBIDDEN,
+            ErrorCode::KeyNameTaken | ErrorCode::TooManyKeys | ErrorCode::ConcurrentChange => {
+                StatusCode::CONFLICT
+            }
+            ErrorCode::InvalidKeyName => StatusCode::BAD_REQUEST,
         }
     }
 }
@@ -264,10 +305,16 @@ mod tests {
                 | ErrorCode::Internal
                 | ErrorCode::Overloaded
                 | ErrorCode::TooManyAttempts
-                | ErrorCode::MisdirectedRequest => {}
+                | ErrorCode::MisdirectedRequest
+                | ErrorCode::InvalidPassword
+                | ErrorCode::PortalTokenRequired
+                | ErrorCode::KeyNameTaken
+                | ErrorCode::InvalidKeyName
+                | ErrorCode::TooManyKeys
+                | ErrorCode::ConcurrentChange => {}
             }
         }
-        assert_eq!(ErrorCode::ALL.len(), 11, "a new variant belongs in ALL too");
+        assert_eq!(ErrorCode::ALL.len(), 17, "a new variant belongs in ALL too");
 
         // No duplicates, and no two variants sharing a wire form.
         let mut seen: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();

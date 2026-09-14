@@ -180,6 +180,17 @@ fn plan_key_index(
     report
 }
 
+/// What a key written without `upsert_user`'s trimming must already be.
+fn validate_key(key: &UserDoc) -> Result<()> {
+    if key.secret_key.is_empty() {
+        return Err(anyhow!("a key's secret must not be empty"));
+    }
+    if key.username.trim().is_empty() {
+        return Err(anyhow!("a key's username must not be empty"));
+    }
+    s32p_directory::validate_access_key(&key.access_key)
+}
+
 /// One claim as the index holds it.
 struct ClaimRow {
     owner_uid:  Option<u32>,
@@ -577,6 +588,72 @@ path "{kv_mount}/metadata/{prefix}/*" {{
 
         out.sort_by(|a, b| a.access_key.cmp(&b.access_key));
         Ok(out)
+    }
+
+    /// Every key `uid` holds: the entries of its key index whose document still
+    /// names that uid. An entry with nothing behind it, or naming another uid's
+    /// key, is what an interrupted write leaves (`DirectoryLayout::idx_uid_keys`),
+    /// and is skipped.
+    pub async fn keys_for_uid(&self, uid: u32) -> Result<Vec<UserDoc>> {
+        let index = self
+            .kv_get_opt::<KeyIndexDoc>(&self.layout.idx_uid_keys(uid))
+            .await?
+            .unwrap_or_default();
+        let mut keys = Vec::new();
+        for access_key in index.access_keys {
+            if s32p_directory::validate_access_key(&access_key).is_err() {
+                continue;
+            }
+            if let Some(key) = self.get_user(&access_key).await?
+                && key.uid == uid
+            {
+                keys.push(key);
+            }
+        }
+        Ok(keys)
+    }
+
+    /// A key and the KV version it was read at, for
+    /// [`Self::replace_user_if_unchanged`]. `None`, without a request, for a
+    /// name that could not be a key.
+    pub async fn get_user_versioned(&self, access_key: &str) -> Result<Option<(UserDoc, u64)>> {
+        if s32p_directory::validate_access_key(access_key).is_err() {
+            return Ok(None);
+        }
+        let path = self.layout.user(access_key);
+        let read = self.client.kv2_read_with_meta::<UserDoc>(&self.kv_mount, &path).await?;
+        Ok(read.map(|(key, meta)| (key, meta.version)))
+    }
+
+    /// Store a new key only if no key has its name — check-and-set `0` — so two
+    /// creations of one name cannot both believe they won, and neither
+    /// overwrites a key it never read (companion §10.2). `false` if the name is
+    /// taken.
+    ///
+    /// The index entry is added first, as by every write. A name already taken is
+    /// refused before that; one taken in the moment between leaves an entry that
+    /// readers skip and `reindex_keys` removes.
+    pub async fn create_user_if_absent(&self, key: &UserDoc) -> Result<bool> {
+        validate_key(key)?;
+        if self.get_user(&key.access_key).await?.is_some() {
+            return Ok(false);
+        }
+        self.key_index_update(key.uid, &key.access_key, true).await?;
+        let path = self.layout.user(&key.access_key);
+        Ok(self.client.kv2_write_cas(&self.kv_mount, &path, key, 0).await? == CasOutcome::Written)
+    }
+
+    /// Replace a key only if it is still at `version`, so a concurrent rotation
+    /// fails instead of silently winning (companion §10.2). `false` if it changed.
+    ///
+    /// For a key read at `version`, and so under the same uid; its index entry is
+    /// made sure of all the same.
+    pub async fn replace_user_if_unchanged(&self, key: &UserDoc, version: u64) -> Result<bool> {
+        validate_key(key)?;
+        self.key_index_update(key.uid, &key.access_key, true).await?;
+        let path = self.layout.user(&key.access_key);
+        let outcome = self.client.kv2_write_cas(&self.kv_mount, &path, key, version).await?;
+        Ok(outcome == CasOutcome::Written)
     }
 
     /* -------------------------- Canonical names -------------------------- */

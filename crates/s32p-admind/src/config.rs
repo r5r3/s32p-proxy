@@ -54,6 +54,29 @@ pub struct AdmindConfig {
     /// §8.3, §8.5, §10.3).
     #[serde(default)]
     pub auth: AuthConfig,
+
+    /// People's long-term keys (companion §10.1, §10.6).
+    #[serde(default)]
+    pub credentials: CredentialsConfig,
+}
+
+/// The ceiling on `credentials.max_keys_per_user`.
+const MAX_KEYS_PER_USER: u32 = 100;
+
+/// People's long-term keys. Every key is optional; an absent one takes the value
+/// §11 documents.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CredentialsConfig {
+    /// Long-term keys one person may hold. A service's credential under the
+    /// same uid is not counted.
+    pub max_keys_per_user: u32,
+}
+
+impl Default for CredentialsConfig {
+    fn default() -> Self {
+        Self { max_keys_per_user: 5 }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -416,6 +439,9 @@ impl AdmindConfig {
         if self.auth.never_login.iter().any(|name| name.trim().is_empty()) {
             bail!("auth.never_login must not contain an empty name");
         }
+        if !(1..=MAX_KEYS_PER_USER).contains(&self.credentials.max_keys_per_user) {
+            bail!("credentials.max_keys_per_user must be between 1 and {MAX_KEYS_PER_USER}");
+        }
 
         if let Some(ldap) = &self.ldap {
             ldap.validate()?;
@@ -528,7 +554,7 @@ openbao:
         // and a setting from a later version both land here.
         for extra in [
             "requred_group: s3-users\n",
-            "credentials:\n  max_keys_per_user: 5\n",
+            "credentials:\n  deprovision:\n    grace_days: 30\n",
             "auth:\n  rate_limit:\n    per_source: { per_hour: 60 }\n",
             "sharing:\n  deny_groups: [users]\n",
             "auth:\n  portal_tokens:\n    idle_sec: 60\n",
@@ -640,6 +666,25 @@ openbao:
             ))
             .expect_err(&format!("must refuse {limit:?}"));
             assert!(format!("{err:#}").contains(named), "{limit:?}: {err:#}");
+        }
+    }
+
+    #[test]
+    fn the_key_limit_defaults_to_five_and_a_useless_one_is_refused() {
+        let cfg = AdmindConfig::from_yaml_str(MINIMAL).expect("parse");
+        assert_eq!(cfg.credentials.max_keys_per_user, 5);
+        let cfg = AdmindConfig::from_yaml_str(&format!(
+            "{MINIMAL}credentials:\n  max_keys_per_user: 2\n"
+        ))
+        .expect("parse");
+        assert_eq!(cfg.credentials.max_keys_per_user, 2);
+
+        for limit in ["0", "101"] {
+            let err = AdmindConfig::from_yaml_str(&format!(
+                "{MINIMAL}credentials:\n  max_keys_per_user: {limit}\n"
+            ))
+            .expect_err(limit);
+            assert!(format!("{err:#}").contains("max_keys_per_user must be between"), "{err:#}");
         }
     }
 
