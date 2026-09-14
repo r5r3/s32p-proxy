@@ -59,3 +59,7 @@ def s32p_ctl_binary() -> Path:
 
 def admind_binary() -> Path:
     return _required_binary("s32p-admind")
+
+
+def s32p_binary() -> Path:
+    return _required_binary("s32p")

@@ -56,7 +56,7 @@ def _port_open(host: str, port: int, timeout: float = 0.25, *, tls: bool = False
 
     Certificate validation is deliberately skipped: this asks "is the
     listener accepting connections", not "is the cert trustworthy", and
-    the harness cert is self-signed anyway.
+    the harness cert is from a throwaway test CA anyway.
     """
     try:
         with closing(socket.create_connection((host, port), timeout=timeout)) as raw:

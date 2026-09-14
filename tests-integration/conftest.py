@@ -17,7 +17,6 @@ import os
 import pwd
 import shutil
 import socket
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,6 +29,7 @@ from s32p_test.clients.capabilities import Capability
 from s32p_test.directory import Bucket, Grant, User
 from s32p_test.openbao import OpenBaoServer
 from s32p_test.proxy import ProxyHarness
+from s32p_test.tls import Pki, PkiUnavailable, make_pki
 
 
 # Fixed test credentials. Stable across runs so an interrupted test leaves
@@ -766,43 +766,39 @@ TLS_BUCKET = "tls-bucket"
 
 
 @pytest.fixture(scope="session")
-def tls_material(tmp_path_factory) -> tuple[Path, Path]:
-    """Self-signed cert + key for the TLS listener.
-
-    Generated per run rather than checked in: a committed cert expires, and
-    its key would be a private key living in the repo. `openssl` ships in the
-    pixi env, so this costs no extra dependency.
+def tls_pki(tmp_path_factory) -> Pki:
+    """A test CA and the server certificate it signed (`s32p_test.tls`).
 
     The SANs cover both addressing styles — the loopback IP for path-style,
     the nip.io wildcard for virtual-hosted. A wildcard matches one label
     only, so a bucket name containing a dot would not verify under virtual
     addressing.
     """
-    if shutil.which("openssl") is None:
-        pytest.skip("openssl not on PATH; cannot generate TLS material")
+    try:
+        return make_pki(
+            tmp_path_factory.mktemp("tls"),
+            sans=(
+                "IP:127.0.0.1",
+                "DNS:localhost",
+                f"DNS:{VIRTUAL_HOSTED_SUFFIX}",
+                f"DNS:*.{VIRTUAL_HOSTED_SUFFIX}",
+            ),
+        )
+    except PkiUnavailable as e:
+        pytest.skip(f"cannot generate TLS material: {e}")
 
-    d = tmp_path_factory.mktemp("tls")
-    cert, key = d / "cert.pem", d / "key.pem"
-    proc = subprocess.run(
-        [
-            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-            "-keyout", str(key), "-out", str(cert),
-            "-days", "30", "-subj", "/CN=s32p-test",
-            "-addext",
-            "subjectAltName=IP:127.0.0.1,DNS:localhost,"
-            f"DNS:{VIRTUAL_HOSTED_SUFFIX},DNS:*.{VIRTUAL_HOSTED_SUFFIX}",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
-        pytest.skip(f"openssl could not generate TLS material: {proc.stderr.strip()}")
 
-    # The proxy puts the key through its secret-file check (owner-only mode,
-    # owned by the proxy uid) and refuses to start otherwise; openssl writes
-    # 0644 by default.
-    key.chmod(0o600)
-    return cert, key
+@pytest.fixture(scope="session")
+def tls_material(tls_pki) -> tuple[Path, Path]:
+    """Certificate chain + key for a TLS listener. The chain holds the CA, so
+    a Python or curl client can trust the certificate file as it is."""
+    return tls_pki.cert, tls_pki.key
+
+
+@pytest.fixture(scope="session")
+def tls_ca(tls_pki) -> Path:
+    """The CA alone, for a client that pins one — `s32p --ca-file`."""
+    return tls_pki.ca
 
 
 @pytest.fixture(scope="session")

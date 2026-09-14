@@ -114,7 +114,7 @@ def test_the_certificate_is_the_configured_one(admind, tls_material):
 def test_an_untrusted_certificate_is_not_silently_accepted(admind):
     """The counterpart: verification is real. A client with the wrong trust
     store fails, rather than getting a connection it believes is verified."""
-    ctx = ssl.create_default_context()  # system trust store; the harness cert is self-signed
+    ctx = ssl.create_default_context()  # system trust store; the harness CA is not in it
     # Connected outside `pytest.raises`, so only the handshake can satisfy it.
     raw = socket.create_connection((admind.host, admind.port), timeout=10)
     with raw, pytest.raises(ssl.SSLCertVerificationError):
