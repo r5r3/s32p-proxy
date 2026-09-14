@@ -204,7 +204,10 @@ impl DirectoryLayout {
     /// It may name too much, never too little. Every write adds a key's entry
     /// before the key's document is written and removes it only after the
     /// document is deleted, so an interruption leaves an entry with nothing
-    /// behind it, never a key its index does not name. A reader therefore drops
+    /// behind it, never a key its index does not name. A write makes sure of the
+    /// entry again after the document, and a removal reads the document again
+    /// after the entry, so a key deleted and written again at once keeps its
+    /// entry whichever finishes last. A reader therefore drops
     /// entries whose document is missing or names another uid, and
     /// `s32p-ctl reindex-keys` prunes them.
     pub fn idx_uid_keys(&self, uid: u32) -> String {

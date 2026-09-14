@@ -197,9 +197,10 @@ async fn create(
         Ok(held) => held,
         Err(e) => return failed(&event, "listing the caller's keys failed", &e),
     };
-    // A service's credential under the same uid is the operator's, not the
-    // person's to count.
-    if held.iter().filter(|key| key.kind == KeyKind::LongTerm).count() >= state.max_keys as usize {
+    // Counted as listed. A service's credential under the same uid is the
+    // operator's, and a key naming another username a previous holder's of the
+    // uid: this person can neither see nor delete either.
+    if held.iter().filter(|key| owned_by(key, &who)).count() >= state.max_keys as usize {
         return event.refuse(ErrorCode::TooManyKeys, "max_keys_per_user");
     }
 
@@ -966,8 +967,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn no_one_holds_more_than_max_keys_per_user() {
-        // A service credential under the same uid is not counted.
-        let keys = Memory::with(&[key("webui", ALICE, "alice", KeyKind::Service)]);
+        // Neither a service credential under the same uid nor a key a previous
+        // holder of the uid left is counted: neither is listed to this person.
+        let keys = Memory::with(&[
+            key("webui", ALICE, "alice", KeyKind::Service),
+            key("olduser-ci", ALICE, "olduser", KeyKind::LongTerm),
+        ]);
         let service = service_with(keys.clone(), 2, true);
         for suffix in [None, Some("ci")] {
             let body = create_body(suffix, PASSWORD);
@@ -979,7 +984,7 @@ mod tests {
         let answered =
             answer(&service, signed("POST", paths::CREDENTIALS, &body, &token(&service))).await;
         assert_eq!(answered, code(ErrorCode::TooManyKeys));
-        assert_eq!(keys.names(), ["alice", "alice-ci", "webui"]);
+        assert_eq!(keys.names(), ["alice", "alice-ci", "olduser-ci", "webui"]);
     }
 
     #[tokio::test(start_paused = true)]

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import pwd
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
@@ -748,6 +749,59 @@ def test_keys_added_at_once_are_all_indexed(claim_dir, openbao_server):
     assert _key_index(openbao_server, claim_dir, OWNER) == sorted(keys)
 
 
+def test_a_key_removed_and_added_at_once_is_indexed_whenever_it_exists(
+    claim_dir, openbao_server
+):
+    """A removal takes the entry out after the document; an addition that
+    lands in between finds the entry still there, writes the document, and
+    loses the entry to the removal — a key its owner cannot list and the
+    `max_keys_per_user` count does not see. Each round starts the two at a
+    different offset, since the window is a few round trips wide."""
+    for offset_ms in range(40):
+        _key(claim_dir, "k-churn", OWNER)
+
+        def add(delay=offset_ms / 1000):
+            time.sleep(delay)
+            try:
+                _key(claim_dir, "k-churn", OWNER, secret=f"secret-{delay}")
+            except CtlError as e:
+                # Refused as changed meanwhile, which writes nothing.
+                assert "changed while" in e.stderr, e.stderr
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            removed = pool.submit(claim_dir.rm_user, "k-churn")
+            added = pool.submit(add)
+            removed.result()
+            added.result()
+
+        if _kv_get(openbao_server, claim_dir, "users/k-churn") is not None:
+            index = _key_index(openbao_server, claim_dir, OWNER) or []
+            assert "k-churn" in index, f"offset {offset_ms} ms: stored but not indexed"
+
+
+def test_a_key_is_written_only_over_the_version_it_was_read_at(claim_dir, openbao_server):
+    """`user add` writes with check-and-set against the version it read, so a
+    rotation or deletion made in between is refused rather than undone. A key
+    soft-deleted with `bao kv delete` reads as none yet keeps its versions — a
+    difference no blind write would notice — and is refused with the way out."""
+    _key(claim_dir, "k-soft", OWNER)
+    r = requests.delete(
+        _kv(openbao_server, claim_dir, "data", "users/k-soft"),
+        headers={"X-Vault-Token": openbao_server.root_token},
+        timeout=5,
+    )
+    r.raise_for_status()
+
+    with pytest.raises(CtlError) as exc:
+        _key(claim_dir, "k-soft", OWNER, secret="second-secret")
+    assert "changed while it was being written" in exc.value.stderr
+    assert "s32p-ctl user rm" in exc.value.stderr
+
+    claim_dir.rm_user("k-soft")
+    _key(claim_dir, "k-soft", OWNER, secret="second-secret")
+    assert _kv_get(openbao_server, claim_dir, "users/k-soft")["secret_key"] == "second-secret"
+
+
 def test_a_key_given_another_uid_moves_to_that_uids_index(claim_dir, openbao_server):
     _key(claim_dir, "k-mover", OWNER)
     # `--force`: the test's username has no passwd entry, which `user edit`
@@ -860,3 +914,24 @@ def test_re_adding_a_scoped_key_keeps_its_scope(claim_dir, openbao_server):
     again = _kv_get(openbao_server, claim_dir, "users/k-scoped")
     assert again["secret_key"] == "second-secret"
     assert again["scope"] == ["bkt-one"]
+
+
+def test_re_adding_a_service_credential_keeps_it_one_unless_told(claim_dir, openbao_server):
+    """Added again to replace its secret, a service credential must not become a
+    person's key, which the person under its uid could then list, rotate and
+    delete."""
+
+    def add(*flags: str, secret: str) -> None:
+        claim_dir._run(
+            "user", "add", *flags,
+            "--access-key", "k-svc", "--secret-key", secret,
+            "--username", "webui", "--uid", str(OWNER), "--gid", str(OWNER),
+        )
+
+    add("--service", secret="one")
+    add(secret="two")
+    doc = _kv_get(openbao_server, claim_dir, "users/k-svc")
+    assert doc["secret_key"] == "two" and doc["kind"] == "service", doc
+
+    add("--long-term", secret="three")
+    assert "kind" not in _kv_get(openbao_server, claim_dir, "users/k-svc")

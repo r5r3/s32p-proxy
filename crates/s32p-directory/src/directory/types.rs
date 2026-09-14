@@ -38,6 +38,23 @@ pub struct UserDoc {
     pub scope:      Option<Vec<String>>,
 }
 
+impl UserDoc {
+    /// Keep from `stored`, the key this document is written over, what writing a
+    /// key again must not change: when it was created, and its scope unless this
+    /// document gives one. A new secret is a rotation, whoever writes it, and is
+    /// stamped; the same secret keeps the stored stamp. The kind is the writer's
+    /// to give.
+    pub fn keep_from(&mut self, stored: &UserDoc) {
+        self.created_at = stored.created_at.or(self.created_at);
+        self.scope = self.scope.take().or_else(|| stored.scope.clone());
+        self.rotated_at = if stored.secret_key != self.secret_key {
+            Some(now_unix())
+        } else {
+            self.rotated_at.or(stored.rotated_at)
+        };
+    }
+}
+
 /// What a key is for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -229,5 +246,37 @@ mod tests {
             // An empty scope is a key that sees nothing, not an unscoped one.
             assert_eq!(back.scope, Some(scope));
         }
+    }
+
+    #[test]
+    fn a_key_written_again_keeps_its_date_and_scope_and_dates_a_new_secret() {
+        let stored = UserDoc {
+            created_at: Some(1_600_000_000),
+            rotated_at: Some(1_650_000_000),
+            scope: Some(vec!["b-1".into()]),
+            ..serde_json::from_str(BEFORE_THE_KEY_FIELDS).unwrap()
+        };
+        let written = |secret_key: &str, scope: Option<Vec<String>>| {
+            let mut doc = UserDoc {
+                secret_key: secret_key.into(),
+                created_at: Some(now_unix()),
+                scope,
+                ..stored.clone()
+            };
+            doc.rotated_at = None;
+            doc.keep_from(&stored);
+            doc
+        };
+
+        let same = written(&stored.secret_key, None);
+        assert_eq!(same.created_at, stored.created_at, "created once");
+        assert_eq!(same.scope, stored.scope, "no scope given keeps the stored one");
+        assert_eq!(same.rotated_at, stored.rotated_at, "the same secret rotated nothing");
+
+        let before = now_unix();
+        let rotated = written("another-secret", Some(vec![]));
+        assert_eq!(rotated.created_at, stored.created_at);
+        assert_eq!(rotated.scope, Some(vec![]), "a scope given is the one written");
+        assert!(rotated.rotated_at.is_some_and(|at| at >= before), "{:?}", rotated.rotated_at);
     }
 }

@@ -679,9 +679,26 @@ struct UserAddArgs {
     gid: Option<u32>,
 
     /// A service's credential, such as the web UI backend's, rather than a
-    /// person's key: never listed or managed as one of that account's keys.
-    #[arg(long)]
+    /// person's key: never listed or managed as one of that account's keys. A
+    /// key that already exists keeps its kind unless this or --long-term is given.
+    #[arg(long, conflicts_with = "long_term")]
     service: bool,
+
+    /// A person's key, which a new key is anyway: given, it turns an existing
+    /// service credential into one.
+    #[arg(long)]
+    long_term: bool,
+}
+
+/// A key written again stays a person's key or a service's credential unless
+/// `user add` was told which: re-adding a service credential to replace its
+/// secret must not hand it to the person whose uid it runs as.
+fn keep_kind(user: &mut UserDoc, kind_given: bool, stored: Option<&UserDoc>) {
+    if let Some(stored) = stored
+        && !kind_given
+    {
+        user.kind = stored.kind;
+    }
 }
 
 /// Fill in the fields `user add` can derive from `--username`, so creating a
@@ -737,7 +754,7 @@ fn resolve_user_add(args: UserAddArgs) -> Result<(UserDoc, Option<String>)> {
         gid,
         kind,
         // For a key that already exists, the stored date is kept
-        // (`OpenBaoAdmin::upsert_user`).
+        // (`UserDoc::keep_from`).
         created_at: Some(s32p_directory::now_unix()),
         rotated_at: None,
         // A key that already exists keeps its stored scope.
@@ -1023,7 +1040,12 @@ fn parse_grant(s: &str) -> Result<AclEntry> {
 
 /* ------------------- YAML backend operations ------------------- */
 
-fn yaml_user_upsert(doc: &mut DirectoryFileV1, user: UserDoc) {
+/// A key already in the file keeps what `OpenBaoAdmin::upsert_user` keeps of a
+/// stored one (`UserDoc::keep_from`), so the two backends agree on a re-add.
+fn yaml_user_upsert(doc: &mut DirectoryFileV1, mut user: UserDoc) {
+    if let Some(stored) = doc.users.iter().find(|u| u.access_key == user.access_key) {
+        user.keep_from(stored);
+    }
     doc.users.retain(|u| u.access_key != user.access_key);
     doc.users.push(user);
     doc.users.sort_by(|a, b| a.access_key.cmp(&b.access_key));
@@ -1665,7 +1687,8 @@ async fn async_main() -> Result<()> {
 
         Cmd::User(sub) => match sub {
             UserCmd::Add(args) => {
-                let (user, generated_secret) = resolve_user_add(args)?;
+                let kind_given = args.service || args.long_term;
+                let (mut user, generated_secret) = resolve_user_add(args)?;
                 let summary = format!(
                     "user {} uid={} gid={} access_key={}",
                     user.username, user.uid, user.gid, user.access_key
@@ -1674,11 +1697,17 @@ async fn async_main() -> Result<()> {
                 match backend {
                     Backend::Openbao => {
                         let admin = openbao_admin(&openbao).await?;
-                        admin.upsert_user(user).await?;
+                        let stored = admin.get_user_versioned(&user.access_key).await?;
+                        keep_kind(&mut user, kind_given, stored.as_ref().map(|(key, _)| key));
+                        admin
+                            .upsert_user_at(user, stored.map_or(0, |(_, version)| version))
+                            .await?;
                     }
                     Backend::Yaml => {
                         let path = require_yaml_path(&yaml_path)?;
                         let mut doc = load_yaml_or_default(&path)?;
+                        let stored = doc.users.iter().find(|u| u.access_key == user.access_key);
+                        keep_kind(&mut user, kind_given, stored);
                         yaml_user_upsert(&mut doc, user);
                         save_directory_yaml_file(path.to_str().unwrap(), &doc)?;
                     }
@@ -1727,11 +1756,19 @@ async fn async_main() -> Result<()> {
             },
             UserCmd::Edit(args) => {
                 let ak = args.access_key.trim().to_string();
-                let existing = match backend {
-                    Backend::Openbao => openbao_admin(&openbao).await?.get_user(&ak).await?,
+                // With the version read, so that the write is refused if the key
+                // changes before it.
+                let (existing, version) = match backend {
+                    Backend::Openbao => {
+                        match openbao_admin(&openbao).await?.get_user_versioned(&ak).await? {
+                            Some((key, version)) => (Some(key), version),
+                            None => (None, 0),
+                        }
+                    }
                     Backend::Yaml => {
                         let path = require_yaml_path(&yaml_path)?;
-                        load_yaml_or_default(&path)?.users.into_iter().find(|u| u.access_key == ak)
+                        let doc = load_yaml_or_default(&path)?;
+                        (doc.users.into_iter().find(|u| u.access_key == ak), 0)
                     }
                 };
                 let Some(existing) = existing else {
@@ -1767,7 +1804,7 @@ async fn async_main() -> Result<()> {
 
                 match backend {
                     Backend::Openbao => {
-                        openbao_admin(&openbao).await?.upsert_user(user).await?;
+                        openbao_admin(&openbao).await?.upsert_user_at(user, version).await?;
                     }
                     Backend::Yaml => {
                         let path = require_yaml_path(&yaml_path)?;
@@ -2664,6 +2701,7 @@ mod tests {
             uid:        Some(1001),
             gid:        Some(2002),
             service:    false,
+            long_term:  false,
         }
     }
 
@@ -2678,6 +2716,48 @@ mod tests {
         let (service, _) =
             resolve_user_add(UserAddArgs { service: true, ..args("webui") }).expect("resolve");
         assert_eq!(service.kind, KeyKind::Service);
+    }
+
+    #[test]
+    fn a_key_added_again_keeps_its_kind_unless_told() {
+        let stored =
+            UserDoc { kind: KeyKind::Service, ..resolve_user_add(args("webui")).unwrap().0 };
+
+        let (mut again, _) = resolve_user_add(args("webui")).expect("resolve");
+        keep_kind(&mut again, false, Some(&stored));
+        assert_eq!(again.kind, KeyKind::Service, "re-adding a service credential");
+
+        let (mut told, _) =
+            resolve_user_add(UserAddArgs { long_term: true, ..args("webui") }).expect("resolve");
+        keep_kind(&mut told, true, Some(&stored));
+        assert_eq!(told.kind, KeyKind::LongTerm, "--long-term");
+
+        let (mut new, _) = resolve_user_add(args("alice")).expect("resolve");
+        keep_kind(&mut new, false, None);
+        assert_eq!(new.kind, KeyKind::LongTerm, "a new key");
+    }
+
+    #[test]
+    fn a_yaml_key_added_again_keeps_what_an_openbao_one_keeps() {
+        let (mut stored, _) = resolve_user_add(args("alice")).expect("resolve");
+        stored.created_at = Some(1_600_000_000);
+        stored.scope = Some(vec!["b-1".into()]);
+        let mut doc = DirectoryFileV1 {
+            version: 1,
+            users:   vec![stored.clone()],
+            buckets: vec![],
+            aliases: Default::default(),
+        };
+
+        // A fresh secret, as `user add` without --secret-key generates.
+        let (again, _) = resolve_user_add(args("alice")).expect("resolve");
+        yaml_user_upsert(&mut doc, again.clone());
+
+        let [written] = doc.users.as_slice() else { panic!("{:?}", doc.users) };
+        assert_eq!(written.secret_key, again.secret_key);
+        assert_eq!(written.created_at, stored.created_at, "created once");
+        assert_eq!(written.scope, stored.scope, "not widened");
+        assert!(written.rotated_at.is_some(), "a new secret is a rotation");
     }
 
     #[test]

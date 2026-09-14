@@ -23,7 +23,7 @@ import yaml
 from botocore.client import Config
 from botocore.exceptions import ClientError
 
-from s32p_test.directory import Bucket, Grant, User
+from s32p_test.directory import Bucket, Grant, User, YamlDirectory
 from s32p_test.proxy import ProxyHarness
 
 FULL = ("SCOPEFULLKEY", "scope-full-secret")  # a test fixture, not a real secret
@@ -106,3 +106,29 @@ def test_a_scoped_key_reaches_its_scope_and_nothing_else(harness):
     # The same person's unscoped key, with a worker of its own, still reaches it.
     full = _s3(harness, FULL)
     assert full.get_object(Bucket=OUTSIDE, Key="hello.txt")["Body"].read() == OUTSIDE.encode()
+
+
+def test_re_adding_a_yaml_key_keeps_its_scope_date_and_kind(tmp_path):
+    """`s32p-ctl user add` over a key already in a YAML directory keeps what it
+    keeps of an OpenBao one: re-adding a scoped key must not widen it, nor a
+    service credential hand it to the person under its uid."""
+    d = YamlDirectory(tmp_path / "directory.yaml")
+
+    def add(*flags: str, secret: str) -> None:
+        # uid and gid given, so no passwd entry is needed.
+        d._run(
+            "user", "add", *flags,
+            "--access-key", "YAMLKEY", "--secret-key", secret,
+            "--username", "webui", "--uid", "424242", "--gid", "424242",
+        )
+
+    add("--service", secret="one")
+    doc = yaml.safe_load(d.path.read_text())
+    doc["users"][0].update(scope=[INSIDE], created_at=1_600_000_000)
+    d.path.write_text(yaml.safe_dump(doc))
+
+    add(secret="two")
+    [again] = yaml.safe_load(d.path.read_text())["users"]
+    assert again["secret_key"] == "two", again
+    assert again["scope"] == [INSIDE] and again["kind"] == "service", again
+    assert again["created_at"] == 1_600_000_000 and again["rotated_at"] > 1_600_000_000, again

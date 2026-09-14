@@ -454,6 +454,22 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         ))
     }
 
+    /// Take `access_key` out of `uid`'s key index once its document no longer
+    /// names `uid`. `false` if it was not there, or had to be put back.
+    ///
+    /// A write of the key racing this can find the entry still there, store the
+    /// document and make sure of the entry again, all before this takes it out.
+    /// So the document is read again afterwards, and the entry put back if it
+    /// names `uid`: whichever of the two finishes last, a key keeps its entry.
+    async fn key_index_remove(&self, uid: u32, access_key: &str) -> Result<bool> {
+        let removed = self.key_index_update(uid, access_key, false).await?;
+        if self.get_user(access_key).await?.is_some_and(|key| key.uid == uid) {
+            self.key_index_update(uid, access_key, true).await?;
+            return Ok(false);
+        }
+        Ok(removed)
+    }
+
     /// Every uid's key index, with the time each was last written.
     async fn list_key_index_rows(&self) -> Result<Vec<KeyIndexRow>> {
         let mut out = Vec::new();
@@ -482,7 +498,24 @@ path "{kv_mount}/metadata/{prefix}/*" {{
 
     /* ----------------------------- Users ----------------------------- */
 
-    pub async fn upsert_user(&self, mut user: UserDoc) -> Result<()> {
+    /// Store a key, whether or not one by its name exists. A stored one keeps
+    /// what writing it again must not change (`UserDoc::keep_from`). Refused,
+    /// with nothing written, if another write changes the key between this
+    /// one's read and its write.
+    pub async fn upsert_user(&self, user: UserDoc) -> Result<()> {
+        self.write_user(user, None).await
+    }
+
+    /// [`Self::upsert_user`] for a caller that read the key first, at `version`
+    /// (`0`: there was none), and built `user` from it: refused, with nothing
+    /// written, if the key has changed since. Otherwise a rotation or deletion
+    /// made in between would be undone by a document built from the key it
+    /// replaced.
+    pub async fn upsert_user_at(&self, user: UserDoc, version: u64) -> Result<()> {
+        self.write_user(user, Some(version)).await
+    }
+
+    async fn write_user(&self, mut user: UserDoc, read_at: Option<u64>) -> Result<()> {
         if user.secret_key.trim().is_empty() {
             return Err(anyhow!("user.secret_key must not be empty"));
         }
@@ -499,33 +532,54 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         // user can always be named by a grant. Rejects empty too.
         s32p_directory::validate_access_key(&user.access_key)?;
 
-        let path = self.layout.user(&user.access_key);
-        let previous = self.kv_get_opt::<UserDoc>(&path).await?;
-        if let Some(prev) = &previous {
-            // A key is created once: re-adding or editing it keeps the date. A
-            // new secret is a rotation, whoever writes it.
-            user.created_at = prev.created_at.or(user.created_at);
-            // `user add` and `user edit` have no scope to give, and re-adding a
-            // key must not silently widen it: a stored scope stays.
-            user.scope = user.scope.take().or_else(|| prev.scope.clone());
-            user.rotated_at = if prev.secret_key != user.secret_key {
-                Some(now_unix())
-            } else {
-                user.rotated_at.or(prev.rotated_at)
+        let (uid, access_key) = (user.uid, user.access_key.clone());
+        let path = self.layout.user(&access_key);
+        let (previous, version) =
+            match self.client.kv2_read_with_meta::<UserDoc>(&self.kv_mount, &path).await? {
+                Some((doc, meta)) => (Some(doc), meta.version),
+                None => (None, 0),
             };
+        let changed = || {
+            // A soft-deleted key reads as none, but its versions still make
+            // check-and-set `0` fail, however often it is tried.
+            let deleted = if version == 0 {
+                " (a key deleted with `bao kv delete` keeps its versions: remove it with \
+                 `s32p-ctl user rm` first)"
+            } else {
+                ""
+            };
+            anyhow!(
+                "key {access_key} changed while it was being written, and nothing was written; \
+                 try again{deleted}"
+            )
+        };
+        if read_at.is_some_and(|read_at| read_at != version) {
+            return Err(changed());
+        }
+        if let Some(prev) = &previous {
+            // `user add` and `user edit` have no scope to give, and re-adding a
+            // key must not silently widen it.
+            user.keep_from(prev);
         }
 
         // Before the document, so no key is ever stored where its owner's index
         // cannot find it (`DirectoryLayout::idx_uid_keys`).
-        self.key_index_update(user.uid, &user.access_key, true).await?;
-        let (uid, access_key) = (user.uid, user.access_key.clone());
-        self.kv_put(&path, &user).await?;
+        self.key_index_update(uid, &access_key, true).await?;
+        // Over the version read only: a blind write puts back a key deleted, or
+        // a secret rotated, since then.
+        if self.client.kv2_write_cas(&self.kv_mount, &path, &user, version).await?
+            == CasOutcome::Conflict
+        {
+            return Err(changed());
+        }
+        // Once more after it, for a removal racing this write (`key_index_remove`).
+        self.key_index_update(uid, &access_key, true).await?;
         // After it: until the document named another uid, the old one held the
         // key.
         if let Some(prev) = previous
             && prev.uid != uid
         {
-            self.key_index_update(prev.uid, &access_key, false).await?;
+            self.key_index_remove(prev.uid, &access_key).await?;
         }
         Ok(())
     }
@@ -567,7 +621,7 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         self.kv_delete_metadata(&self.layout.idx_access_key(ak)).await?;
         // After the document, like every removal from the key index.
         if let Some(stored) = stored {
-            self.key_index_update(stored.uid, ak, false).await?;
+            self.key_index_remove(stored.uid, ak).await?;
         }
         Ok(())
     }
@@ -643,7 +697,12 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         }
         self.key_index_update(key.uid, &key.access_key, true).await?;
         let path = self.layout.user(&key.access_key);
-        Ok(self.client.kv2_write_cas(&self.kv_mount, &path, key, 0).await? == CasOutcome::Written)
+        if self.client.kv2_write_cas(&self.kv_mount, &path, key, 0).await? == CasOutcome::Conflict {
+            return Ok(false);
+        }
+        // Once more after it, for a removal racing this write (`key_index_remove`).
+        self.key_index_update(key.uid, &key.access_key, true).await?;
+        Ok(true)
     }
 
     /// Replace a key only if it is still at `version`, so a concurrent rotation
@@ -1165,8 +1224,8 @@ path "{kv_mount}/metadata/{prefix}/*" {{
     /// `users` is every key document, listed by the caller. Stale entries are
     /// removed only from an index older than `min_age_secs` (see
     /// `plan_key_index`), and each is re-read first, so a key created since the
-    /// listing keeps its entry. That leaves one window — a key created between
-    /// that re-read and the removal — whose entry the next run puts back.
+    /// listing keeps its entry; one created during the removal gets it back
+    /// (`key_index_remove`).
     ///
     /// Idempotent, and safe to run against a live directory.
     pub async fn reindex_keys(
@@ -1188,7 +1247,7 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             if exists_now {
                 continue;
             }
-            if self.key_index_update(entry.uid, &entry.access_key, false).await? {
+            if self.key_index_remove(entry.uid, &entry.access_key).await? {
                 report.entries_removed += 1;
             }
             stale.push(entry);
