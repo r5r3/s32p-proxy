@@ -41,12 +41,14 @@
 //! request types for endpoints whose semantics are still undecided would be
 //! guesses with no server, no client and no test to keep them honest.
 
+mod auth;
 mod buckets;
 #[cfg(feature = "client")]
 mod client;
 mod error;
 pub mod paths;
 
+pub use auth::{LoginRequest, LoginResponse};
 pub use buckets::{BucketEntry, BucketsResponse, ConflictEntry, ConflictsResponse, UserRef};
 #[cfg(feature = "client")]
 pub use client::{Client, ClientError, Credentials, Trust};

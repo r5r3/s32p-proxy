@@ -33,6 +33,21 @@ s32p-api = { path = "../s32p-api" }
 s32p-directory = { path = "../s32p-directory" }
 s32p-support = { path = "../s32p-support" }
 
+# The login provider trait, and login request bodies.
+async-trait = { workspace = true }
+serde_json = { workspace = true }
+
+# The `static` login provider: password digests, compared in constant time.
+sha2 = { version = "0.11", optional = true }
+constant_time_eq = { version = "0.5", optional = true }
+
+[features]
+# The `static` login provider — users and passwords from a file — for the
+# integration suite and the web UI's development loop (web UI design §5.4). Off by
+# default, so that a release binary cannot accept passwords from a file however it
+# is configured (companion §8.5).
+static-auth = ["dep:sha2", "dep:constant_time_eq"]
+
 [dev-dependencies]
 # The client the CLI and the web UI backend use, against this service over TLS.
 s32p-api = { path = "../s32p-api", features = ["client"] }
@@ -40,10 +55,9 @@ tempfile = "3"
 # A request body that never arrives, and a paused clock to time it out against
 # without waiting the timeout out.
 futures-util = "0.3"
-# A directory whose lookups never return, for the lookup cap.
-async-trait = { workspace = true }
-# Response bodies, parsed back into the contract's types.
-serde_json = { workspace = true }
+# The static provider's own tests run in every build, feature or not.
+sha2 = "0.11"
+constant_time_eq = "0.5"
 # The running user's uid and gid, for handler tests that resolve a real person.
 libc = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

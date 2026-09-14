@@ -12,6 +12,7 @@ use std::{net::SocketAddr, path::PathBuf};
 
 use anyhow::{Context, Result, bail};
 use ipnet::IpNet;
+use s32p_directory::directory::layout::validate_group_name;
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -38,9 +39,8 @@ pub struct AdmindConfig {
     /// the read-only one, and neither holds both (companion §10.8).
     pub openbao: OpenBaoConfig,
 
-    /// Logging in, and the credentials it issues (companion §8.5, §10.3). Only
-    /// the portal token limits so far; `required_group`, `never_login` and the
-    /// rate limits arrive with login itself.
+    /// Logging in, and the credentials it issues (companion §8.5, §10.3). The
+    /// rate limits are still to come.
     #[serde(default)]
     pub auth: AuthConfig,
 }
@@ -83,6 +83,39 @@ fn default_approle_mount() -> String {
 pub struct AuthConfig {
     #[serde(default)]
     pub portal_tokens: PortalTokenConfig,
+
+    /// The group a user must be in to log in, checked once the password is
+    /// (companion §8.5): login is gated, not only key creation. Required whenever
+    /// a login provider is configured.
+    #[serde(default)]
+    pub required_group: Option<String>,
+
+    /// Accounts that never log in, however they authenticate — operator and
+    /// storage-admin accounts, kept off a password endpoint entirely (§8.5).
+    /// Compared case-insensitively; `root` is refused whether or not it is listed.
+    #[serde(default)]
+    pub never_login: Vec<String>,
+
+    /// The `static` login provider's users file (`crate::static_users`). The key
+    /// exists only in a build with the `static-auth` feature; any other build
+    /// does not know it, and refuses the config.
+    #[cfg(feature = "static-auth")]
+    #[serde(default)]
+    pub static_users: Option<PathBuf>,
+}
+
+impl AuthConfig {
+    /// Whether a login provider is configured, and so whether login is served.
+    pub fn login_enabled(&self) -> bool {
+        #[cfg(feature = "static-auth")]
+        {
+            self.static_users.is_some()
+        }
+        #[cfg(not(feature = "static-auth"))]
+        {
+            false
+        }
+    }
 }
 
 /// The ceiling on `auth.portal_tokens.absolute_max_secs`: longer than any
@@ -178,6 +211,19 @@ impl AdmindConfig {
                 tokens.max_active
             );
         }
+
+        if let Some(group) = &self.auth.required_group {
+            validate_group_name(group).context("auth.required_group")?;
+        }
+        if self.auth.login_enabled() && self.auth.required_group.is_none() {
+            bail!(
+                "auth.required_group must be set when a login provider is configured: login is \
+                 gated, never open to every account the provider knows"
+            );
+        }
+        if self.auth.never_login.iter().any(|name| name.trim().is_empty()) {
+            bail!("auth.never_login must not contain an empty name");
+        }
         Ok(())
     }
 
@@ -264,7 +310,7 @@ openbao:
         // and a setting from a later version both land here.
         for extra in [
             "requred_group: s3-users\n",
-            "auth:\n  required_group: s3-users\n",
+            "auth:\n  rate_limit:\n    per_source: { per_minute: 60 }\n",
             "sharing:\n  deny_groups: [users]\n",
             "auth:\n  portal_tokens:\n    idle_sec: 60\n",
         ] {
@@ -333,6 +379,48 @@ openbao:
             .expect_err(&format!("must refuse {limits:?}"));
             assert!(format!("{err:#}").contains(named), "{limits:?}: {err:#}");
         }
+    }
+
+    #[test]
+    fn login_policy_is_read_and_a_bad_group_name_refused() {
+        let cfg = AdmindConfig::from_yaml_str(&format!(
+            "{MINIMAL}auth:\n  required_group: s3-users\n  never_login: [storage-admin, s32p]\n"
+        ))
+        .expect("parse");
+        assert_eq!(cfg.auth.required_group.as_deref(), Some("s3-users"));
+        assert_eq!(cfg.auth.never_login, ["storage-admin", "s32p"]);
+        assert!(!cfg.auth.login_enabled(), "no provider, no login");
+
+        for (auth, named) in [
+            ("required_group: \"s3 users\"", "auth.required_group"),
+            ("never_login: [root, \" \"]", "auth.never_login"),
+        ] {
+            let err = AdmindConfig::from_yaml_str(&format!("{MINIMAL}auth:\n  {auth}\n"))
+                .expect_err(&format!("must refuse {auth:?}"));
+            assert!(format!("{err:#}").contains(named), "{auth:?}: {err:#}");
+        }
+    }
+
+    #[cfg(not(feature = "static-auth"))]
+    #[test]
+    fn a_build_without_the_static_provider_refuses_its_setting() {
+        let err = AdmindConfig::from_yaml_str(&format!(
+            "{MINIMAL}auth:\n  required_group: s3-users\n  static_users: /etc/s32p/users.yaml\n"
+        ))
+        .expect_err("a release build must not accept a password file");
+        assert!(format!("{err:#}").contains("unknown field"), "{err:#}");
+    }
+
+    #[cfg(feature = "static-auth")]
+    #[test]
+    fn a_login_provider_needs_a_required_group() {
+        let without = format!("{MINIMAL}auth:\n  static_users: /etc/s32p/users.yaml\n");
+        let err = AdmindConfig::from_yaml_str(&without).expect_err("login must be gated");
+        assert!(format!("{err:#}").contains("auth.required_group must be set"), "{err:#}");
+
+        let with = format!("{without}  required_group: s3-users\n");
+        let cfg = AdmindConfig::from_yaml_str(&with).expect("parse");
+        assert!(cfg.auth.login_enabled());
     }
 
     #[test]

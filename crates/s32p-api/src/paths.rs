@@ -17,8 +17,15 @@ pub const BUCKETS: &str = "/v1/buckets";
 /// it: one `Resolved` produces both (companion §6.2 requirement 2).
 pub const CONFLICTS: &str = "/v1/conflicts";
 
+/// `POST` — a username and password, for a portal token (companion §8.5). The
+/// one route on which a signature is optional.
+pub const LOGIN: &str = "/v1/auth/login";
+
+/// `POST`, signed with a portal token — ends that token.
+pub const LOGOUT: &str = "/v1/auth/logout";
+
 /// Every route above, for tests and for a service that wants to log its surface.
-pub const ALL: &[&str] = &[BUCKETS, CONFLICTS];
+pub const ALL: &[&str] = &[BUCKETS, CONFLICTS, LOGIN, LOGOUT];
 
 #[cfg(test)]
 mod tests {

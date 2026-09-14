@@ -14,7 +14,7 @@
 //! token instead of being refused, so a script logging in in a loop can neither
 //! lock its owner out nor fill the store for anyone else.
 //!
-//! Login itself, which issues them, is phase 2b.2.
+//! Login issues them, and logout revokes one (`crate::login`).
 
 use std::{sync::Arc, time::Duration};
 
@@ -39,25 +39,34 @@ pub type PortalToken = Issued<u32, Holder>;
 pub struct PortalTokens {
     store:    EphemeralStore<u32, Holder>,
     lifetime: Lifetime,
+    idle:     Duration,
 }
 
 impl PortalTokens {
     pub fn new(cfg: &PortalTokenConfig) -> Self {
+        let idle = Duration::from_secs(cfg.idle_secs);
         Self {
-            store:    EphemeralStore::new(Limits {
+            store: EphemeralStore::new(Limits {
                 max_active:    cfg.max_active,
                 max_per_owner: Some(cfg.max_per_uid),
             }),
-            lifetime: Lifetime::sliding(
-                Duration::from_secs(cfg.idle_secs),
-                Duration::from_secs(cfg.absolute_max_secs),
-            ),
+            lifetime: Lifetime::sliding(idle, Duration::from_secs(cfg.absolute_max_secs)),
+            idle,
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "login issues tokens, phase 2b.2"))]
     pub fn issue(&self, uid: u32, username: &str) -> Result<PortalToken, StoreFull> {
         self.store.issue(uid, Holder { username: username.to_string() }, self.lifetime)
+    }
+
+    /// How long a token lives unused.
+    pub fn idle(&self) -> Duration {
+        self.idle
+    }
+
+    /// End a token at once. Whether there was one to end.
+    pub fn revoke(&self, access_key: &str) -> bool {
+        self.store.revoke(access_key)
     }
 
     /// The live token for `access_key`. Not a use: see [`Self::touch`].

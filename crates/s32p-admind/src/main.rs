@@ -8,8 +8,12 @@
 mod api;
 mod auth;
 mod config;
+mod login;
+mod provider;
 mod server;
 mod source_filter;
+#[cfg(any(test, feature = "static-auth"))]
+mod static_users;
 mod tls;
 mod tokens;
 
@@ -93,6 +97,10 @@ fn main() -> Result<()> {
     let directory = open_directory(&cfg.openbao)?;
     let sources = SourceFilter::new(cfg.allowed_source_cidrs.clone());
     let portal_tokens = Arc::new(tokens::PortalTokens::new(&cfg.auth.portal_tokens));
+    let login_provider = open_login_provider(&cfg.auth)?;
+    if login_provider.is_none() {
+        tracing::info!("no login provider is configured: POST /v1/auth/login is not served");
+    }
 
     if cfg.allowed_source_cidrs.is_empty() {
         tracing::warn!(
@@ -122,12 +130,41 @@ fn main() -> Result<()> {
 
             // One client under both traits: authentication looks keys up, the
             // routes resolve people (companion §6.1).
-            let app = server::router(
-                auth::AuthState::new(directory.clone(), portal_tokens),
-                api::ApiState::new(directory),
-            );
+            let auth_state = auth::AuthState::new(directory.clone(), portal_tokens.clone());
+            let login = login_provider.map(|(provider, required_group)| login::LoginState {
+                provider,
+                tokens: portal_tokens,
+                auth: auth_state.clone(),
+                required_group,
+                never_login: Arc::from(cfg.auth.never_login.clone()),
+            });
+            let app = server::router(auth_state, api::ApiState::new(directory), login);
             server::serve(listener, tls, sources, app, server::shutdown_signal()).await
         })
+}
+
+/// The login provider and the group login requires, or `None` when no provider
+/// is configured and login is not served.
+///
+/// The only provider so far is `static`, which exists only in a build with the
+/// `static-auth` feature and announces itself at `warn`: passwords from a file
+/// belong in a test run, and an operator reading the log should not have to
+/// wonder.
+fn open_login_provider(
+    auth: &config::AuthConfig,
+) -> Result<Option<(Arc<dyn provider::AuthProvider>, String)>> {
+    #[cfg(feature = "static-auth")]
+    if let (Some(path), Some(group)) = (&auth.static_users, &auth.required_group) {
+        let users = static_users::StaticUsers::load(path)?;
+        tracing::warn!(
+            file = %path.display(),
+            "auth.static_users is set: logins are checked against passwords in a file. The \
+             static provider exists for tests and development; do not run this build in production."
+        );
+        return Ok(Some((Arc::new(users), group.clone())));
+    }
+    let _ = auth;
+    Ok(None)
 }
 
 /// The OpenBao directory, with the **write** role, uncached.

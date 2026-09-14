@@ -73,11 +73,12 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::{Request, State},
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use http::request::Parts;
 use s32p_api::{ApiError, ErrorCode};
 use s32p_directory::Directory;
 use s32p_support::{
@@ -146,12 +147,15 @@ const DECOY_SECRET: &str = "s32p-admind-decoy-secret-not-a-credential";
 /// so the request log can name the caller.
 #[derive(Clone, Debug)]
 pub struct Authenticated {
-    pub access_key: String,
+    pub access_key:   String,
     /// The directory's username for the key — what an operator reads in the log.
-    pub username:   String,
+    pub username:     String,
     /// What every authorisation decision is made against (companion §8.2: no
     /// "on behalf of", every mutation checked against the caller's uid).
-    pub uid:        u32,
+    pub uid:          u32,
+    /// Whether a portal token signed, rather than a long-term key. Logout ends
+    /// only a portal token.
+    pub portal_token: bool,
 }
 
 #[derive(Clone)]
@@ -172,21 +176,47 @@ impl AuthState {
     }
 }
 
+/// The middleware in front of every route but login: [`verify`], then the
+/// route, with the caller in the request for the handler and in the response for
+/// the request log.
 pub async fn authenticate(
     State(state): State<AuthState>,
     request: Request,
     next: Next,
 ) -> Response {
     let (mut parts, body) = request.into_parts();
+    let (who, body) = match verify(&state, &parts, body).await {
+        Ok(verified) => verified,
+        Err(refused) => return refused,
+    };
+    parts.extensions.insert(who.clone());
+    let mut response = next.run(Request::from_parts(parts, Body::from(body))).await;
+    response.extensions_mut().insert(who);
+    response
+}
 
+/// Steps 1 to 6 of the module docs: the caller and the body the signature
+/// covered, or the response that refuses the request.
+///
+/// Also what login runs when a relayed login carries a signature, which is
+/// optional there but must verify when present (companion §10.6).
+#[expect(
+    clippy::result_large_err,
+    reason = "the refusal is the response itself, built once per refused request"
+)]
+pub async fn verify(
+    state: &AuthState,
+    parts: &Parts,
+    body: Body,
+) -> Result<(Authenticated, Bytes), Response> {
     // 1. The header, and the service it was signed for.
     let auth = match parse_authorization(&parts.headers) {
         Ok(a) => a,
-        Err(e) => return refuse(ErrorCode::InvalidCredentials, None, &e),
+        Err(e) => return Err(refuse(ErrorCode::InvalidCredentials, None, &e)),
     };
     if auth.service != SIGV4_SERVICE {
         let reason = format!("signed for service {:?}, expected {SIGV4_SERVICE:?}", auth.service);
-        return refuse(ErrorCode::InvalidCredentials, Some(&auth.access_key), &reason);
+        return Err(refuse(ErrorCode::InvalidCredentials, Some(&auth.access_key), &reason));
     }
 
     // 2. A payload the signature can cover.
@@ -197,25 +227,12 @@ pub async fn authenticate(
                 SignedPayloadError::Unsigned(_) => ErrorCode::UnsignedPayload,
                 _ => ErrorCode::MalformedRequest,
             };
-            return refuse(code, Some(&auth.access_key), &e);
+            return Err(refuse(code, Some(&auth.access_key), &e));
         }
     };
 
     // 3. The body, bounded in size and in time.
-    let body =
-        match tokio::time::timeout(BODY_READ_TIMEOUT, axum::body::to_bytes(body, MAX_BODY_BYTES))
-            .await
-        {
-            Ok(Ok(b)) => b,
-            Ok(Err(e)) => {
-                let reason = format!("body unreadable or larger than {MAX_BODY_BYTES} bytes: {e}");
-                return refuse(ErrorCode::MalformedRequest, Some(&auth.access_key), &reason);
-            }
-            Err(_) => {
-                let reason = format!("body not received within {BODY_READ_TIMEOUT:?}");
-                return refuse(ErrorCode::MalformedRequest, Some(&auth.access_key), &reason);
-            }
-        };
+    let body = read_body(body, Some(&auth.access_key)).await?;
 
     // 4. The caller, and the secret to verify against. A portal token is in this
     //    process's memory. Any other key is looked up in the directory, in one of
@@ -225,9 +242,10 @@ pub async fn authenticate(
     let (caller, secret) = match &token {
         Some(token) => {
             let caller = Authenticated {
-                access_key: token.access_key.clone(),
-                username:   token.meta.username.clone(),
-                uid:        token.owner,
+                access_key:   token.access_key.clone(),
+                username:     token.meta.username.clone(),
+                uid:          token.owner,
+                portal_token: true,
             };
             (Some(caller), token.secret_key.clone())
         }
@@ -237,7 +255,7 @@ pub async fn authenticate(
                     Ok(slot) => slot.expect("the semaphore is never closed"),
                     Err(_) => {
                         let reason = format!("no directory lookup slot within {LOOKUP_WAIT:?}");
-                        return refuse(ErrorCode::Overloaded, Some(&auth.access_key), &reason);
+                        return Err(refuse(ErrorCode::Overloaded, Some(&auth.access_key), &reason));
                     }
                 };
                 match state.directory.user_by_access_key(&auth.access_key).await {
@@ -248,16 +266,17 @@ pub async fn authenticate(
                             error = %format!("{e:#}"),
                             "directory lookup failed during authentication"
                         );
-                        return reply(ErrorCode::Internal);
+                        return Err(reply(ErrorCode::Internal));
                     }
                 }
             };
             match user {
                 Some(user) => {
                     let caller = Authenticated {
-                        access_key: user.access_key,
-                        username:   user.username,
-                        uid:        user.uid,
+                        access_key:   user.access_key,
+                        username:     user.username,
+                        uid:          user.uid,
+                        portal_token: false,
                     };
                     (Some(caller), user.secret_key)
                 }
@@ -276,24 +295,24 @@ pub async fn authenticate(
     let who = match (caller, verified) {
         // Before the existence check, deliberately: see the module docs.
         (_, Err(e)) if e.downcast_ref::<RequestTimeSkewed>().is_some() => {
-            return refuse(ErrorCode::RequestExpired, Some(&auth.access_key), &e);
+            return Err(refuse(ErrorCode::RequestExpired, Some(&auth.access_key), &e));
         }
         (Some(who), Ok(())) => who,
         (Some(_), Err(e)) => {
-            return refuse(ErrorCode::InvalidCredentials, Some(&auth.access_key), &e);
+            return Err(refuse(ErrorCode::InvalidCredentials, Some(&auth.access_key), &e));
         }
         (None, _) => {
-            return refuse(
+            return Err(refuse(
                 ErrorCode::InvalidCredentials,
                 Some(&auth.access_key),
                 &"unknown access key",
-            );
+            ));
         }
     };
 
     // 5. The body the signature covered, and no other.
     if let Err(e) = verify_payload_matches(&declared, &body) {
-        return refuse(ErrorCode::BodyHashMismatch, Some(&auth.access_key), &e);
+        return Err(refuse(ErrorCode::BodyHashMismatch, Some(&auth.access_key), &e));
     }
 
     // 6. A portal token's use, now that the request is verified: see the module
@@ -302,13 +321,30 @@ pub async fn authenticate(
         state.tokens.touch(&who.access_key);
     }
 
-    parts.extensions.insert(who.clone());
-    let mut response = next.run(Request::from_parts(parts, Body::from(body))).await;
-    response.extensions_mut().insert(who);
-    response
+    Ok((who, body))
 }
 
-fn reply(code: ErrorCode) -> Response {
+/// A request body, bounded in size and in time.
+#[expect(
+    clippy::result_large_err,
+    reason = "the refusal is the response itself, built once per refused request"
+)]
+pub async fn read_body(body: Body, access_key: Option<&str>) -> Result<Bytes, Response> {
+    match tokio::time::timeout(BODY_READ_TIMEOUT, axum::body::to_bytes(body, MAX_BODY_BYTES)).await
+    {
+        Ok(Ok(b)) => Ok(b),
+        Ok(Err(e)) => {
+            let reason = format!("body unreadable or larger than {MAX_BODY_BYTES} bytes: {e}");
+            Err(refuse(ErrorCode::MalformedRequest, access_key, &reason))
+        }
+        Err(_) => {
+            let reason = format!("body not received within {BODY_READ_TIMEOUT:?}");
+            Err(refuse(ErrorCode::MalformedRequest, access_key, &reason))
+        }
+    }
+}
+
+pub(crate) fn reply(code: ErrorCode) -> Response {
     let body = ApiError::new(code);
     (body.http_status(), axum::Json(body)).into_response()
 }
@@ -345,7 +381,11 @@ mod tests {
                     username: someone\n    uid: 4242\n    gid: 4242\nbuckets: []\n";
         let dir = s32p_directory::yaml::YamlDirectory::from_str(yaml).expect("test directory");
         let dir = Arc::new(dir);
-        crate::server::router(AuthState::new(dir.clone(), tokens()), crate::api::ApiState::new(dir))
+        crate::server::router(
+            AuthState::new(dir.clone(), tokens()),
+            crate::api::ApiState::new(dir),
+            None,
+        )
     }
 
     fn tokens() -> Arc<PortalTokens> {
@@ -360,6 +400,7 @@ mod tests {
         crate::server::router(
             AuthState::new(stalled.clone(), tokens),
             crate::api::ApiState::new(stalled),
+            None,
         )
     }
 
@@ -546,7 +587,7 @@ mod tests {
     async fn a_lookup_beyond_the_cap_is_refused_as_overloaded() {
         let stalled = Arc::new(Stalled);
         let state = AuthState::new(stalled.clone(), tokens());
-        let router = crate::server::router(state.clone(), crate::api::ApiState::new(stalled));
+        let router = crate::server::router(state.clone(), crate::api::ApiState::new(stalled), None);
         let request = || shaped("ANYKEY", "s3", amz_now(), Some(EMPTY_SHA256), vec![]);
 
         for _ in 0..MAX_CONCURRENT_LOOKUPS {

@@ -137,7 +137,8 @@ async fn serve(pki: &Pki) -> String {
     let base = format!("https://{}", listener.local_addr().unwrap());
     let directory = directory();
     let tokens = Arc::new(PortalTokens::new(&PortalTokenConfig::default()));
-    let app = server::router(AuthState::new(directory.clone(), tokens), ApiState::new(directory));
+    let app =
+        server::router(AuthState::new(directory.clone(), tokens), ApiState::new(directory), None);
     tokio::spawn(server::serve(
         listener,
         tls,

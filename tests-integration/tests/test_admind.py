@@ -446,7 +446,8 @@ def test_an_unknown_config_key_is_refused(tmp_path_factory, tls_material):
         session_dir=tmp_path_factory.mktemp("admind-badkeyname"),
         cert=cert,
         key=key,
-        extra_config={"auth": {"required_group": "s3-users"}},
+        # A restriction from a later phase, which this build does not know yet.
+        extra_config={"registration": {"deny_paths": ["/scratch/restricted"]}},
     )
     rc, log = h.run_until_exit()
     assert rc != 0, f"admind must refuse an unknown config key; it exited 0:\n{log}"

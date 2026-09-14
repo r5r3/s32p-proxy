@@ -14,6 +14,7 @@ use tower::Service;
 use crate::{
     api::{self, ApiState},
     auth::{self, AuthState, Authenticated},
+    login::{self, LoginState},
     source_filter::SourceFilter,
 };
 
@@ -59,15 +60,23 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 #[derive(Clone, Copy, Debug)]
 pub struct PeerAddr(pub SocketAddr);
 
-/// The service: [`api::routes`], behind authentication, behind the request log.
-pub fn router(auth_state: AuthState, api_state: ApiState) -> Router {
-    api::routes(api_state)
+/// The service: [`api::routes`] and logout behind authentication; login beside
+/// it, when a provider is configured; all of it behind the request log.
+pub fn router(auth_state: AuthState, api_state: ApiState, login: Option<LoginState>) -> Router {
+    let authenticated = api::routes(api_state)
+        .merge(login::logout_routes(auth_state.tokens.clone()))
         // Over every route, the fallback included: an unauthenticated caller is
         // told it is unauthenticated, not which paths exist.
-        .layer(axum::middleware::from_fn_with_state(auth_state, auth::authenticate))
-        // Outermost, so the line is written for every request — including the
-        // ones authentication refuses, which are the ones worth tracing.
-        .layer(axum::middleware::from_fn(log_request))
+        .layer(axum::middleware::from_fn_with_state(auth_state, auth::authenticate));
+    let service = match login {
+        // Beside authentication rather than behind it: login authenticates by
+        // password, and a signature there is optional (companion §10.6).
+        Some(login) => login::login_routes(login).merge(authenticated),
+        None => authenticated,
+    };
+    // Outermost, so the line is written for every request — including the ones
+    // authentication refuses, which are the ones worth tracing.
+    service.layer(axum::middleware::from_fn(log_request))
 }
 
 /// One line per request, carrying the peer address and, once authentication has

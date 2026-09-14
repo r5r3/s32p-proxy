@@ -94,6 +94,8 @@ pub struct Issued<O, M> {
     /// When it expires unless used again. Wall clock, for telling a client;
     /// expiry itself is decided on the monotonic clock.
     pub expires_at: SystemTime,
+    /// When it expires however much it is used.
+    pub ends_at:    SystemTime,
 }
 
 impl<O: fmt::Debug, M: fmt::Debug> fmt::Debug for Issued<O, M> {
@@ -104,6 +106,7 @@ impl<O: fmt::Debug, M: fmt::Debug> fmt::Debug for Issued<O, M> {
             .field("owner", &self.owner)
             .field("meta", &self.meta)
             .field("expires_at", &self.expires_at)
+            .field("ends_at", &self.ends_at)
             .finish()
     }
 }
@@ -206,6 +209,7 @@ impl<O: Clone + Eq, M: Clone> EphemeralStore<O, M> {
             owner,
             meta,
             expires_at: wall + unused,
+            ends_at: wall + lifetime.absolute,
         };
         self.entries.insert(
             access_key,
@@ -401,6 +405,7 @@ mod tests {
         store.touch_at(clock.at(17), &key);
         let found = store.get_at(clock.at(24), &key).expect("capped at 25, not 27");
         assert_eq!(found.expires_at, clock.w0 + secs(25));
+        assert_eq!(found.ends_at, clock.w0 + secs(25), "the absolute end never moves");
         assert!(store.get_at(clock.at(25), &key).is_none());
     }
 

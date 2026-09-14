@@ -16,7 +16,7 @@ description = "Integration tests for s32p-proxy. Spawns the real proxy + workers
 # depend on it so a fresh clone is one command from green. Cargo's no-op
 # rebuild is fast enough that the always-on dependency isn't worth shaving.
 [tasks]
-build        = { cmd = "cargo build --bin s32p-proxy --bin s32p-gateway --bin s32p-ctl --bin s32p-admind --bin s32p --bin restricted-exec", cwd = ".." }
+build        = { cmd = "cargo build --bin s32p-proxy --bin s32p-gateway --bin s32p-ctl --bin s32p-admind --bin s32p --bin restricted-exec --features s32p-admind/static-auth", cwd = ".." }
 test         = { cmd = "pytest", depends-on = ["build"] }
 test-fast    = { cmd = "pytest -m 'not slow and not requires_lustre and not requires_openbao and not multi_uid_only'", depends-on = ["build"] }
 test-multi-uid = { cmd = "pytest --mode=multi-uid", depends-on = ["build"] }

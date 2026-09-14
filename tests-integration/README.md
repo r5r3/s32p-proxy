@@ -138,7 +138,7 @@ Defined in `pytest.ini`:
 
 | Task | What it does |
 |---|---|
-| `pixi run build` | `cargo build` for `s32p-proxy`, `s32p-gateway`, `s32p-ctl`, `s32p-admind`, `s32p`, `restricted-exec` (cwd is repo root). |
+| `pixi run build` | `cargo build` for `s32p-proxy`, `s32p-gateway`, `s32p-ctl`, `s32p-admind`, `s32p`, `restricted-exec` (cwd is repo root). `s32p-admind` is built with the `static-auth` feature, for the login tests; a release build leaves it out. |
 | `pixi run test` | `build` + full pytest. |
 | `pixi run test-fast` | `build` + pytest minus slow/lustre/openbao/multi-uid. |
 | `pixi run test-multi-uid` | `build` + `pytest --mode=multi-uid`. |

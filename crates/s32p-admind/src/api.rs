@@ -202,7 +202,12 @@ mod tests {
 
     /// The routes over `state`, as `uid`, with authentication already done.
     fn app(state: ApiState, uid: u32) -> Router {
-        let who = Authenticated { access_key: "me".into(), username: "someone".into(), uid };
+        let who = Authenticated {
+            access_key: "me".into(),
+            username: "someone".into(),
+            uid,
+            portal_token: false,
+        };
         routes(state).layer(Extension(who))
     }
 

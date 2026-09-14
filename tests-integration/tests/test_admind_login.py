@@ -1,0 +1,219 @@
+"""`s32p-admind`: login and logout, against the `static` provider.
+
+The static provider exists only in a build with the `static-auth` cargo feature,
+which `pixi run build` turns on for this suite (web UI design §5.4, layer 1). No
+directory is needed: whether a portal token authenticates shows on a route that
+does not exist, which answers `not_found` to an authenticated caller and
+`invalid_credentials` to anyone else.
+
+What only a running service shows:
+
+* a token from login signs requests, and logout ends exactly that token;
+* every refusal before the group check is the same response;
+* a signature on a login must verify when it is there;
+* every attempt is in the audit log, and the password never is;
+* a login provider without `required_group` does not start.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import requests
+import yaml
+
+from s32p_test.admind import AdmindHarness, send_signed
+
+PASSWORD = "correct-horse-battery"  # a test fixture, not a real secret
+WRONG = "incorrect-donkey-staple"
+USERS = [
+    {"username": "alice", "password": PASSWORD, "uid": 4242, "groups": ["s3-users"]},
+    {"username": "bob", "password": PASSWORD, "uid": 4343, "groups": ["staff"]},
+    {"username": "storage-admin", "password": PASSWORD, "uid": 4545, "groups": ["s3-users"]},
+]
+
+
+def _users_file(directory: Path) -> Path:
+    path = directory / "users.yaml"
+    path.write_text(yaml.safe_dump({"users": USERS}))
+    path.chmod(0o600)
+    return path
+
+
+@pytest.fixture(scope="module")
+def admind(tmp_path_factory, tls_material):
+    cert, key = tls_material
+    session = tmp_path_factory.mktemp("admind-login")
+    h = AdmindHarness(
+        session_dir=session,
+        cert=cert,
+        key=key,
+        extra_config={
+            "auth": {
+                "required_group": "s3-users",
+                "never_login": ["storage-admin"],
+                "static_users": str(_users_file(session)),
+            }
+        },
+    )
+    h.start()
+    try:
+        yield h
+    finally:
+        h.stop()
+
+
+def _login(h: AdmindHarness, cert, username: str, password: str = PASSWORD) -> requests.Response:
+    return requests.post(
+        f"{h.base_url}/v1/auth/login",
+        json={"username": username, "password": password},
+        verify=str(cert),
+        timeout=10,
+    )
+
+
+def _token(h: AdmindHarness, cert, username: str = "alice") -> dict:
+    r = _login(h, cert, username)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _authenticates(h: AdmindHarness, cert, token: dict) -> bool:
+    """Whether `token` authenticates: `not_found` from the route that does not
+    exist.
+
+    A key the token store no longer holds goes on to the directory, like any
+    unknown key, and this `admind` has none it can reach — so a refused token
+    answers `internal` here, where a deployment answers `invalid_credentials`.
+    Either is a refusal.
+    """
+    r = send_signed(
+        h, cert, "GET", "/v1/nope", access_key=token["access_key"], secret_key=token["secret_key"]
+    )
+    assert r.status_code in (401, 404, 500), r.text
+    return r.status_code == 404
+
+
+def test_the_static_provider_announces_itself(admind):
+    assert "auth.static_users is set" in admind.log_tail(lines=400), admind.log_tail()
+
+
+def test_a_login_gets_a_portal_token_that_signs_requests(admind, tls_material):
+    cert, _ = tls_material
+    token = _token(admind, cert)
+    assert set(token) == {
+        "access_key",
+        "secret_key",
+        "username",
+        "idle_timeout_secs",
+        "expires_at_epoch_secs",
+    }
+    assert token["username"] == "alice"
+    assert token["access_key"].startswith("ASIA")
+    assert _authenticates(admind, cert, token)
+
+
+def test_every_refusal_before_the_group_check_looks_the_same(admind, tls_material):
+    """A wrong password, an unknown user, a barred account and an empty
+    password: nothing in the response tells them apart."""
+    cert, _ = tls_material
+    answers = {
+        (username, password): (r.status_code, r.content)
+        for username, password in [
+            ("alice", WRONG),
+            ("carol", PASSWORD),
+            ("storage-admin", PASSWORD),
+            ("root", PASSWORD),
+            ("alice", ""),
+        ]
+        for r in [_login(admind, cert, username, password)]
+    }
+    assert set(answers.values()) == {(401, b'{"error":"invalid_credentials"}')}, answers
+
+
+def test_outside_the_required_group_is_not_entitled(admind, tls_material):
+    cert, _ = tls_material
+    r = _login(admind, cert, "bob")
+    assert (r.status_code, r.json()) == (403, {"error": "not_entitled"})
+
+
+def test_a_signature_on_a_login_must_verify_when_it_is_there(admind, tls_material):
+    """A relayed login signed by a live token is served; the same login under a
+    signature that does not verify is refused, with the right password."""
+    cert, _ = tls_material
+    agent = _token(admind, cert)
+    body = json.dumps({"username": "alice", "password": PASSWORD}).encode()
+
+    relayed = send_signed(
+        admind,
+        cert,
+        "POST",
+        "/v1/auth/login",
+        access_key=agent["access_key"],
+        secret_key=agent["secret_key"],
+        body=body,
+    )
+    assert relayed.status_code == 200, relayed.text
+
+    forged = send_signed(
+        admind,
+        cert,
+        "POST",
+        "/v1/auth/login",
+        access_key=agent["access_key"],
+        secret_key="not-the-token-secret",
+        body=body,
+    )
+    assert (forged.status_code, forged.json()) == (401, {"error": "invalid_credentials"})
+
+
+def test_logout_ends_exactly_the_token_that_signed_it(admind, tls_material):
+    cert, _ = tls_material
+    first, second = _token(admind, cert), _token(admind, cert)
+    r = send_signed(
+        admind,
+        cert,
+        "POST",
+        "/v1/auth/logout",
+        access_key=first["access_key"],
+        secret_key=first["secret_key"],
+    )
+    assert r.status_code == 204, r.text
+    assert not _authenticates(admind, cert, first)
+    assert _authenticates(admind, cert, second)
+
+
+def test_every_attempt_is_audited_and_the_password_never_is(admind, tls_material):
+    cert, _ = tls_material
+    _login(admind, cert, "alice", WRONG)
+    token = _token(admind, cert)
+
+    log = admind.log_tail(lines=1000)
+    audit = [line for line in log.splitlines() if "audit:" in line]
+    assert any(
+        "outcome=refused" in line and 'typed="alice"' in line and "reason=not authenticated" in line
+        for line in audit
+    ), audit
+    assert any(
+        "outcome=success" in line
+        and f"token={token['access_key']}" in line
+        and "username=alice" in line
+        and "uid=4242" in line
+        for line in audit
+    ), audit
+    assert PASSWORD not in log and WRONG not in log
+
+
+def test_a_login_provider_without_a_required_group_does_not_start(tmp_path, tls_material):
+    cert, key = tls_material
+    h = AdmindHarness(
+        session_dir=tmp_path,
+        cert=cert,
+        key=key,
+        extra_config={"auth": {"static_users": str(_users_file(tmp_path))}},
+    )
+    rc, log = h.run_until_exit()
+    assert rc != 0, log
+    assert "auth.required_group must be set" in log, log
