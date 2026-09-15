@@ -37,9 +37,11 @@
 //!
 //! Cheapest refusal first, and nothing that can be refused without the password
 //! costs a password attempt: no login provider (`not_found`), a long-term key
-//! signing, a malformed body, and — for a creation — a suffix that cannot name a
-//! key. Then the password. Then what only a caller holding it may learn: whether
-//! the name is taken, whether the key is theirs, whether they hold too many.
+//! signing, a malformed body, and a name that cannot be a key — for a creation
+//! `invalid_key_name`, including a portal token's shape; for a rotation or a
+//! deletion `not_found`, as for any key not the caller's. Then the password.
+//! Then what only a caller holding it may learn: whether the name is taken,
+//! whether the key is theirs, whether they hold too many.
 //!
 //! # What this does not do yet
 //!
@@ -67,7 +69,7 @@ use s32p_api::{
 use s32p_directory::{
     KeyKind, PersonDirectory, UserDoc,
     directory::{
-        layout::validate_access_key,
+        layout::{validate_access_key, validate_new_access_key},
         posix_users::{PosixIds, ids_for_username},
     },
     now_unix,
@@ -360,6 +362,9 @@ fn permitted<'a>(
     Ok(login)
 }
 
+/// Why a key that is not the caller's, or no key at all, is `not_found`.
+const NOT_THEIRS: &str = "no such key of the caller's";
+
 /// For a rotation or a deletion: the key the path names, once the password is
 /// checked, and only if it is the caller's.
 #[expect(
@@ -378,6 +383,10 @@ async fn checked_key(
     let Ok(PasswordRequest { password }) = serde_json::from_slice(body) else {
         return Err(event.refuse(ErrorCode::MalformedRequest, "not a password request"));
     };
+    // No key has such a name, so no password is spent finding that out.
+    if validate_access_key(access_key).is_err() {
+        return Err(event.refuse(ErrorCode::NotFound, NOT_THEIRS));
+    }
     recheck(login, who, &password, place, event).await?;
     drop(password);
     owned_key(state, who, access_key, event).await
@@ -395,7 +404,6 @@ async fn owned_key(
     access_key: &str,
     event: &Event,
 ) -> Result<(UserDoc, u64), Response> {
-    const NOT_THEIRS: &str = "no such key of the caller's";
     if validate_access_key(access_key).is_err() {
         return Err(event.refuse(ErrorCode::NotFound, NOT_THEIRS));
     }
@@ -471,14 +479,15 @@ fn owned_by(key: &UserDoc, who: &Authenticated) -> bool {
 }
 
 /// The key a creation names: the username, or `<username>-<suffix>`. `None` for
-/// an empty suffix, or a name outside the access-key charset.
+/// an empty suffix, a name outside the access-key charset, or a portal token's
+/// shape, which the store would refuse only after the password.
 fn key_name(username: &str, suffix: Option<&str>) -> Option<String> {
     let name = match suffix {
         None => username.to_string(),
         Some("") => return None,
         Some(suffix) => format!("{username}-{suffix}"),
     };
-    validate_access_key(&name).is_ok().then_some(name)
+    validate_new_access_key(&name).is_ok().then_some(name)
 }
 
 /// An internal failure: logged with its cause, answered without one.
@@ -941,6 +950,38 @@ mod tests {
             assert_eq!(answered, code(ErrorCode::InvalidKeyName), "{suffix:?}");
         }
         assert!(keys.names().is_empty());
+    }
+
+    #[test]
+    fn a_username_of_a_portal_tokens_shape_names_no_key() {
+        assert_eq!(key_name("ASIAABCDEFGHIJKLMNOP", None), None);
+        assert_eq!(key_name("asiaabcdefghijklmnop", None).as_deref(), Some("asiaabcdefghijklmnop"));
+        assert_eq!(
+            key_name("ASIA", Some("ABCDEFGHIJKLMNOP")).as_deref(),
+            Some("ASIA-ABCDEFGHIJKLMNOP")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_name_that_cannot_be_a_key_is_refused_before_the_password() {
+        let keys = Memory::with(&[key("alice-ci", ALICE, "alice", KeyKind::LongTerm)]);
+        let service = service(keys.clone());
+        let too_long = "x".repeat(129);
+        // The wrong password: had it been tried, this would be `invalid_password`.
+        let body = password("wrong");
+        for name in ["a%2Fb", "%20ci", "ci%3Fversion=1", too_long.as_str()] {
+            for (method, path) in [("POST", rotate_path(name)), ("DELETE", paths::credential(name))]
+            {
+                let answered =
+                    answer(&service, signed(method, &path, &body, &token(&service))).await;
+                assert_eq!(answered, code(ErrorCode::NotFound), "{method} {name:?}");
+            }
+        }
+        // A name that could be a key still costs the password.
+        let path = rotate_path("nosuchkey");
+        let answered = answer(&service, signed("POST", &path, &body, &token(&service))).await;
+        assert_eq!(answered, code(ErrorCode::InvalidPassword));
+        assert_eq!(keys.key("alice-ci").unwrap().secret_key, "alice-ci-old-secret");
     }
 
     #[tokio::test(start_paused = true)]
