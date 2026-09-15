@@ -183,6 +183,75 @@ pub struct AliasDoc {
     pub names: BTreeMap<String, String>,
 }
 
+/// A place people may browse, and register buckets beneath (companion §9): a
+/// directory, the name it is asked for by, and who may do which.
+///
+/// **Stored apart from buckets**, under `browse_roots/<id>` with indexes of its
+/// own, and parsed into a type of its own. Data resolution reads `buckets/` and
+/// the bucket indexes only, so a root reaches no worker staging whatever its
+/// document says, and a proxy older than roots never reads one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowseRootDoc {
+    pub id:         String,
+    /// What a person asks for it by. One root's among all roots, and held to
+    /// the bucket-name rules. A bucket may carry the same name: the two never
+    /// meet.
+    pub name:       String,
+    /// The absolute directory browsing starts at.
+    pub path:       String,
+    #[serde(default)]
+    pub acl:        Vec<BrowseAclEntry>,
+    /// Unix seconds at creation. `None` if it was not recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
+}
+
+/// One grant on a browse root, to a group or a uid — never to an access key:
+/// browsing is asked for by uid, with no key involved (companion §9.7). A root
+/// meant for everyone is granted to the login group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowseAclEntry {
+    pub principal:  Principal,
+    pub grant:      BrowseGrant,
+    /// Unix seconds at which the grant was first made, kept when it is
+    /// re-stated. `None` if it was not recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
+}
+
+/// What a browse-root grant allows. Ordered, so a person reached by several
+/// grants holds the widest. Kept apart from [`AccessLevel`] (companion §9.3): a
+/// maximum across the two would mean nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowseGrant {
+    /// List the directories beneath the root.
+    Browse,
+    /// List them, and register a bucket on one the person owns (§7.2).
+    BrowseRegister,
+}
+
+impl BrowseGrant {
+    /// As it is written in a document and on the command line.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Browse => "browse",
+            Self::BrowseRegister => "browse_register",
+        }
+    }
+}
+
+/// A browse root one person holds a grant on, as it is handed out. Nothing that
+/// stages a data worker takes one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowseRootView {
+    pub root_id: String,
+    pub name:    String,
+    pub path:    String,
+    /// The widest of the grants that reach the person.
+    pub grant:   BrowseGrant,
+}
+
 /// Current time as unix seconds, for `created_at` stamps. Saturates at 0 if
 /// the clock is before the epoch rather than panicking in a write path.
 pub fn now_unix() -> i64 {
@@ -278,5 +347,22 @@ mod tests {
         assert_eq!(rotated.created_at, stored.created_at);
         assert_eq!(rotated.scope, Some(vec![]), "a scope given is the one written");
         assert!(rotated.rotated_at.is_some_and(|at| at >= before), "{:?}", rotated.rotated_at);
+    }
+
+    #[test]
+    fn a_browse_root_is_written_as_it_is_read_and_its_grants_by_name() {
+        const ROOT: &str = r#"{"id":"scratch","name":"scratch","path":"/scratch","acl":[{"principal":{"type":"group_name","name":"physics"},"grant":"browse_register"}]}"#;
+        let root: BrowseRootDoc = serde_json::from_str(ROOT).unwrap();
+        assert_eq!(root.acl[0].grant, BrowseGrant::BrowseRegister);
+        assert_eq!((root.created_at, root.acl[0].created_at), (None, None));
+        assert_eq!(
+            serde_json::to_string(&root).unwrap(),
+            ROOT,
+            "undated, and written back as it was"
+        );
+        assert!(
+            BrowseGrant::Browse < BrowseGrant::BrowseRegister,
+            "registering is the wider grant"
+        );
     }
 }

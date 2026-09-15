@@ -4,14 +4,23 @@ use anyhow::{Context, Result, anyhow};
 pub use s32p_directory::openbao_client::OpenBaoAuth;
 use s32p_directory::{
     DirectoryFileV1,
-    directory::layout::{
-        DirectoryLayout, IndexDoc, KeyIndexDoc, NameClaimDoc, OPERATOR_NAMESPACE,
-        check_owned_names_unique, normalize_acl, principal_key, validate_bucket_name,
+    directory::{
+        browse::{
+            BrowseIndexDoc, BrowseNameClaimDoc, check_browse_names_unique,
+            inherit_browse_acl_created_at, normalize_browse_acl, validate_browse_root,
+            validate_browse_root_id, with_browse_grant, without_browse_grant,
+        },
+        layout::{
+            DirectoryLayout, IndexDoc, KeyIndexDoc, NameClaimDoc, OPERATOR_NAMESPACE,
+            check_owned_names_unique, normalize_acl, principal_key, validate_bucket_name,
+        },
     },
     now_unix,
     openbao_client::{CasOutcome, OpenBaoClient, build_openbao_http_client},
     parse_directory_yaml_str, render_directory_yaml_string,
-    types::{AccessLevel, AclEntry, AliasDoc, BucketDoc, Principal, UserDoc},
+    types::{
+        AccessLevel, AclEntry, AliasDoc, BrowseGrant, BrowseRootDoc, BucketDoc, Principal, UserDoc,
+    },
 };
 use s32p_support::utils::trim_slashes;
 use serde::{Serialize, de::DeserializeOwned};
@@ -1057,6 +1066,202 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         Ok(true)
     }
 
+    /* ----------------------------- Browse roots ----------------------------- */
+
+    /// The index a browse-root grant to this principal belongs in. Exhaustive,
+    /// as [`Self::idx_for_principal`] is. An access key has none: a root is never
+    /// granted to one (`validate_browse_acl`).
+    fn idx_for_browse_principal(&self, p: &Principal) -> Result<String> {
+        match p {
+            Principal::GroupName { name } => Ok(self.layout.idx_browse_group(name)),
+            Principal::Uid { uid } => Ok(self.layout.idx_browse_uid(*uid)),
+            Principal::AccessKey { access_key } => {
+                Err(anyhow!("a browse root cannot be granted to access key {access_key:?}"))
+            }
+        }
+    }
+
+    /// Make the root index at `rel_path` name `root_id` (`present`) or not. An
+    /// index left empty is removed.
+    async fn browse_index_update(
+        &self,
+        rel_path: &str,
+        root_id: &str,
+        present: bool,
+    ) -> Result<()> {
+        let mut idx = self.kv_get_opt::<BrowseIndexDoc>(rel_path).await?.unwrap_or_default();
+        if idx.root_ids.iter().any(|id| id == root_id) == present {
+            return Ok(());
+        }
+        if present {
+            idx.root_ids.push(root_id.to_string());
+            idx.root_ids.sort();
+        } else {
+            idx.root_ids.retain(|id| id != root_id);
+        }
+        if idx.root_ids.is_empty() {
+            self.kv_delete_metadata(rel_path).await
+        } else {
+            self.kv_put(rel_path, &idx).await
+        }
+    }
+
+    /// Claim `name` for `root_id`, with check-and-set: of two roots taking one
+    /// name at once, one is refused.
+    async fn claim_browse_name(&self, name: &str, root_id: &str) -> Result<()> {
+        let path = self.layout.idx_browse_name(name);
+        let claim = BrowseNameClaimDoc { root_id: root_id.to_string() };
+        if self.client.kv2_write_cas(&self.kv_mount, &path, &claim, 0).await? == CasOutcome::Written
+        {
+            return Ok(());
+        }
+        match self.kv_get_opt::<BrowseNameClaimDoc>(&path).await? {
+            Some(held) if held.root_id == root_id => Ok(()),
+            Some(held) => Err(anyhow!(
+                "browse root name {name:?} is already used by browse root {}; pick another name",
+                held.root_id
+            )),
+            None => Err(anyhow!(
+                "the claim on browse root name {name:?} changed while it was being made; try again"
+            )),
+        }
+    }
+
+    /// Drop the claim on `name`, but only if `root_id` still holds it.
+    async fn release_browse_name(&self, name: &str, root_id: &str) -> Result<()> {
+        let path = self.layout.idx_browse_name(name);
+        if self
+            .kv_get_opt::<BrowseNameClaimDoc>(&path)
+            .await?
+            .is_some_and(|held| held.root_id == root_id)
+        {
+            self.kv_delete_metadata(&path).await?;
+        }
+        Ok(())
+    }
+
+    /// Store a browse root, whether or not one by its id exists (companion §9).
+    ///
+    /// Its name is claimed before the document is written and a name it gives up
+    /// released after, so a refusal leaves nothing behind and an interruption at
+    /// most a claim. Each grant is made sure of in its index before the document,
+    /// and a withdrawn one taken out after, so an index may name a root that no
+    /// longer grants its principal but never misses one that does. A re-written
+    /// root keeps its date and the dates of its standing grants.
+    pub async fn upsert_browse_root(&self, mut root: BrowseRootDoc) -> Result<()> {
+        root.id = root.id.trim().to_string();
+        root.name = root.name.trim().to_string();
+        root.path = root.path.trim().to_string();
+        validate_browse_root(&root)?;
+        let existing = self.get_browse_root(&root.id).await?;
+        if let Some(stored) = &existing {
+            root.created_at = stored.created_at.or(root.created_at);
+            root.acl = inherit_browse_acl_created_at(&stored.acl, root.acl);
+        }
+        root.acl = normalize_browse_acl(root.acl);
+
+        self.claim_browse_name(&root.name, &root.id).await?;
+        for e in &root.acl {
+            self.browse_index_update(&self.idx_for_browse_principal(&e.principal)?, &root.id, true)
+                .await?;
+        }
+        self.kv_put(&self.layout.browse_root(&root.id), &root).await?;
+
+        if let Some(stored) = existing {
+            let kept: HashSet<String> =
+                root.acl.iter().map(|e| principal_key(&e.principal)).collect();
+            for e in stored.acl.iter().filter(|e| !kept.contains(&principal_key(&e.principal))) {
+                // A stored access-key grant has no index to leave.
+                if let Ok(path) = self.idx_for_browse_principal(&e.principal) {
+                    self.browse_index_update(&path, &root.id, false).await?;
+                }
+            }
+            if stored.name != root.name {
+                self.release_browse_name(&stored.name, &root.id).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove a browse root. `false` if there was none. The filesystem is not
+    /// touched.
+    ///
+    /// The document goes first, then its index entries and its name, so an
+    /// interruption leaves entries and a claim with nothing behind them, never a
+    /// root its indexes do not name.
+    pub async fn delete_browse_root(&self, root_id: &str) -> Result<bool> {
+        let Some(root) = self.get_browse_root(root_id).await? else {
+            return Ok(false);
+        };
+        self.kv_delete_metadata(&self.layout.browse_root(&root.id)).await?;
+        for e in &root.acl {
+            if let Ok(path) = self.idx_for_browse_principal(&e.principal) {
+                self.browse_index_update(&path, &root.id, false).await?;
+            }
+        }
+        self.release_browse_name(&root.name, &root.id).await?;
+        Ok(true)
+    }
+
+    /// One browse root. An id that cannot be a root's is an error, since it would
+    /// become a KV path segment.
+    pub async fn get_browse_root(&self, root_id: &str) -> Result<Option<BrowseRootDoc>> {
+        let root_id = root_id.trim();
+        validate_browse_root_id(root_id)?;
+        self.kv_get_opt(&self.layout.browse_root(root_id)).await
+    }
+
+    /// Every browse root, sorted by id.
+    pub async fn list_browse_roots(&self) -> Result<Vec<BrowseRootDoc>> {
+        let mut out = Vec::new();
+        let Some(ids) = self.kv_list_opt(&self.layout.browse_roots_root()).await? else {
+            return Ok(out);
+        };
+        for id in ids {
+            if validate_browse_root_id(&id).is_err() {
+                tracing::warn!(
+                    key = id.as_str(),
+                    "the browse root tree holds a key no root has; skipping it"
+                );
+                continue;
+            }
+            // Listed but unreadable: removed between the list and the read.
+            if let Some(root) = self.get_browse_root(&id).await? {
+                out.push(root);
+            }
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(out)
+    }
+
+    /// Set `principal`'s grant on a root to `grant`, leaving every other grant
+    /// alone. A grant it held keeps its date.
+    pub async fn grant_browse_root(
+        &self,
+        root_id: &str,
+        principal: Principal,
+        grant: BrowseGrant,
+    ) -> Result<()> {
+        let Some(mut root) = self.get_browse_root(root_id).await? else {
+            return Err(anyhow!("browse root not found: {}", root_id.trim()));
+        };
+        root.acl = with_browse_grant(&root.acl, principal, grant, now_unix());
+        self.upsert_browse_root(root).await
+    }
+
+    /// Withdraw `principal`'s grant on a root. `false` if it held none.
+    pub async fn revoke_browse_root(&self, root_id: &str, principal: &Principal) -> Result<bool> {
+        let Some(mut root) = self.get_browse_root(root_id).await? else {
+            return Err(anyhow!("browse root not found: {}", root_id.trim()));
+        };
+        let Some(acl) = without_browse_grant(&root.acl, principal) else {
+            return Ok(false);
+        };
+        root.acl = acl;
+        self.upsert_browse_root(root).await?;
+        Ok(true)
+    }
+
     /// Every claim in the index.
     ///
     /// Two levels of listing and one read each: the namespaces under
@@ -1398,8 +1603,9 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         let users = self.list_users().await?;
         let buckets = self.list_buckets().await?;
         let aliases = self.list_aliases().await?;
+        let browse_roots = self.list_browse_roots().await?;
 
-        let root = DirectoryFileV1 { version: 1, users, buckets, aliases };
+        let root = DirectoryFileV1 { version: 1, users, buckets, browse_roots, aliases };
 
         render_directory_yaml_string(&root)
     }
@@ -1492,11 +1698,35 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         check_owned_names_unique(effective.values())
             .context("the imported directory would not be resolvable")?;
 
+        // Browse-root names likewise, which are unique among all roots.
+        let existing_roots: BTreeMap<String, BrowseRootDoc> = if replace {
+            BTreeMap::new()
+        } else {
+            self.list_browse_roots().await?.into_iter().map(|r| (r.id.clone(), r)).collect()
+        };
+        let mut effective_roots = existing_roots.clone();
+        for r in &root.browse_roots {
+            effective_roots.insert(r.id.clone(), r.clone());
+        }
+        check_browse_names_unique(effective_roots.values())
+            .context("the imported directory would not be resolvable")?;
+
         if replace {
             self.purge_tree("users").await?;
             self.purge_tree("buckets").await?;
+            self.purge_tree("browse_roots").await?;
             self.purge_tree("index").await?;
             self.purge_tree("aliases").await?;
+        }
+
+        // As for bucket names below: a root this import renames gives its old
+        // name up first, so another root of the import can take it.
+        for r in &root.browse_roots {
+            if let Some(old) = existing_roots.get(&r.id)
+                && old.name != r.name
+            {
+                self.release_browse_name(&old.name, &old.id).await?;
+            }
         }
 
         // Merging into a live directory, a rename can only be applied if the
@@ -1521,6 +1751,10 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         for mut b in root.buckets {
             b.acl = normalize_acl(b.acl);
             self.upsert_bucket(b).await?;
+        }
+
+        for r in root.browse_roots {
+            self.upsert_browse_root(r).await?;
         }
 
         // Written directly rather than through `set_alias`: the buckets are in

@@ -255,6 +255,62 @@ class _CtlDirectory:
     def list_buckets(self) -> str:
         return self._run("bucket", "ls").stdout
 
+    # ----- browse roots -----
+
+    def add_browse_root(
+        self,
+        name: str,
+        path: Path | str,
+        *,
+        root_id: str | None = None,
+        grants: tuple[str, ...] = (),
+    ) -> str:
+        """`browse-root add`, returning the root id it prints. A grant is
+        `group:NAME:browse` or `uid:N:browse_register`."""
+        args = ["browse-root", "add", "--name", name, "--path", str(path)]
+        if root_id is not None:
+            args += ["--root-id", root_id]
+        for g in grants:
+            args += ["--grant", g]
+        return self._run(*args).stdout.strip()
+
+    def rm_browse_root(self, root_id: str) -> str:
+        """`ok`, or `no such browse root`."""
+        return self._run("browse-root", "rm", "--root-id", root_id).stdout.strip()
+
+    def list_browse_roots(self) -> list[list[str]]:
+        """`browse-root ls` as `[id, name, path, grants]` rows, grants written
+        `group:NAME=browse,uid:N=browse_register` or `-`."""
+        out = self._run("browse-root", "ls").stdout
+        return [line.split("\t") for line in out.splitlines()]
+
+    @staticmethod
+    def _browse_principal(group: str | None, uid: int | None) -> list[str]:
+        if (group is None) == (uid is None):
+            raise ValueError("name exactly one of group= and uid=")
+        return ["--group", group] if group is not None else ["--uid", str(uid)]
+
+    def grant_browse_root(
+        self,
+        root_id: str,
+        *,
+        group: str | None = None,
+        uid: int | None = None,
+        grant: str = "browse",
+    ) -> None:
+        self._run(
+            "browse-root", "grant", "--root-id", root_id,
+            *self._browse_principal(group, uid), "--grant", grant,
+        )
+
+    def revoke_browse_root(
+        self, root_id: str, *, group: str | None = None, uid: int | None = None
+    ) -> str:
+        """`ok`, or `no such grant`."""
+        return self._run(
+            "browse-root", "revoke", "--root-id", root_id, *self._browse_principal(group, uid)
+        ).stdout.strip()
+
     # ----- import / export -----
 
     def import_yaml(self, path: Path, *, replace: bool = True) -> None:

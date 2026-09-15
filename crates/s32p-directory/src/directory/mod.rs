@@ -1,6 +1,7 @@
 use anyhow::Result;
 use async_trait::async_trait;
 
+pub mod browse;
 pub mod file;
 pub mod layout;
 mod nss;
@@ -25,7 +26,8 @@ pub use resolve::{
     resolve_in_memory, resolve_visible,
 };
 pub use types::{
-    AccessLevel, AclEntry, AliasDoc, BucketDoc, BucketView, KeyKind, Principal, UserDoc, now_unix,
+    AccessLevel, AclEntry, AliasDoc, BrowseAclEntry, BrowseGrant, BrowseRootDoc, BrowseRootView,
+    BucketDoc, BucketView, KeyKind, Principal, UserDoc, now_unix,
 };
 
 #[async_trait]
@@ -71,4 +73,20 @@ pub trait PersonDirectory: Send + Sync {
     /// Both lookups run on tokio's blocking pool (NSS can stall), so this must be
     /// called inside a tokio runtime.
     async fn buckets_for_uid(&self, uid: u32) -> Result<Option<Resolved>>;
+}
+
+/// The browse roots a **person** holds a grant on (companion §9), by uid.
+///
+/// A trait of its own, handing out a type of its own: nothing that stages a data
+/// worker takes a [`BrowseRootView`], so no code path turns a root into a bucket.
+/// Browsing is asked for by uid, with no access key involved, so only group and
+/// uid grants exist.
+#[async_trait]
+pub trait BrowseRootDirectory: Send + Sync {
+    /// Sorted by name. `Ok(None)` if the uid has no passwd entry, as for
+    /// [`PersonDirectory::buckets_for_uid`]; `Err` if a lookup failed.
+    ///
+    /// The group lookup runs on tokio's blocking pool (NSS can stall), so this
+    /// must be called inside a tokio runtime.
+    async fn browse_roots_for_uid(&self, uid: u32) -> Result<Option<Vec<BrowseRootView>>>;
 }

@@ -14,6 +14,10 @@ use s32p_admin::{
 };
 use s32p_directory::{
     directory::{
+        browse::{
+            check_browse_names_unique, inherit_browse_acl_created_at, normalize_browse_acl,
+            validate_browse_root, with_browse_grant, without_browse_grant,
+        },
         layout::{
             KeyGrantChange, convert_access_key_grants, normalize_acl, validate_new_access_key,
         },
@@ -21,7 +25,10 @@ use s32p_directory::{
         posix_users::{account_for_uid, ids_for_username},
         resolve::{Caller, Resolved, resolve_in_memory},
     },
-    types::{AccessLevel, AclEntry, AliasDoc, BucketDoc, KeyKind, Principal, UserDoc},
+    types::{
+        AccessLevel, AclEntry, AliasDoc, BrowseAclEntry, BrowseGrant, BrowseRootDoc, BucketDoc,
+        KeyKind, Principal, UserDoc,
+    },
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -165,6 +172,13 @@ enum Cmd {
     #[command(subcommand)]
     /// Manage buckets (add, remove, list, set-acl) with the selected backend.
     Bucket(BucketCmd),
+
+    #[command(subcommand)]
+    /// Manage browse roots: the directories people may browse from, and register
+    /// buckets beneath (add, remove, list, grant, revoke).
+    ///
+    /// Stored apart from buckets, and never an S3 bucket.
+    BrowseRoot(BrowseRootCmd),
 
     /// Import a directory.yaml into the backend.
     ImportYaml(ImportYamlArgs),
@@ -440,10 +454,11 @@ fn load_yaml_or_default(path: &Path) -> Result<DirectoryFileV1> {
         load_directory_yaml_file(path.to_str().unwrap())
     } else {
         Ok(DirectoryFileV1 {
-            version: 1,
-            users:   vec![],
-            buckets: vec![],
-            aliases: Default::default(),
+            version:      1,
+            users:        vec![],
+            buckets:      vec![],
+            browse_roots: vec![],
+            aliases:      Default::default(),
         })
     }
 }
@@ -915,6 +930,78 @@ struct BucketAclSetArgs {
     grants: Vec<String>,
 }
 
+/* ------------------- browse root commands ------------------- */
+
+#[derive(Subcommand, Debug)]
+enum BrowseRootCmd {
+    /// Add a browse root, or replace the one --root-id names. Prints its id.
+    Add(BrowseRootAddArgs),
+    /// Remove a browse root. Nothing on the filesystem is touched.
+    Rm(BrowseRootRmArgs),
+    /// List every browse root with its grants.
+    Ls,
+    /// Set one group's or person's grant on a browse root, replacing the one
+    /// they held there.
+    Grant(BrowseRootGrantArgs),
+    /// Withdraw one group's or person's grant on a browse root.
+    Revoke(BrowseRootRevokeArgs),
+}
+
+#[derive(Args, Debug)]
+struct BrowseRootAddArgs {
+    /// Optional root id. If omitted, a UUID is generated.
+    #[arg(long)]
+    root_id: Option<String>,
+    /// The name people ask for it by: bucket-name rules, and unique among roots.
+    #[arg(long)]
+    name:    String,
+    /// The absolute directory browsing starts at.
+    #[arg(long)]
+    path:    String,
+    /// Repeatable: "<KIND>:<WHO>:<GRANT>" where KIND is group or uid and GRANT is
+    /// browse or browse_register. A root meant for everyone is granted to the
+    /// login group.
+    #[arg(long = "grant")]
+    grants:  Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct BrowseRootRmArgs {
+    #[arg(long)]
+    root_id: String,
+}
+
+/// Who a browse-root grant names: a group, or a person by uid or by name. Never
+/// an access key.
+#[derive(Args, Debug)]
+struct BrowsePrincipalRef {
+    #[arg(long, conflicts_with_all = ["uid", "user"], required_unless_present_any = ["uid", "user"])]
+    group: Option<String>,
+    #[arg(long, conflicts_with_all = ["group", "user"], required_unless_present_any = ["group", "user"])]
+    uid:   Option<u32>,
+    #[arg(long, conflicts_with_all = ["group", "uid"], required_unless_present_any = ["group", "uid"])]
+    user:  Option<String>,
+}
+
+#[derive(Args, Debug)]
+struct BrowseRootGrantArgs {
+    #[arg(long)]
+    root_id: String,
+    #[command(flatten)]
+    to:      BrowsePrincipalRef,
+    /// browse (default) or browse_register.
+    #[arg(long, default_value = "browse")]
+    grant:   String,
+}
+
+#[derive(Args, Debug)]
+struct BrowseRootRevokeArgs {
+    #[arg(long)]
+    root_id: String,
+    #[command(flatten)]
+    from:    BrowsePrincipalRef,
+}
+
 /* ------------------- import/export ------------------- */
 
 #[derive(Args, Debug)]
@@ -1204,6 +1291,124 @@ fn yaml_bucket_unshare(doc: &mut DirectoryFileV1, bucket_id: &str, uid: u32) -> 
     b.acl
         .retain(|e| !matches!(&e.principal, Principal::Uid { uid: u } if *u == uid));
     Ok(b.acl.len() != before)
+}
+
+/* ------------------- browse roots ------------------- */
+
+fn parse_browse_grant_level(s: &str) -> Result<BrowseGrant> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "browse" => Ok(BrowseGrant::Browse),
+        "browse_register" | "browse-register" => Ok(BrowseGrant::BrowseRegister),
+        _ => Err(anyhow!("invalid browse grant '{s}', expected browse|browse_register")),
+    }
+}
+
+/// A `--grant` of `browse-root add`: `<KIND>:<WHO>:<GRANT>`.
+fn parse_browse_grant(s: &str) -> Result<BrowseAclEntry> {
+    let parts: Vec<&str> = s.split(':').collect();
+    let &[kind, who, grant] = parts.as_slice() else {
+        return Err(anyhow!(
+            "invalid grant '{s}'. expected '<KIND>:<WHO>:<GRANT>', where <KIND> is group or uid \
+             and <GRANT> is browse or browse_register"
+        ));
+    };
+    let principal = match kind.trim().to_ascii_lowercase().as_str() {
+        "group" | "group_name" => Principal::GroupName { name: who.trim().to_string() },
+        "uid" => Principal::Uid {
+            uid: who
+                .trim()
+                .parse()
+                .map_err(|_| anyhow!("invalid uid '{}' in grant '{s}'", who.trim()))?,
+        },
+        "ak" | "access_key" => {
+            return Err(anyhow!(
+                "a browse root cannot be granted to an access key ('{s}'): browsing is asked for \
+                 by uid, with no key involved; grant a group or a uid"
+            ));
+        }
+        other => return Err(anyhow!("invalid grant principal type '{other}' in '{s}'")),
+    };
+    s32p_directory::validate_principal(&principal)?;
+    Ok(BrowseAclEntry {
+        principal,
+        grant: parse_browse_grant_level(grant)?,
+        // Stamped now; a grant the root already holds keeps its own.
+        created_at: Some(s32p_directory::now_unix()),
+    })
+}
+
+impl BrowsePrincipalRef {
+    fn resolve(&self) -> Result<Principal> {
+        let principal = match &self.group {
+            Some(name) => Principal::GroupName { name: name.trim().to_string() },
+            None => Principal::Uid { uid: resolve_uid(self.uid, self.user.as_deref())? },
+        };
+        s32p_directory::validate_principal(&principal)?;
+        Ok(principal)
+    }
+}
+
+/// One `browse-root ls` line: id, name, path and grants, tab-separated.
+fn browse_root_line(root: &BrowseRootDoc) -> String {
+    let grants = if root.acl.is_empty() {
+        "-".to_string()
+    } else {
+        root.acl
+            .iter()
+            .map(|e| {
+                format!("{}={}", s32p_directory::principal_key(&e.principal), e.grant.as_str())
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!("{}\t{}\t{}\t{}", root.id, root.name, root.path, grants)
+}
+
+/// A root and a bucket of one name never meet — a root is no S3 bucket — but a
+/// person told both may confuse them (companion §9.5). Said, never refused.
+fn warn_browse_name_is_a_bucket_name(name: &str, buckets: &[BucketDoc]) {
+    let ids: Vec<&str> = buckets.iter().filter(|b| b.name == name).map(|b| b.id.as_str()).collect();
+    if !ids.is_empty() {
+        eprintln!(
+            "warning: browse root name {name:?} is also the name of bucket(s) {}; the two never \
+             meet, but people may confuse them",
+            ids.join(", ")
+        );
+    }
+}
+
+/// Store a root in the file as `OpenBaoAdmin::upsert_browse_root` stores one:
+/// validated, under a name no other root holds, and keeping a stored root's date
+/// and the dates of its standing grants.
+fn yaml_browse_root_upsert(doc: &mut DirectoryFileV1, mut root: BrowseRootDoc) -> Result<()> {
+    root.id = root.id.trim().to_string();
+    root.name = root.name.trim().to_string();
+    root.path = root.path.trim().to_string();
+    validate_browse_root(&root)?;
+    if let Some(other) = doc.browse_roots.iter().find(|r| r.name == root.name && r.id != root.id) {
+        return Err(anyhow!(
+            "browse root name {:?} is already used by browse root {}; pick another name",
+            root.name,
+            other.id
+        ));
+    }
+    if let Some(stored) = doc.browse_roots.iter().find(|r| r.id == root.id) {
+        root.created_at = stored.created_at.or(root.created_at);
+        root.acl = inherit_browse_acl_created_at(&stored.acl, root.acl);
+    }
+    root.acl = normalize_browse_acl(root.acl);
+    doc.browse_roots.retain(|r| r.id != root.id);
+    doc.browse_roots.push(root);
+    doc.browse_roots.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(())
+}
+
+fn yaml_browse_root(doc: &DirectoryFileV1, root_id: &str) -> Result<BrowseRootDoc> {
+    doc.browse_roots
+        .iter()
+        .find(|r| r.id == root_id)
+        .cloned()
+        .ok_or_else(|| anyhow!("browse root not found: {root_id}"))
 }
 
 /// Duplicate canonical names, grouped by namespace. The order within a group is
@@ -1677,10 +1882,11 @@ async fn async_main() -> Result<()> {
             Backend::Yaml => {
                 let path = require_yaml_path(&yaml_path)?;
                 let doc = DirectoryFileV1 {
-                    version: 1,
-                    users:   vec![],
-                    buckets: vec![],
-                    aliases: Default::default(),
+                    version:      1,
+                    users:        vec![],
+                    buckets:      vec![],
+                    browse_roots: vec![],
+                    aliases:      Default::default(),
                 };
                 save_directory_yaml_file(path.to_str().unwrap(), &doc)?;
                 println!("ok: wrote {}", path.display());
@@ -2055,6 +2261,129 @@ async fn async_main() -> Result<()> {
             }
         },
 
+        Cmd::BrowseRoot(sub) => match sub {
+            BrowseRootCmd::Add(args) => {
+                let acl = args
+                    .grants
+                    .iter()
+                    .map(|g| parse_browse_grant(g))
+                    .collect::<Result<Vec<_>>>()?;
+                let id = args.root_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+                let root = BrowseRootDoc {
+                    id: id.trim().to_string(),
+                    name: args.name.trim().to_string(),
+                    path: args.path.trim().to_string(),
+                    acl,
+                    created_at: Some(s32p_directory::now_unix()),
+                };
+                // Before anything is read: a root that cannot be written costs no
+                // directory request.
+                validate_browse_root(&root)?;
+                let name = root.name.clone();
+                let buckets = match backend {
+                    Backend::Openbao => {
+                        let admin = openbao_admin(&openbao).await?;
+                        admin.upsert_browse_root(root).await?;
+                        admin.list_buckets().await?
+                    }
+                    Backend::Yaml => {
+                        let path = require_yaml_path(&yaml_path)?;
+                        let mut doc = load_yaml_or_default(&path)?;
+                        yaml_browse_root_upsert(&mut doc, root)?;
+                        save_directory_yaml_file(path.to_str().unwrap(), &doc)?;
+                        doc.buckets
+                    }
+                };
+                warn_browse_name_is_a_bucket_name(&name, &buckets);
+                println!("{}", id.trim());
+            }
+
+            BrowseRootCmd::Rm(args) => {
+                let root_id = args.root_id.trim();
+                let removed = match backend {
+                    Backend::Openbao => {
+                        openbao_admin(&openbao).await?.delete_browse_root(root_id).await?
+                    }
+                    Backend::Yaml => {
+                        let path = require_yaml_path(&yaml_path)?;
+                        let mut doc = load_yaml_or_default(&path)?;
+                        let before = doc.browse_roots.len();
+                        doc.browse_roots.retain(|r| r.id != root_id);
+                        let removed = doc.browse_roots.len() != before;
+                        if removed {
+                            save_directory_yaml_file(path.to_str().unwrap(), &doc)?;
+                        }
+                        removed
+                    }
+                };
+                println!("{}", if removed { "ok" } else { "no such browse root" });
+            }
+
+            BrowseRootCmd::Ls => {
+                let roots = match backend {
+                    Backend::Openbao => openbao_admin(&openbao).await?.list_browse_roots().await?,
+                    Backend::Yaml => {
+                        load_yaml_or_default(&require_yaml_path(&yaml_path)?)?.browse_roots
+                    }
+                };
+                for root in &roots {
+                    println!("{}", browse_root_line(root));
+                }
+            }
+
+            BrowseRootCmd::Grant(args) => {
+                let principal = args.to.resolve()?;
+                let grant = parse_browse_grant_level(&args.grant)?;
+                let root_id = args.root_id.trim();
+                match backend {
+                    Backend::Openbao => {
+                        let admin = openbao_admin(&openbao).await?;
+                        admin.grant_browse_root(root_id, principal, grant).await?;
+                    }
+                    Backend::Yaml => {
+                        let path = require_yaml_path(&yaml_path)?;
+                        let mut doc = load_yaml_or_default(&path)?;
+                        let mut root = yaml_browse_root(&doc, root_id)?;
+                        root.acl = with_browse_grant(
+                            &root.acl,
+                            principal,
+                            grant,
+                            s32p_directory::now_unix(),
+                        );
+                        yaml_browse_root_upsert(&mut doc, root)?;
+                        save_directory_yaml_file(path.to_str().unwrap(), &doc)?;
+                    }
+                }
+                println!("ok");
+            }
+
+            BrowseRootCmd::Revoke(args) => {
+                let principal = args.from.resolve()?;
+                let root_id = args.root_id.trim();
+                let removed = match backend {
+                    Backend::Openbao => {
+                        let admin = openbao_admin(&openbao).await?;
+                        admin.revoke_browse_root(root_id, &principal).await?
+                    }
+                    Backend::Yaml => {
+                        let path = require_yaml_path(&yaml_path)?;
+                        let mut doc = load_yaml_or_default(&path)?;
+                        let mut root = yaml_browse_root(&doc, root_id)?;
+                        match without_browse_grant(&root.acl, &principal) {
+                            Some(acl) => {
+                                root.acl = acl;
+                                yaml_browse_root_upsert(&mut doc, root)?;
+                                save_directory_yaml_file(path.to_str().unwrap(), &doc)?;
+                                true
+                            }
+                            None => false,
+                        }
+                    }
+                };
+                println!("{}", if removed { "ok" } else { "no such grant" });
+            }
+        },
+
         Cmd::Alias(cmd) => match cmd {
             AliasCmd::Set(args) => {
                 let uid = args.owner.resolve()?;
@@ -2391,15 +2720,25 @@ async fn async_main() -> Result<()> {
                 warn_retired_key_grants(imported.buckets.iter().flat_map(|b| &b.acl));
 
                 if !args.merge {
+                    // Refused as the OpenBao import refuses it, rather than written
+                    // for the loader to settle.
+                    check_browse_names_unique(&imported.browse_roots)
+                        .context("the imported directory would not be resolvable")?;
                     save_directory_yaml_file(dst.to_str().unwrap(), &imported)?;
                 } else {
-                    // merge: users by access_key, buckets by id
+                    // merge: users by access_key, buckets and browse roots by id
                     let mut cur = load_yaml_or_default(&dst)?;
                     for u in imported.users {
                         yaml_user_upsert(&mut cur, u);
                     }
                     for b in imported.buckets {
                         yaml_bucket_upsert(&mut cur, b);
+                    }
+                    // Upserted one by one, each against the names already in the
+                    // file, so a merge that swaps two roots' names is refused here;
+                    // `import-yaml` without `--merge` takes it.
+                    for r in imported.browse_roots {
+                        yaml_browse_root_upsert(&mut cur, r)?;
                     }
                     save_directory_yaml_file(dst.to_str().unwrap(), &cur)?;
                 }
@@ -2613,6 +2952,72 @@ mod tests {
         );
     }
 
+    /* ------------------- browse roots ------------------- */
+
+    fn browse_root(id: &str, name: &str, acl: Vec<BrowseAclEntry>) -> BrowseRootDoc {
+        BrowseRootDoc {
+            id: id.into(),
+            name: name.into(),
+            path: format!("/{id}"),
+            acl,
+            created_at: Some(1),
+        }
+    }
+
+    fn physics(grant: BrowseGrant, created_at: i64) -> BrowseAclEntry {
+        BrowseAclEntry {
+            principal: Principal::GroupName { name: "physics".into() },
+            grant,
+            created_at: Some(created_at),
+        }
+    }
+
+    #[test]
+    fn a_browse_grant_names_a_group_or_a_uid_and_what_it_allows() {
+        let e = parse_browse_grant("group:physics:browse_register").unwrap();
+        assert_eq!(e.principal, Principal::GroupName { name: "physics".into() });
+        assert_eq!(e.grant, BrowseGrant::BrowseRegister);
+        assert_eq!(parse_browse_grant("uid:1000:browse").unwrap().grant, BrowseGrant::Browse);
+
+        let refused = parse_browse_grant("ak:alice:browse").unwrap_err().to_string();
+        assert!(refused.contains("cannot be granted to an access key"), "{refused}");
+        for bad in [
+            "group:physics:read_write",
+            "group:physics",
+            "uid:x:browse",
+            "group:physics:browse:extra",
+            "group:*:browse",
+        ] {
+            assert!(parse_browse_grant(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_yaml_browse_root_name_is_one_roots_and_a_rewrite_keeps_the_dates() {
+        let mut doc = DirectoryFileV1 {
+            version:      1,
+            users:        vec![],
+            buckets:      vec![],
+            browse_roots: vec![],
+            aliases:      Default::default(),
+        };
+        let first = browse_root("r1", "scratch", vec![physics(BrowseGrant::Browse, 5)]);
+        yaml_browse_root_upsert(&mut doc, first).unwrap();
+        let refused = yaml_browse_root_upsert(&mut doc, browse_root("r2", "scratch", vec![]));
+        let shown = refused.unwrap_err().to_string();
+        assert!(shown.contains("already used by browse root r1"), "{shown}");
+
+        // Written again later, with a wider grant.
+        let again = BrowseRootDoc {
+            created_at: Some(900),
+            ..browse_root("r1", "scratch", vec![physics(BrowseGrant::BrowseRegister, 900)])
+        };
+        yaml_browse_root_upsert(&mut doc, again).unwrap();
+        let [stored] = doc.browse_roots.as_slice() else { panic!("{:?}", doc.browse_roots) };
+        assert_eq!(stored.created_at, Some(1), "the root keeps its date");
+        assert_eq!(stored.acl, [physics(BrowseGrant::BrowseRegister, 5)], "and its grant too");
+    }
+
     fn doc() -> UserDoc {
         UserDoc {
             access_key: "alice".into(),
@@ -2753,10 +3158,11 @@ mod tests {
         stored.created_at = Some(1_600_000_000);
         stored.scope = Some(vec!["b-1".into()]);
         let mut doc = DirectoryFileV1 {
-            version: 1,
-            users:   vec![stored.clone()],
-            buckets: vec![],
-            aliases: Default::default(),
+            version:      1,
+            users:        vec![stored.clone()],
+            buckets:      vec![],
+            browse_roots: vec![],
+            aliases:      Default::default(),
         };
 
         // A fresh secret, as `user add` without --secret-key generates.

@@ -7,7 +7,9 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 
 use crate::directory::{
-    BucketDoc, Directory, PersonDirectory, Principal, UserDoc,
+    BrowseRootDirectory, BrowseRootDoc, BrowseRootView, BucketDoc, Directory, PersonDirectory,
+    Principal, UserDoc,
+    browse::{browse_roots_visible, check_browse_names_unique, normalize_browse_acl},
     file::{DirectoryFileV1, parse_directory_yaml_str},
     layout::normalize_acl,
     nss,
@@ -24,6 +26,11 @@ pub struct YamlDirectory {
     index_uid_grant:  HashMap<u32, Vec<String>>,    // uid -> bucket_ids
 
     aliases: HashMap<u32, BTreeMap<String, String>>, // uid -> (bucket_id -> name)
+
+    // Apart from the buckets and their indexes, which `resolve_for` reads.
+    browse_roots:       HashMap<String, BrowseRootDoc>, // root_id -> root
+    index_browse_group: HashMap<String, Vec<String>>,   // group_name -> root_ids
+    index_browse_uid:   HashMap<u32, Vec<String>>,      // uid -> root_ids
 }
 
 impl YamlDirectory {
@@ -162,7 +169,46 @@ impl YamlDirectory {
             }
         }
 
-        Ok(Self { users, buckets, index_access_key, index_group, index_uid_grant, aliases })
+        let mut browse_roots: HashMap<String, BrowseRootDoc> = HashMap::new();
+        for mut root in doc.browse_roots {
+            root.acl = normalize_browse_acl(root.acl);
+            if let Some(duplicate) = browse_roots.insert(root.id.clone(), root) {
+                return Err(anyhow!("duplicate browse root id in yaml: {}", duplicate.id));
+            }
+        }
+        // Reported, never fatal, as for bucket names: each person is shown the
+        // root with the smaller id (`browse_roots_visible`).
+        if let Err(e) = check_browse_names_unique(browse_roots.values()) {
+            tracing::warn!(error = %e, "the directory holds browse roots that share a name");
+        }
+        let mut index_browse_group: HashMap<String, Vec<String>> = HashMap::new();
+        let mut index_browse_uid: HashMap<u32, Vec<String>> = HashMap::new();
+        for (root_id, root) in &browse_roots {
+            for entry in &root.acl {
+                match &entry.principal {
+                    Principal::GroupName { name } => {
+                        index_browse_group.entry(name.clone()).or_default().push(root_id.clone());
+                    }
+                    Principal::Uid { uid } => {
+                        index_browse_uid.entry(*uid).or_default().push(root_id.clone());
+                    }
+                    // Refused when the file was parsed (`validate_browse_acl`).
+                    Principal::AccessKey { .. } => {}
+                }
+            }
+        }
+
+        Ok(Self {
+            users,
+            buckets,
+            index_access_key,
+            index_group,
+            index_uid_grant,
+            aliases,
+            browse_roots,
+            index_browse_group,
+            index_browse_uid,
+        })
     }
 }
 
@@ -235,6 +281,27 @@ impl PersonDirectory for YamlDirectory {
             return Ok(None);
         };
         Ok(Some(self.resolve_for(None, uid, groups)))
+    }
+}
+
+#[async_trait]
+impl BrowseRootDirectory for YamlDirectory {
+    async fn browse_roots_for_uid(&self, uid: u32) -> Result<Option<Vec<BrowseRootView>>> {
+        let Some(groups) = nss::groups_for_uid(uid).await? else {
+            return Ok(None);
+        };
+        let mut ids: HashSet<&str> = self
+            .index_browse_uid
+            .get(&uid)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        for g in &groups {
+            ids.extend(self.index_browse_group.get(g).into_iter().flatten().map(String::as_str));
+        }
+        let roots = ids.into_iter().filter_map(|id| self.browse_roots.get(id)).cloned();
+        Ok(Some(browse_roots_visible(roots, uid, &groups)))
     }
 }
 
@@ -404,6 +471,49 @@ mod tests {
         let person = d.buckets_for_uid(uid).await.unwrap().expect("passwd entry");
         assert_eq!(key.views.len(), 1, "the stale gid's group reaches the key: {key:?}");
         assert!(person.views.is_empty(), "and not the person: {person:?}");
+    }
+
+    #[tokio::test]
+    async fn a_person_is_shown_the_roots_granted_to_them_or_their_groups_and_no_bucket_is_one() {
+        let uid = my_uid();
+        let group = a_grantable_group_of_mine();
+        let yaml = format!(
+            "version: 1\nbuckets:\n\
+             \x20 - id: data\n    name: scratch\n    data_path: /scratch/data\n    acl: [{{principal: {{type: group_name, name: \"{group}\"}}, access: read_write}}]\n\
+             browse_roots:\n\
+             \x20 - id: r-scratch\n    name: scratch\n    path: /scratch\n    acl: [{{principal: {{type: group_name, name: \"{group}\"}}, grant: browse}}, {{principal: {{type: uid, uid: {uid}}}, grant: browse_register}}]\n\
+             \x20 - id: r-home\n    name: home\n    path: /home\n    acl: [{{principal: {{type: uid, uid: {uid}}}, grant: browse}}]\n\
+             \x20 - id: r-team\n    name: team\n    path: /team\n    acl: [{{principal: {{type: group_name, name: \"{group}\"}}, grant: browse}}]\n\
+             \x20 - id: r-other\n    name: other\n    path: /other\n    acl: [{{principal: {{type: uid, uid: 3999999999}}, grant: browse_register}}]\n"
+        );
+        let d = YamlDirectory::from_str(&yaml).expect("parse");
+
+        let roots = d.browse_roots_for_uid(uid).await.unwrap().expect("passwd entry");
+        let shown: Vec<(&str, &str, crate::directory::BrowseGrant)> =
+            roots.iter().map(|r| (r.name.as_str(), r.root_id.as_str(), r.grant)).collect();
+        assert_eq!(
+            shown,
+            [
+                ("home", "r-home", crate::directory::BrowseGrant::Browse),
+                ("scratch", "r-scratch", crate::directory::BrowseGrant::BrowseRegister),
+                // Through the group alone.
+                ("team", "r-team", crate::directory::BrowseGrant::Browse),
+            ]
+        );
+
+        let person = d.buckets_for_uid(uid).await.unwrap().expect("passwd entry");
+        let ids: Vec<&str> = person.views.iter().map(|v| v.bucket_id.as_str()).collect();
+        assert_eq!(ids, ["data"], "a root is never a bucket, whatever it is called");
+        assert!(d.browse_roots_for_uid(3_999_999_999).await.unwrap().is_none(), "no passwd entry");
+    }
+
+    #[test]
+    fn two_browse_roots_of_one_id_are_refused() {
+        let root = "  - id: r\n    name: scratch\n    path: /scratch\n";
+        let refused =
+            YamlDirectory::from_str(&format!("version: 1\nbrowse_roots:\n{root}{root}")).err();
+        let shown = format!("{:#}", refused.expect("refused"));
+        assert!(shown.contains("duplicate browse root id"), "{shown}");
     }
 
     #[tokio::test]

@@ -273,6 +273,34 @@ impl DirectoryLayout {
             None => self.join(&format!("index/name/{OPERATOR_NAMESPACE}")),
         }
     }
+
+    /// Every browse root's document (companion §9.2). A tree of its own: data
+    /// resolution neither lists nor reads it, so a root never becomes a bucket.
+    pub fn browse_roots_root(&self) -> String {
+        self.join("browse_roots")
+    }
+
+    pub fn browse_root(&self, root_id: &str) -> String {
+        self.join(&format!("browse_roots/{root_id}"))
+    }
+
+    /// Browse roots granted to a group. Apart from `index/group/`, which names
+    /// buckets only.
+    pub fn idx_browse_group(&self, group_name: &str) -> String {
+        self.join(&format!("index/browse_group/{group_name}"))
+    }
+
+    /// Browse roots granted to a uid. Apart from `index/uid_grant/`, which names
+    /// buckets only.
+    pub fn idx_browse_uid(&self, uid: u32) -> String {
+        self.join(&format!("index/browse_uid/{uid}"))
+    }
+
+    /// The claim on one browse-root name (§9.5). Unique among all roots, since a
+    /// root is asked for by its name alone.
+    pub fn idx_browse_name(&self, name: &str) -> String {
+        self.join(&format!("index/browse_name/{name}"))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

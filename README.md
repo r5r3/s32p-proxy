@@ -789,6 +789,48 @@ s32p-ctl ... bucket acl-set \
   --grant ak:alice_key_1:read_only
 ```
 
+### Browse roots
+
+A browse root is a directory people may browse from in the admin API, and register buckets beneath. Roots are stored apart from buckets and never become S3 buckets: nothing on the data path reads them. Browsing and registration themselves are still being built; until they land, roots are only stored and listed.
+
+Commands:
+- `browse-root add`
+- `browse-root rm`
+- `browse-root ls`
+- `browse-root grant`
+- `browse-root revoke`
+
+Add a root:
+
+```bash
+s32p-ctl ... browse-root add \
+  --root-id scratch \
+  --name scratch \
+  --path /scratch \
+  --grant group:s3-users:browse_register
+```
+
+`--grant` is repeatable and supports:
+- `group:<GROUP_NAME>:browse|browse_register`
+- `uid:<UID>:browse|browse_register`
+
+`browse` lets a person list the directories beneath the root; `browse_register` also lets them register a bucket on a directory there that they own. A root is never granted to an access key. A root meant for everyone is granted to the login group (`auth.required_group` of `s32p-admind`), which everyone who can log in is already in. A root's name is unique among roots; one that is also a bucket's name is warned about.
+
+Set or withdraw one group's or person's grant:
+
+```bash
+s32p-ctl ... browse-root grant --root-id scratch --group physics --grant browse
+s32p-ctl ... browse-root grant --root-id scratch --user alice --grant browse_register
+s32p-ctl ... browse-root revoke --root-id scratch --group physics
+```
+
+Remove a root (the filesystem is not touched), and list roots with their grants:
+
+```bash
+s32p-ctl ... browse-root rm --root-id scratch
+s32p-ctl ... browse-root ls
+```
+
 ### Import / Export
 
 Import a directory YAML into the selected backend:

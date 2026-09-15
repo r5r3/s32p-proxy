@@ -8,15 +8,22 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 
-use crate::directory::types::{AliasDoc, BucketDoc, UserDoc};
+use crate::directory::types::{AliasDoc, BrowseRootDoc, BucketDoc, UserDoc};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DirectoryFileV1 {
-    pub version: u32,
+    pub version:      u32,
     #[serde(default)]
-    pub users:   Vec<UserDoc>,
+    pub users:        Vec<UserDoc>,
     #[serde(default)]
-    pub buckets: Vec<BucketDoc>,
+    pub buckets:      Vec<BucketDoc>,
+    /// Where people may browse and register (companion §9), apart from
+    /// `buckets`: a loader older than roots ignores the key, and none of them
+    /// reaches bucket resolution.
+    ///
+    /// Skipped when empty, so rewriting an existing file adds no key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub browse_roots: Vec<BrowseRootDoc>,
     /// Local bucket names, per uid. Keyed by uid rather than username to match
     /// `aliases/<uid>` in the OpenBao layout and the uid the resolver works
     /// from; a YAML directory may also hold synthetic users with no passwd
@@ -25,7 +32,7 @@ pub struct DirectoryFileV1 {
     /// Skipped when empty so `s32p-ctl` rewriting the file does not add a key
     /// to every existing operator's directory.yaml.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub aliases: BTreeMap<u32, AliasDoc>,
+    pub aliases:      BTreeMap<u32, AliasDoc>,
 }
 
 impl DirectoryFileV1 {
@@ -48,6 +55,9 @@ impl DirectoryFileV1 {
                 .with_context(|| format!("bucket id {}", b.id))?;
             crate::directory::layout::validate_acl(&b.acl)
                 .with_context(|| format!("bucket {} ({})", b.id, b.name))?;
+        }
+        for root in &self.browse_roots {
+            crate::directory::browse::validate_browse_root(root)?;
         }
         // An alias becomes a `BucketView::bucket_name`, which is staged as a
         // directory name and served to S3 clients, so it is held to exactly the
@@ -159,6 +169,29 @@ buckets:
             msg.contains("share_as for uid:1000"),
             "the error should name the offending grant: {msg}"
         );
+    }
+
+    #[test]
+    fn browse_roots_round_trip_and_a_file_without_them_gains_no_key() {
+        const SRC: &str = "version: 1\nusers: []\nbuckets: []\nbrowse_roots:\n  - id: scratch\n    name: scratch\n    path: /scratch\n    acl: [{principal: {type: group_name, name: physics}, grant: browse_register}]\n";
+        let doc = parse_directory_yaml_str(SRC).expect("parse");
+        assert_eq!(
+            doc.browse_roots[0].acl[0].grant,
+            crate::directory::types::BrowseGrant::BrowseRegister
+        );
+        let again = parse_directory_yaml_str(&render_directory_yaml_string(&doc).unwrap()).unwrap();
+        assert_eq!(again.browse_roots, doc.browse_roots);
+
+        let rendered =
+            render_directory_yaml_string(&parse_directory_yaml_str(MINIMAL).unwrap()).unwrap();
+        assert!(!rendered.contains("browse_roots"), "{rendered}");
+    }
+
+    #[test]
+    fn a_browse_root_granted_to_an_access_key_in_a_hand_edited_document_is_rejected() {
+        const SRC: &str = "version: 1\nbrowse_roots:\n  - id: scratch\n    name: scratch\n    path: /scratch\n    acl: [{principal: {type: access_key, access_key: alice}, grant: browse}]\n";
+        let shown = format!("{:#}", parse_directory_yaml_str(SRC).unwrap_err());
+        assert!(shown.contains("browse root scratch") && shown.contains("access key"), "{shown}");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -7,13 +7,20 @@ use s32p_support::utils::trim_slashes;
 
 use crate::{
     directory::{
-        AliasDoc, BucketDoc, Directory, PersonDirectory, UserDoc,
+        AliasDoc, BrowseRootDirectory, BrowseRootDoc, BrowseRootView, BucketDoc, Directory,
+        PersonDirectory, UserDoc,
+        browse::{BrowseIndexDoc, browse_roots_visible, validate_browse_root_id},
         layout::{DirectoryLayout, IndexDoc, validate_access_key, validate_group_name},
         nss,
         resolve::{Caller, Candidate, Resolved, effective_grant, resolve_visible},
     },
     openbao_client::{OpenBaoClient, build_openbao_http_client},
 };
+
+/// The most directory reads one resolution has in flight: a caller with many
+/// groups or buckets must not turn one cache miss into as many simultaneous
+/// requests.
+const MAX_INFLIGHT: usize = 16;
 
 #[derive(Clone)]
 pub struct OpenBaoDirectory {
@@ -81,6 +88,51 @@ impl PersonDirectory for OpenBaoDirectory {
     }
 }
 
+#[async_trait]
+impl BrowseRootDirectory for OpenBaoDirectory {
+    /// Two fanned-out stages, as for buckets: the uid's and the groups' root
+    /// indexes, then the documents they name. Only the `browse_*` indexes and
+    /// `browse_roots/` are read.
+    async fn browse_roots_for_uid(&self, uid: u32) -> Result<Option<Vec<BrowseRootView>>> {
+        let Some(groups) = nss::groups_for_uid(uid).await? else {
+            return Ok(None);
+        };
+
+        let index_paths: Vec<String> = groups
+            .iter()
+            .filter(|g| validate_group_name(g).is_ok())
+            .map(|g| self.layout.idx_browse_group(g))
+            .chain(std::iter::once(self.layout.idx_browse_uid(uid)))
+            .collect();
+        let indices = stream::iter(index_paths.into_iter().map(|path| async move {
+            self.client.kv2_read_opt::<BrowseIndexDoc>(&self.kv_mount, &path).await
+        }))
+        .buffer_unordered(MAX_INFLIGHT)
+        .try_collect::<Vec<_>>()
+        .await?;
+
+        // An id that cannot be a root's is a segment the KV client must not be
+        // handed; no root was ever written under it.
+        let ids: BTreeSet<String> = indices
+            .into_iter()
+            .flatten()
+            .flat_map(|idx| idx.root_ids)
+            .filter(|id| validate_browse_root_id(id).is_ok())
+            .collect();
+        let doc_paths: Vec<String> = ids.iter().map(|id| self.layout.browse_root(id)).collect();
+        let docs = stream::iter(doc_paths.into_iter().map(|path| async move {
+            self.client.kv2_read_opt::<BrowseRootDoc>(&self.kv_mount, &path).await
+        }))
+        .buffer_unordered(MAX_INFLIGHT)
+        .try_collect::<Vec<_>>()
+        .await?;
+
+        // `flatten` drops an index entry whose root is gone; `browse_roots_visible`
+        // one whose root no longer grants it.
+        Ok(Some(browse_roots_visible(docs.into_iter().flatten(), uid, &groups)))
+    }
+}
+
 impl OpenBaoDirectory {
     /// One resolution for either view: the key's when `access_key` is set, the
     /// person's when it is not. The only difference is whether the access-key
@@ -111,7 +163,6 @@ impl OpenBaoDirectory {
         // which would make the directory the next bottleneck (and, with the
         // single-flight cache in front, a thundering herd is already collapsed
         // to one of these fans rather than many).
-        const MAX_INFLIGHT: usize = 16;
 
         // Stage 1: every index this caller could be named in, plus their
         // aliases. All independent of each other.
@@ -224,5 +275,6 @@ mod tests {
         let nobody = 3_999_999_999;
         assert!(crate::directory::posix_users::account_for_uid(nobody).unwrap().is_none());
         assert!(unreachable().buckets_for_uid(nobody).await.expect("no request").is_none());
+        assert!(unreachable().browse_roots_for_uid(nobody).await.expect("no request").is_none());
     }
 }

@@ -8,7 +8,7 @@ pub use cache::{CacheConfig, CachingDirectory};
 // Shared helpers / DTOs
 // layout.rs API (so admin can import from s32p_directory::DirectoryLayout etc if you want)
 pub use directory::{
-    Directory, PersonDirectory, file,
+    BrowseRootDirectory, Directory, PersonDirectory, browse, file,
     file::{
         DirectoryFileV1, load_directory_yaml_file, parse_directory_yaml_str,
         render_directory_yaml_string, save_directory_yaml_file,
@@ -26,8 +26,8 @@ pub use directory::{
     },
     types,
     types::{
-        AccessLevel, AclEntry, AliasDoc, BucketDoc, BucketView, KeyKind, Principal, UserDoc,
-        now_unix,
+        AccessLevel, AclEntry, AliasDoc, BrowseAclEntry, BrowseGrant, BrowseRootDoc,
+        BrowseRootView, BucketDoc, BucketView, KeyKind, Principal, UserDoc, now_unix,
     },
     yaml,
 };
