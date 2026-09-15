@@ -145,9 +145,9 @@ impl Client {
     /// A client for the `admind` at `base_url`, which is `https://host[:port]`
     /// and nothing after the authority.
     pub fn new(base_url: &str, trust: Trust) -> Result<Self, ClientError> {
-        let base = base_url_of(base_url)?;
+        let base = admin_base_url(base_url)?;
         let mut builder = reqwest::Client::builder()
-            // As well as `base_url_of`: nothing this client sends goes in the clear.
+            // As well as `admin_base_url`: nothing this client sends goes in the clear.
             .https_only(true)
             // The API never redirects, and following one would send a signed
             // request to an address nobody configured.
@@ -168,6 +168,11 @@ impl Client {
         }
         let http = builder.build().map_err(ClientError::Transport)?;
         Ok(Self { http, base })
+    }
+
+    /// The admin URL this client calls, spelled as [`admin_base_url`] spells it.
+    pub fn base_url(&self) -> &str {
+        &self.base
     }
 
     /// `GET /v1/buckets`: the caller's buckets and the conflicts among them.
@@ -360,7 +365,13 @@ impl Client {
 /// Nothing may follow the authority. Every route this client calls comes from
 /// [`paths`], and a prefix configured here would be a second place for a route
 /// to be spelled.
-fn base_url_of(configured: &str) -> Result<String, ClientError> {
+///
+/// One service has one spelling: the host in lower case, and no port when it is
+/// 443 — the name `admind` compares a request's address with, spelled once. So
+/// two spellings of one service are equal, and a login kept under one is used
+/// under the other. A hostname and an address it resolves to stay apart: only
+/// what names the same service by definition is merged.
+pub fn admin_base_url(configured: &str) -> Result<String, ClientError> {
     let invalid =
         |reason: &str| ClientError::InvalidConfig(format!("admin URL {configured:?} {reason}"));
     let uri: Uri = configured.parse().map_err(|_| invalid("is not a URL"))?;
@@ -376,7 +387,16 @@ fn base_url_of(configured: &str) -> Result<String, ClientError> {
     if !matches!(uri.path(), "" | "/") || uri.query().is_some() {
         return Err(invalid("must not have a path or query"));
     }
-    Ok(format!("https://{authority}"))
+    // `port_u16()` is `None` for an empty port or one past 16 bits, as for none.
+    // Whatever follows the host is a port, since user info is refused above.
+    if authority.as_str().len() > authority.host().len() && authority.port_u16().is_none() {
+        return Err(invalid("has a port that is not a port"));
+    }
+    let host = authority.host().to_ascii_lowercase();
+    Ok(match authority.port_u16() {
+        None | Some(443) => format!("https://{host}"),
+        Some(port) => format!("https://{host}:{port}"),
+    })
 }
 
 /// The response a call asked for, or the error the answer carries.
@@ -430,23 +450,43 @@ mod tests {
     #[test]
     fn the_admin_url_is_https_and_an_authority_alone() {
         assert_eq!(
-            base_url_of("https://admind.example:8443").unwrap(),
+            admin_base_url("https://admind.example:8443").unwrap(),
             "https://admind.example:8443"
         );
-        assert_eq!(base_url_of("https://admind.example/").unwrap(), "https://admind.example");
+        assert_eq!(admin_base_url("https://admind.example/").unwrap(), "https://admind.example");
         for refused in [
             "http://admind.example",
             "admind.example:8443",
             "https://admind.example/api",
             "https://admind.example/?x=1",
             "https://alice:pw@admind.example",
+            "https://admind.example:",
+            "https://admind.example:65536",
             "not a url",
         ] {
             assert!(
-                matches!(base_url_of(refused), Err(ClientError::InvalidConfig(_))),
+                matches!(admin_base_url(refused), Err(ClientError::InvalidConfig(_))),
                 "{refused}"
             );
         }
+    }
+
+    #[test]
+    fn one_service_has_one_spelling() {
+        for (spelled, canonical) in [
+            ("https://ADMIND.Example:8443/", "https://admind.example:8443"),
+            ("https://admind.example:443", "https://admind.example"),
+            ("https://admind.example:0443", "https://admind.example"),
+            ("https://[2001:DB8::1]:8443", "https://[2001:db8::1]:8443"),
+            ("https://127.0.0.1:8443", "https://127.0.0.1:8443"),
+        ] {
+            assert_eq!(admin_base_url(spelled).unwrap(), canonical, "{spelled}");
+        }
+        assert_ne!(
+            admin_base_url("https://admind.example").unwrap(),
+            admin_base_url("https://admind.example.").unwrap(),
+            "a trailing dot changes how the name resolves, and which certificate matches"
+        );
     }
 
     #[test]

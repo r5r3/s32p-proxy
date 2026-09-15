@@ -128,7 +128,8 @@ fn run(cli: Cli) -> Result<()> {
         .enable_all()
         .build()
         .context("start the async runtime")?;
-    let admin_url = settings.admin_url.as_str();
+    // As the client spells it, which is how a kept login names its service.
+    let admin_url = client.base_url();
 
     match cli.command {
         Command::Login { username } => {
@@ -192,8 +193,9 @@ fn run(cli: Cli) -> Result<()> {
 /// your login.
 ///
 /// Everything that can be refused without the password is refused before it is
-/// asked for: a name that cannot be a key, a key that is not one of yours, a
-/// scope naming a bucket you do not see.
+/// asked for: a login that has ended, a name that cannot be a key, a key that is
+/// not one of yours or, for a creation, already is, one key more than you may
+/// hold, a scope naming a bucket you do not see.
 fn change_key(
     client: &Client,
     runtime: &Runtime,
@@ -215,6 +217,10 @@ fn change_key(
     let output = match change {
         KeyChange::Create { suffix } => {
             let name = keys::new_key_name(&username, suffix.as_deref())?;
+            // A signed call first, as `own_key` makes for a rotation: it also tells
+            // whether the login still works.
+            let listed = runtime.block_on(client.keys(&credentials)).map_err(refused)?;
+            keys::room_for(&name, &listed)?;
             let password = password_for(&format!("to create {name}"))?;
             let issued = runtime
                 .block_on(client.create_key(&credentials, &CreateKeyRequest { suffix, password }))
@@ -293,11 +299,22 @@ fn login(
         None => own_username()?,
     };
     let path = session::default_path()?;
+    session::prepare(&path)?;
     let password = secret::read(&format!("Password for {username}: "))?;
     let login = runtime
         .block_on(client.login(&LoginRequest { username, password }))
         .map_err(|e| explain(e, Call::Login))?;
-    session::save(&path, &StoredToken::new(admin_url, &login))?;
+    let token = StoredToken::new(admin_url, &login);
+    if let Err(keeping) = session::save(&path, &token) {
+        // Kept nowhere, it is ended: nobody could use it, or log it out.
+        return Err(match runtime.block_on(client.logout(&token.credentials())) {
+            Ok(()) => keeping.context("logged in, but the login could not be kept here; ended it"),
+            Err(_) => keeping.context(
+                "logged in, but the login could not be kept here, nor ended on the service, where \
+                 it ends on its own once unused",
+            ),
+        });
+    }
     print!("{}", render::logged_in(&login, &path));
     Ok(())
 }
@@ -313,7 +330,7 @@ fn logout(client: &Client, runtime: &Runtime, admin_url: &str) -> Result<()> {
         return Ok(());
     };
     session::remove(&path)?;
-    if token.admin_url != admin_url {
+    if !token.issued_by(admin_url) {
         println!(
             "logged out here; the login was for {}, which was not asked to end it",
             token.admin_url
@@ -415,7 +432,7 @@ fn usable_token(
         bail!("not logged in: run `s32p login`, or pass --access-key");
     };
     // Sent to another service, a token would hand it a working credential.
-    if token.admin_url != admin_url {
+    if !token.issued_by(admin_url) {
         bail!(
             "the login kept here is for {}, not {admin_url}: run `s32p login` for this service",
             token.admin_url
@@ -646,6 +663,11 @@ mod tests {
         let url = "https://admind.example:8081";
 
         assert_eq!(usable_token(Some(token()), url, before_end).unwrap(), token());
+        let respelled = StoredToken { admin_url: "https://ADMIND.example:8081/".into(), ..token() };
+        assert!(
+            usable_token(Some(respelled), url, before_end).is_ok(),
+            "one service, spelled twice"
+        );
 
         let shown = |r: Result<StoredToken>| format!("{:#}", r.unwrap_err());
         assert!(shown(usable_token(None, url, before_end)).contains("not logged in"));

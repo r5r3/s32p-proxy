@@ -1,12 +1,13 @@
 //! `s32p keys`: what is decided here rather than by the service.
 //!
 //! A key name or suffix that cannot name a key is refused before anyone types a
-//! password for it. And a scope is given as the names `s32p buckets` shows,
+//! password for it, and so is a creation the caller's own keys already rule out.
+//! And a scope is given as the names `s32p buckets` shows,
 //! which the API does not take: it takes bucket ids, so the names are mapped
 //! here, against the buckets the same login sees.
 
 use anyhow::{Result, anyhow, bail};
-use s32p_api::BucketsResponse;
+use s32p_api::{BucketsResponse, KeysResponse};
 use s32p_directory::validate_access_key;
 
 /// The name a creation gives its key: the username, or `<username>-<suffix>`, as
@@ -22,6 +23,26 @@ pub fn new_key_name(username: &str, suffix: Option<&str>) -> Result<String> {
         anyhow!("that suffix cannot name a key: use letters, digits, '.', '_' and '-'")
     })?;
     Ok(name)
+}
+
+/// Whether the caller's keys, as `listed`, leave room to create `name`: not one
+/// of them already, and fewer than they may hold. The service still decides; a
+/// name that is another account's only it can refuse.
+pub fn room_for(name: &str, listed: &KeysResponse) -> Result<()> {
+    if listed.keys.iter().any(|k| k.access_key == name) {
+        bail!(
+            "you already have a key named {name:?}; `s32p keys rotate {name}` gives it a new \
+             secret, or choose a different suffix"
+        );
+    }
+    let held = listed.keys.len();
+    if held >= listed.max_keys as usize {
+        bail!(
+            "you hold {held} of at most {} keys; delete one with `s32p keys rm` first",
+            listed.max_keys
+        );
+    }
+    Ok(())
 }
 
 /// A key named on the command line, if it could be one.
@@ -63,7 +84,7 @@ pub fn bucket_ids(names: &[String], seen: &BucketsResponse) -> Result<Vec<String
 
 #[cfg(test)]
 mod tests {
-    use s32p_api::{AccessLevel, BucketEntry, ConflictEntry, NameSource};
+    use s32p_api::{AccessLevel, BucketEntry, ConflictEntry, KeyView, NameSource};
 
     use super::*;
 
@@ -117,5 +138,23 @@ mod tests {
         }
         assert!(key_name("alice-ci").is_ok());
         assert!(key_name("../buckets").is_err(), "a name that would change the path");
+    }
+
+    #[test]
+    fn a_creation_needs_a_name_not_yet_yours_and_room_for_one_more() {
+        let key = |name: &str| KeyView {
+            access_key:            name.into(),
+            created_at_epoch_secs: None,
+            rotated_at_epoch_secs: None,
+            scope:                 None,
+        };
+        let listed = KeysResponse { keys: vec![key("alice"), key("alice-ci")], max_keys: 3 };
+        assert!(room_for("alice-backup", &listed).is_ok());
+
+        let taken = room_for("alice-ci", &listed).unwrap_err().to_string();
+        assert!(taken.starts_with(r#"you already have a key named "alice-ci";"#), "{taken}");
+        let full = KeysResponse { max_keys: 2, ..listed };
+        let refused = room_for("alice-backup", &full).unwrap_err().to_string();
+        assert!(refused.starts_with("you hold 2 of at most 2 keys"), "{refused}");
     }
 }

@@ -357,6 +357,49 @@ def test_a_token_is_sent_only_to_the_service_that_issued_it(world, tmp_path):
     assert "could not reach" not in run.stderr, "refused before anything was sent"
 
 
+def test_a_login_is_used_however_the_services_url_is_spelled(world, tmp_path):
+    """The site file, a flag and a kept file may spell one service differently."""
+    assert _login(world, tmp_path).returncode == 0
+    slash = world.harness.base_url + "/"
+    run = s32p(
+        "--config", str(world.site), "--admin-url", slash, "buckets", stdin="", home=tmp_path
+    )  # fmt: skip
+    assert run.returncode == 0, run.stderr
+
+    # A file kept in another spelling, as one written before a spelling was kept.
+    token_file = _token_file(tmp_path)
+    token = json.loads(token_file.read_text())
+    token_file.write_text(json.dumps({**token, "admin_url": slash}))
+    run = s32p("--config", str(world.site), "buckets", stdin="", home=tmp_path)
+    assert run.returncode == 0, run.stderr
+
+
+def test_a_login_this_machine_cannot_keep_asks_for_no_password(world, tmp_path):
+    """Nothing on stdin: had `s32p` read the password first, it would say none was
+    given — and a token would have been issued for nobody to hold."""
+    kept = tmp_path / ".s32p"
+    kept.mkdir()
+    kept.chmod(0o755)
+    run = s32p("--config", str(world.site), "login", stdin="", home=tmp_path)
+    assert run.returncode == 1, run.stdout
+    assert "open to other users" in run.stderr and "no secret" not in run.stderr, run.stderr
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes where the mode forbids it")
+def test_a_login_that_cannot_be_kept_after_all_is_ended_again(world, tmp_path):
+    kept = tmp_path / ".s32p"
+    kept.mkdir()
+    kept.chmod(0o500)  # private, but nothing can be written into it
+    try:
+        run = _login(world, tmp_path)
+    finally:
+        kept.chmod(0o700)
+    assert run.returncode == 1, run.stdout
+    assert "could not be kept here; ended it" in run.stderr, run.stderr
+    assert PASSWORD not in run.stderr
+    assert not _token_file(tmp_path).exists()
+
+
 def test_an_unusable_address_is_refused_before_the_secret_is_read(world):
     """Nothing on stdin: had `s32p` read the secret first, it would say none was
     given. It names the address instead — a person at a prompt learns of a
@@ -417,6 +460,12 @@ def test_a_key_is_created_scoped_rotated_and_deleted_with_a_login(world, tmp_pat
     assert PASSWORD not in created.stdout + created.stderr
     assert _signs(world, name, secret), "the secret printed is the key's"
     assert _scope_cell(world, tmp_path, name) == "all buckets"
+
+    # Already one of this person's keys: refused before the password is read.
+    twice = _keys(world, tmp_path, "create", "cli")
+    assert twice.returncode == 1, twice.stdout
+    assert f'you already have a key named "{name}"' in twice.stderr, twice.stderr
+    assert "no secret" not in twice.stderr, twice.stderr
 
     # By the name `s32p buckets` shows, and the bucket a conflict hides by its id.
     scoped = _keys(world, tmp_path, "scope", name, "data", "cli-clash")
@@ -482,3 +531,17 @@ def test_a_change_to_a_key_is_refused_before_the_password_is_read(world, tmp_pat
     assert wrong.stderr.startswith("s32p: the password is wrong (invalid_password"), wrong.stderr
     assert "not-the-password" not in wrong.stderr
     assert f"{world.me.pw_name}-cli-wrong" not in _listed(world, tmp_path)
+
+
+def test_a_creation_after_the_service_restarted_asks_for_no_password(world, tmp_path):
+    """A restart ends every login. `keys create` learns so from a signed call
+    before the password is read, as `rotate` and `rm` do: nobody types a password
+    only to be told to log in again."""
+    assert _login(world, tmp_path).returncode == 0
+    world.harness.stop()
+    world.harness.start()
+    run = _keys(world, tmp_path, "create", "after-restart")
+    assert run.returncode == 1, run.stdout
+    assert run.stderr.startswith("s32p: your login has ended"), run.stderr
+    assert "no secret" not in run.stderr, run.stderr
+    assert not _token_file(tmp_path).exists()

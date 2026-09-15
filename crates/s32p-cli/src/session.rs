@@ -7,7 +7,13 @@
 //! there is never a half-written token.
 //!
 //! The file names the admin URL that issued the token, and the token is sent to
-//! no other: a different service would be handed a working credential.
+//! no other: a different service would be handed a working credential. The URLs
+//! compare as the client spells them (`s32p_api::admin_base_url`), so another
+//! spelling of the same service is that service.
+//!
+//! [`prepare`] checks that a token can be kept before `login` reads the password:
+//! a token the service issues and this machine cannot keep would cost a password
+//! attempt, and stay active on the service until it went unused.
 //!
 //! A token lives in `admind`'s memory, so it can end before its stated expiry —
 //! at a logout elsewhere, or when the service restarts. `s32p` learns that from a
@@ -22,7 +28,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use s32p_api::{Credentials, LoginResponse};
+use s32p_api::{Credentials, LoginResponse, admin_base_url};
 use serde::{Deserialize, Serialize};
 
 const DIR: &str = ".s32p";
@@ -67,6 +73,12 @@ impl StoredToken {
         Credentials::new(self.access_key.clone(), self.secret_key.clone())
     }
 
+    /// Whether the service at `admin_url`, spelled as [`admin_base_url`] spells
+    /// it, issued this token. A file kept in another spelling compares the same.
+    pub fn issued_by(&self, admin_url: &str) -> bool {
+        admin_base_url(&self.admin_url).is_ok_and(|kept| kept == admin_url)
+    }
+
     /// Past its absolute end. A token not yet past it may still have ended on the
     /// service; only a call can tell.
     pub fn expired(&self, now: SystemTime) -> bool {
@@ -99,8 +111,10 @@ pub fn load(path: &Path) -> Result<Option<StoredToken>> {
     Ok(Some(token))
 }
 
-/// Keep `token` at `path`, replacing whatever was there.
-pub fn save(path: &Path, token: &StoredToken) -> Result<()> {
+/// Whether a token can be kept at `path`: its directory private to the user,
+/// created if absent, and no directory in the file's place. What is refused here
+/// is refused before a password is read for a token.
+pub fn prepare(path: &Path) -> Result<()> {
     let dir = path.parent().context("the token file has no directory")?;
     match fs::symlink_metadata(dir) {
         Ok(metadata) => check_private(dir, &metadata, Kind::Dir)?,
@@ -110,6 +124,21 @@ pub fn save(path: &Path, token: &StoredToken) -> Result<()> {
             .with_context(|| format!("create {}", dir.display()))?,
         Err(e) => return Err(e).with_context(|| format!("inspect {}", dir.display())),
     }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => {
+            bail!("{} is a directory; a login token is kept in a regular file", path.display())
+        }
+        // Replaced by the rename in `save`, a symlink included.
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("inspect {}", path.display())),
+    }
+}
+
+/// Keep `token` at `path`, replacing whatever was there.
+pub fn save(path: &Path, token: &StoredToken) -> Result<()> {
+    prepare(path)?;
+    let dir = path.parent().context("the token file has no directory")?;
 
     let temporary = dir.join(format!(".{FILE}.{}", std::process::id()));
     // Left by an earlier run that died with the same pid, if anything.
@@ -245,6 +274,41 @@ mod tests {
 
         let refused = format!("{:#}", save(&dir.join(FILE), &token()).unwrap_err());
         assert!(refused.contains("open to other users"), "{refused}");
+    }
+
+    #[test]
+    fn preparing_makes_a_private_directory_and_refuses_one_others_can_enter() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(DIR).join(FILE);
+        prepare(&path).unwrap();
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
+        assert!(!path.exists(), "nothing is kept yet");
+
+        fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o755)).unwrap();
+        let refused = format!("{:#}", prepare(&path).unwrap_err());
+        assert!(refused.contains("open to other users"), "{refused}");
+    }
+
+    #[test]
+    fn a_directory_in_the_token_files_place_is_refused_before_a_token_is_kept() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(DIR).join(FILE);
+        fs::create_dir_all(&path).unwrap();
+        fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+
+        let refused = format!("{:#}", prepare(&path).unwrap_err());
+        assert!(refused.contains("is a directory"), "{refused}");
+    }
+
+    #[test]
+    fn a_token_is_its_services_however_the_url_was_spelled() {
+        let kept = StoredToken { admin_url: "https://ADMIND.example:8081/".into(), ..token() };
+        assert!(kept.issued_by("https://admind.example:8081"));
+        assert!(!kept.issued_by("https://admind.example"), "another port is another service");
+        let default = StoredToken { admin_url: "https://admind.example:443".into(), ..token() };
+        assert!(default.issued_by("https://admind.example"));
+        let unreadable = StoredToken { admin_url: "not a url".into(), ..token() };
+        assert!(!unreadable.issued_by("not a url"), "a URL that is none names no service");
     }
 
     #[test]
