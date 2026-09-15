@@ -20,7 +20,7 @@ use std::{
     ffi::OsString,
     fs,
     hash::{Hash, Hasher},
-    os::unix::fs as unix_fs,
+    os::unix::fs::{self as unix_fs, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -50,9 +50,8 @@ use tokio::{
 use crate::{
     config::{LauncherConfig, ServerConfig, WorkersConfig},
     worker_manager::{
-        WorkerEndpoint, chown_if_root, data_path_under_allowed_root, gen_instance_id,
-        gen_worker_token, lchown_if_root, uds_socket_path, validate_bucket_link_name,
-        wait_until_ready,
+        WorkerEndpoint, data_path_under_allowed_root, gen_instance_id, gen_worker_token,
+        uds_socket_path, validate_bucket_link_name, wait_until_ready,
     },
 };
 
@@ -292,7 +291,7 @@ impl BrowseWorkers {
             .await
             .context("passwd lookup task failed")??
             .ok_or_else(|| anyhow!("uid {uid} has no passwd entry"))?;
-        let (tempdir, staged) = stage(&self.posix_root, uid, account.gid, roots)?;
+        let (tempdir, staged) = stage(&self.posix_root, uid, roots)?;
         let socket =
             uds_socket_path(&self.uds_run_dir, uid, account.gid, &gen_instance_id(), "browse")?;
         let token = gen_worker_token();
@@ -480,21 +479,21 @@ fn launcher_args(
     args
 }
 
-/// A fresh directory under `posix_root`, owned by the uid, holding one link per
-/// root: `<name> -> <path>`.
-fn stage(
-    posix_root: &str,
-    uid: u32,
-    gid: u32,
-    roots: &[BrowseRootView],
-) -> Result<(TempDir, PathBuf)> {
+/// A fresh directory under `posix_root` holding one link per root:
+/// `<name> -> <path>`.
+///
+/// It stays the proxy's, mode `0711`: the worker only passes through it and
+/// follows a link by name, and the uid must not be able to point a link
+/// elsewhere, since the worker resolves the link on every call.
+fn stage(posix_root: &str, uid: u32, roots: &[BrowseRootView]) -> Result<(TempDir, PathBuf)> {
     fs::create_dir_all(posix_root).with_context(|| format!("failed to create {posix_root}"))?;
     let dir = tempfile::Builder::new()
         .prefix(&format!("s32p-browse-{uid}-"))
         .tempdir_in(posix_root)
         .with_context(|| format!("failed to create a staging directory in {posix_root}"))?;
     let staged = dir.path().to_path_buf();
-    chown_if_root(&staged, uid, gid)?;
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o711))
+        .with_context(|| format!("failed to set the mode of {}", staged.display()))?;
 
     let mut names = HashSet::new();
     for root in roots {
@@ -505,7 +504,6 @@ fn stage(
         let link = staged.join(&root.name);
         unix_fs::symlink(&root.path, &link)
             .with_context(|| format!("failed to link {} -> {}", link.display(), root.path))?;
-        let _ = lchown_if_root(&link, uid, gid);
     }
     Ok((dir, staged))
 }
@@ -677,16 +675,22 @@ mod tests {
     }
 
     #[test]
-    fn a_staged_directory_links_each_root_by_name() {
+    fn a_staged_directory_links_each_root_by_name_and_stays_the_proxys() {
+        use std::os::unix::fs::MetadataExt;
+
         let s = Scratch::new("stage");
         fs::create_dir_all(s.0.join("home")).unwrap();
         let (dir, staged) =
-            stage(&s.path("posix"), 1000, 1000, &[root("home", &s.path("home"))]).unwrap();
+            stage(&s.path("posix"), 1000, &[root("home", &s.path("home"))]).unwrap();
         assert_eq!(fs::read_link(staged.join("home")).unwrap(), s.0.join("home"));
+        let (meta, link) =
+            (fs::metadata(&staged).unwrap(), fs::symlink_metadata(staged.join("home")).unwrap());
+        assert_eq!(meta.mode() & 0o7777, 0o711);
+        let euid = unsafe { libc::geteuid() };
+        assert_eq!((meta.uid(), link.uid()), (euid, euid));
         assert!(
             stage(
                 &s.path("posix"),
-                1000,
                 1000,
                 &[root("home", &s.path("home")), root("home", &s.path("home"))]
             )
