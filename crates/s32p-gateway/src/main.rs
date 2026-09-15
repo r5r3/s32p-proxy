@@ -3,6 +3,7 @@ use mimalloc::MiMalloc;
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
+mod browse;
 pub mod buffer;
 mod fs_helpers;
 mod idempotency;
@@ -51,21 +52,23 @@ use tokio::net::{TcpListener, UnixListener};
 #[derive(Debug, Clone)]
 enum PeerAddr {
     Tcp(std::net::SocketAddr),
-    Unix,
+    /// The peer's uid (`SO_PEERCRED`), when the kernel gave it. Only a browse
+    /// worker checks it (`browse::handle`).
+    Unix(Option<u32>),
 }
 
 impl PeerAddr {
     fn is_local(&self) -> bool {
         match self {
             PeerAddr::Tcp(sa) => sa.ip().is_loopback(),
-            PeerAddr::Unix => true,
+            PeerAddr::Unix(_) => true,
         }
     }
 
     fn client_label(&self) -> String {
         match self {
             PeerAddr::Tcp(sa) => sa.ip().to_string(),
-            PeerAddr::Unix => "unix".to_string(),
+            PeerAddr::Unix(_) => "unix".to_string(),
         }
     }
 }
@@ -130,6 +133,9 @@ struct Cfg {
     /// preserves the historical worker behavior when the proxy doesn't
     /// pre-stage ACL state.
     bucket_acl:              HashMap<String, AclLevel>,
+    /// `Some` for a browse worker (`S32P_BROWSE_ONLY=1`), which serves the
+    /// control API of `browse.rs` and no S3 request at all.
+    browse:                  Option<browse::BrowseCfg>,
 }
 
 fn env_bool(k: &str, default: bool) -> bool {
@@ -204,9 +210,8 @@ fn load_cfg() -> Result<Cfg> {
     let posix_root =
         PathBuf::from(std::env::var("S32P_POSIX_ROOT").context("S32P_POSIX_ROOT missing")?);
 
-    let access_key = std::env::var("AWS_ACCESS_KEY_ID").context("AWS_ACCESS_KEY_ID missing")?;
-    let secret_key =
-        std::env::var("AWS_SECRET_ACCESS_KEY").context("AWS_SECRET_ACCESS_KEY missing")?;
+    let access_key = std::env::var("AWS_ACCESS_KEY_ID").ok();
+    let secret_key = std::env::var("AWS_SECRET_ACCESS_KEY").ok();
 
     let public_scheme = std::env::var("S32P_PUBLIC_SCHEME").unwrap_or_else(|_| "http".to_string());
     let region = std::env::var("S32P_REGION").unwrap_or_else(|_| "us-east-1".to_string());
@@ -265,6 +270,16 @@ fn load_cfg() -> Result<Cfg> {
     // work end-to-end, but normal long-term-credential traffic does.
     let worker_token = std::env::var("S32P_WORKER_TOKEN").unwrap_or_default();
 
+    let browse =
+        browse::browse_cfg_from(|k| std::env::var(k).ok(), bind_uds.as_deref(), &worker_token)?;
+    // A browse worker verifies no signature, so it needs no key.
+    let (access_key, secret_key) = match (access_key, secret_key) {
+        (Some(a), Some(s)) => (a, s),
+        _ if browse.is_some() => (String::new(), String::new()),
+        (None, _) => return Err(anyhow!("AWS_ACCESS_KEY_ID missing")),
+        (_, None) => return Err(anyhow!("AWS_SECRET_ACCESS_KEY missing")),
+    };
+
     Ok(Cfg {
         bind_addr,
         bind_uds,
@@ -284,6 +299,7 @@ fn load_cfg() -> Result<Cfg> {
         virtual_hosted_suffixes,
         bucket_acl,
         worker_token,
+        browse,
     })
 }
 
@@ -410,6 +426,11 @@ async fn handle(
     // first call (compare_exchange). Doing it here means the tokio
     // runtime is up; the gateway's `main` runs before the runtime.
     app.idempotency.start_cleanup();
+
+    // A browse worker has no S3 surface: nothing below runs for it.
+    if let Some(browse) = &app.cfg.browse {
+        return Ok(browse::handle(req, &app.cfg, browse, peer.as_ref()).await);
+    }
 
     let method = req.method().clone();
     // SigV4 signature and STS token are truncated to an 8-char prefix
@@ -2291,16 +2312,8 @@ fn read_dir_sorted(dir_fs: &Path) -> Result<Vec<DirItem>> {
 }
 
 fn first_index_after(entries: &[DirItem], after: &str) -> usize {
-    if after.is_empty() {
-        return 0;
-    }
-    // linear scan is fine for typical dir sizes; replace with binary search if needed.
-    for (i, it) in entries.iter().enumerate() {
-        if it.sort_key.as_str() > after {
-            return i;
-        }
-    }
-    entries.len()
+    // `read_dir_sorted` sorted `entries` by `sort_key`.
+    entries.partition_point(|it| it.sort_key.as_str() <= after)
 }
 
 /// Load directory entries for a frame if not already loaded
@@ -5146,6 +5159,13 @@ fn main() -> Result<()> {
 
 async fn async_main() -> Result<()> {
     let cfg = Arc::new(load_cfg()?);
+    if let Some(browse) = &cfg.browse {
+        tracing::info!(
+            peer_uid = browse.peer_uid,
+            max_entries = browse.max_entries,
+            "browse-only worker: control API only, no S3 surface"
+        );
+    }
 
     let pool = Arc::new(BufPool::new(cfg.chunk_size, cfg.pool_size));
     pool.warm(cfg.pool_size);
@@ -5231,7 +5251,7 @@ async fn async_main() -> Result<()> {
         loop {
             let (stream, _addr) = listener.accept().await?;
             let app2 = app.clone();
-            let peer = PeerAddr::Unix;
+            let peer = PeerAddr::Unix(stream.peer_cred().ok().map(|c| c.uid()));
 
             tokio::spawn(async move {
                 let io = TokioIo::new(stream);
@@ -5442,5 +5462,24 @@ mod tests {
         // in the parse path. The cap check just falls through to streaming.
         let h = cl_headers("not-a-number");
         assert_eq!(content_length_over_cap(&h, XML_BODY_MAX_BYTES), None);
+    }
+
+    #[test]
+    fn first_index_after_seeks_past_the_cursor() {
+        // Sorted as `read_dir_sorted` sorts: a directory's key ends in `/`.
+        let items: Vec<DirItem> = ["a", "b/", "b0", "c/"]
+            .iter()
+            .map(|k| DirItem {
+                name:     k.trim_end_matches('/').to_string(),
+                sort_key: k.to_string(),
+                is_dir:   k.ends_with('/'),
+                path:     PathBuf::new(),
+            })
+            .collect();
+        for (after, index) in
+            [("", 0), ("a", 1), ("b", 1), ("b/", 2), ("b00", 3), ("c", 3), ("c/", 4), ("z", 4)]
+        {
+            assert_eq!(first_index_after(&items, after), index, "after {after:?}");
+        }
     }
 }

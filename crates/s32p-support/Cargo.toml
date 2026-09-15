@@ -39,3 +39,6 @@ httpdate = { workspace = true }
 
 # for file system helpers
 libc = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
