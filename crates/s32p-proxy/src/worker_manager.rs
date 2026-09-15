@@ -22,11 +22,14 @@ use s32p_directory::{
 use tempfile::TempDir;
 use tokio::{
     process::{Child, Command},
-    sync::{Mutex, Notify},
+    sync::Mutex,
     time,
 };
 
-use crate::config::{ServerConfig, WorkersConfig};
+use crate::{
+    config::{ServerConfig, WorkersConfig},
+    worker_slots::{SlotWorker, WorkerSlots},
+};
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct WorkerKey {
@@ -43,7 +46,7 @@ impl WorkerKey {
 pub struct WorkerManager {
     cfg:                WorkersConfig,
     server_cfg:         ServerConfig,
-    slots:              DashMap<WorkerKey, Arc<WorkerSlot>>, // keyed by (access_key, worker_profile)
+    slots:              WorkerSlots<WorkerKey, WorkerHandle>, // keyed by (access_key, worker_profile)
     sweeper_started:    AtomicBool,
     /// `S32P_NSS_PROXY_SOCK` value to inject into every worker's env. Empty
     /// string disables the lookup proxy (workers fall back to direct
@@ -100,17 +103,6 @@ impl fmt::Display for IdentityRefused {
 }
 
 impl std::error::Error for IdentityRefused {}
-
-struct WorkerSlot {
-    state:  Mutex<SlotState>,
-    notify: Notify,
-}
-
-enum SlotState {
-    Stopped,
-    Starting,
-    Running(Arc<WorkerHandle>),
-}
 
 #[derive(Clone, Debug)]
 pub enum WorkerEndpoint {
@@ -205,6 +197,12 @@ impl WorkerHandle {
     }
 }
 
+impl SlotWorker for WorkerHandle {
+    fn is_alive(&self) -> impl Future<Output = bool> + Send {
+        WorkerHandle::is_alive(self)
+    }
+}
+
 impl WorkerManager {
     pub fn new(
         cfg: WorkersConfig,
@@ -215,7 +213,7 @@ impl WorkerManager {
         Arc::new(Self {
             cfg,
             server_cfg,
-            slots: DashMap::new(),
+            slots: WorkerSlots::new(),
             sweeper_started: AtomicBool::new(false),
             nss_sock_env,
             directory,
@@ -381,20 +379,7 @@ impl WorkerManager {
         let identity_ttl = Duration::from_secs(self.cfg.identity_check.ttl_secs);
         self.identity_cache.retain(|_, v| v.checked_at.elapsed() < identity_ttl);
 
-        let keys: Vec<WorkerKey> = self.slots.iter().map(|e| e.key().clone()).collect();
-
-        for key in keys {
-            let Some(slot) = self.slots.get(&key) else { continue };
-            let handle = {
-                let state = slot.state.lock().await;
-                match &*state {
-                    SlotState::Running(h) => Some(Arc::clone(h)),
-                    _ => None,
-                }
-            };
-            drop(slot);
-            let Some(h) = handle else { continue };
-
+        for (key, h) in self.slots.all_running().await {
             // Refetch the user. A definitive `Ok(None)` means the access key
             // was deleted → retire. A backend error is transient → skip.
             let user = match self.directory.user_by_access_key(&key.access_key).await {
@@ -487,17 +472,9 @@ impl WorkerManager {
         handle: Arc<WorkerHandle>,
         grace_secs: u64,
     ) {
-        if let Some(slot) = self.slots.get(key) {
-            let mut state = slot.state.lock().await;
-            // Only retire if this exact handle is still the running one — a
-            // concurrent respawn may already have replaced it.
-            if let SlotState::Running(h) = &*state {
-                if Arc::ptr_eq(h, &handle) {
-                    *state = SlotState::Stopped;
-                    slot.notify.notify_waiters();
-                }
-            }
-        }
+        // Only if this exact handle is still the running one — a concurrent
+        // respawn may already have replaced it.
+        self.slots.stop_if(key, &handle, |_| true).await;
         let deadline = WorkerHandle::now_unix().saturating_add(grace_secs);
         self.retiring
             .lock()
@@ -507,105 +484,55 @@ impl WorkerManager {
 
     /// Returns Some(handle) if the worker is running and alive; otherwise None.
     ///
-    /// Only `Running` slots are inspected. `Starting` slots (a concurrent
-    /// `ensure_running` is mid-spawn) and `Stopped` slots are left alone —
-    /// touching them here used to race with the spawning task and orphan
-    /// freshly-spawned worker processes.
+    /// Only a `Running` slot is inspected: a start in progress is left to
+    /// finish, and `ensure_running` waits for it.
     pub async fn get_running(&self, access_key: &str, profile: &str) -> Option<Arc<WorkerHandle>> {
         let key = WorkerKey::new(access_key, profile);
-        let slot = self.slots.get(&key)?;
-        let h = {
-            let state = slot.state.lock().await;
-            match &*state {
-                SlotState::Running(h) => Arc::clone(h),
-                _ => return None,
-            }
-        };
-
+        let h = self.slots.running(&key).await?;
         if h.is_alive().await {
             return Some(h);
         }
 
-        // Worker confirmed dead — kill any lingering descendants and remove the slot.
-        h.terminate().await;
-        drop(slot);
-        self.slots.remove(&key);
+        // Worker confirmed dead — free the slot and kill any lingering descendants.
+        if self.slots.stop_if(&key, &h, |_| true).await {
+            h.terminate().await;
+        }
         None
     }
 
-    /// Ensure a worker exists for (user, profile). Uses singleflight per key (concurrent callers wait).
+    /// Ensure a worker exists for (user, profile). One caller starts it and
+    /// concurrent callers wait (`WorkerSlots::ensure`); the start finishes even
+    /// if this call is dropped.
     pub async fn ensure_running(
-        &self,
+        self: &Arc<Self>,
         user: &UserDoc,
         buckets: &[BucketView],
         profile: &str,
     ) -> Result<Arc<WorkerHandle>> {
         let key = WorkerKey::new(user.access_key.as_str(), profile);
-
-        let slot = self
+        let this = Arc::clone(self);
+        let (user, buckets, profile) = (user.clone(), buckets.to_vec(), profile.to_string());
+        let h = self
             .slots
-            .entry(key.clone())
-            .or_insert_with(|| {
-                Arc::new(WorkerSlot {
-                    state:  Mutex::new(SlotState::Stopped),
-                    notify: Notify::new(),
-                })
-            })
-            .clone();
-
-        loop {
-            // Fast path: running
-            {
-                let state = slot.state.lock().await;
-                if let SlotState::Running(h) = &*state {
-                    if h.is_alive().await {
-                        h.touch();
-                        return Ok(Arc::clone(h));
+            .ensure(
+                &key,
+                |_| true,
+                move |dead| async move {
+                    if let Some(dead) = dead {
+                        // Its process exited: kill any lingering descendants and
+                        // free its staged root and socket.
+                        dead.terminate().await;
                     }
-                }
-            }
-
-            // Become the starter or wait
-            let should_start = {
-                let mut state = slot.state.lock().await;
-                match &*state {
-                    SlotState::Running(_) => false,
-                    SlotState::Starting => false,
-                    SlotState::Stopped => {
-                        *state = SlotState::Starting;
-                        true
-                    }
-                }
-            };
-
-            if !should_start {
-                // Wait for whoever is starting to finish
-                slot.notify.notified().await;
-                continue;
-            }
-
-            // We are responsible for starting it. The identity check comes
-            // first: a refusal must never reach `spawn_worker`, and it is
-            // surfaced through the same `Err` path so the slot is released.
-            let start_res = match self.check_identity(user).await {
-                Ok(()) => self.spawn_worker(user, buckets, profile).await,
-                Err(e) => Err(e),
-            };
-
-            let mut state = slot.state.lock().await;
-            match start_res {
-                Ok(h) => {
-                    *state = SlotState::Running(Arc::clone(&h));
-                    slot.notify.notify_waiters();
-                    return Ok(h);
-                }
-                Err(e) => {
-                    *state = SlotState::Stopped;
-                    slot.notify.notify_waiters();
-                    return Err(e);
-                }
-            }
-        }
+                    // The identity check comes first: a refusal must never reach
+                    // `spawn_worker`, and it is surfaced through the same `Err`
+                    // path so the slot is released.
+                    this.check_identity(&user).await?;
+                    this.spawn_worker(&user, &buckets, &profile).await
+                },
+            )
+            .await?;
+        h.touch();
+        Ok(h)
     }
 
     async fn spawn_worker(
@@ -891,44 +818,27 @@ impl WorkerManager {
             *retiring = still_draining;
         }
 
-        // Collect keys first to avoid holding iter borrows over awaits.
-        let keys: Vec<WorkerKey> = self.slots.iter().map(|e| e.key().clone()).collect();
-
-        for key in keys {
-            let Some(slot) = self.slots.get(&key) else { continue };
-
-            let handle = {
-                let state = slot.state.lock().await;
-                match &*state {
-                    SlotState::Running(h) => Some(Arc::clone(h)),
-                    _ => None,
-                }
-            };
-
-            let Some(h) = handle else { continue };
-
+        for (key, h) in self.slots.all_running().await {
             // Remove dead workers
             if !h.is_alive().await {
                 // Defensive terminate: kills any re-exec'd descendant the
                 // wait(2) machinery may have lost track of. No-op if the
                 // process is already gone.
-                h.terminate().await;
-                drop(slot);
-                self.slots.remove(&key);
+                if self.slots.stop_if(&key, &h, |_| true).await {
+                    h.terminate().await;
+                }
                 continue;
             }
 
-            // Idle timeout
-            let last_used = h.last_used_unix();
-            if now.saturating_sub(last_used) >= idle_secs {
+            // Idle timeout, checked again under the slot's lock
+            let idle = |h: &WorkerHandle| now.saturating_sub(h.last_used_unix()) >= idle_secs;
+            if idle(&h) && self.slots.stop_if(&key, &h, idle).await {
                 tracing::info!(
                     access_key = h.key.access_key.as_str(),
                     profile = h.key.profile.as_str(),
                     "idle timeout reached; terminating worker"
                 );
                 h.terminate().await;
-                drop(slot);
-                self.slots.remove(&key);
             }
         }
     }
@@ -945,31 +855,15 @@ impl WorkerManager {
             r.handle.terminate().await;
         }
 
-        let keys: Vec<WorkerKey> = self.slots.iter().map(|e| e.key().clone()).collect();
-
         let mut uds_run_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
 
-        for key in keys {
-            let Some(slot) = self.slots.get(&key) else { continue };
-
-            let handle = {
-                let state = slot.state.lock().await;
-                match &*state {
-                    SlotState::Running(h) => Some(Arc::clone(h)),
-                    _ => None,
+        for (_, h) in self.slots.stop_all().await {
+            if let WorkerEndpoint::Uds(sock_path) = &h.endpoint {
+                if let Some(parent) = sock_path.parent() {
+                    uds_run_dirs.insert(parent.to_path_buf());
                 }
-            };
-
-            if let Some(h) = handle {
-                if let WorkerEndpoint::Uds(sock_path) = &h.endpoint {
-                    if let Some(parent) = sock_path.parent() {
-                        uds_run_dirs.insert(parent.to_path_buf());
-                    }
-                }
-                h.terminate().await;
             }
-            drop(slot);
-            self.slots.remove(&key);
+            h.terminate().await;
         }
 
         // After all workers are terminated and their socket files removed by

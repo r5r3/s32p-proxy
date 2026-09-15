@@ -164,7 +164,7 @@ impl BackgroundService for AdmindChannelService {
                         tokio::spawn(async move {
                             let svc = service_fn(move |req| {
                                 let browse = browse.clone();
-                                async move { Ok::<_, Infallible>(handle(req, browse.as_deref()).await) }
+                                async move { Ok::<_, Infallible>(handle(req, browse.as_ref()).await) }
                             });
                             if let Err(e) = http1::Builder::new()
                                 .max_headers(64)
@@ -191,7 +191,10 @@ impl BackgroundService for AdmindChannelService {
     }
 }
 
-async fn handle(req: Request<Incoming>, browse: Option<&BrowseWorkers>) -> Response<Full<Bytes>> {
+async fn handle(
+    req: Request<Incoming>,
+    browse: Option<&Arc<BrowseWorkers>>,
+) -> Response<Full<Bytes>> {
     let endpoint = req.uri().path().to_owned();
     if endpoint != browse_ctl::CHANNEL_LIST_PATH && endpoint != browse_ctl::CHANNEL_STAT_PATH {
         return refused(CtlError::new(ErrorCode::NotFound, format!("no endpoint {endpoint:?}")));

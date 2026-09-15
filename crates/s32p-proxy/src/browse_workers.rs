@@ -32,7 +32,6 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
-use dashmap::DashMap;
 use http::{Request, StatusCode, header};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
@@ -43,7 +42,7 @@ use tempfile::TempDir;
 use tokio::{
     net::UnixStream,
     process::{Child, Command},
-    sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore},
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore},
     time,
 };
 
@@ -53,6 +52,7 @@ use crate::{
         WorkerEndpoint, data_path_under_allowed_root, gen_instance_id, gen_worker_token,
         uds_socket_path, validate_bucket_link_name, wait_until_ready,
     },
+    worker_slots::{SlotWorker, StartPanicked, WorkerSlots},
 };
 
 /// A worker's answer holds at most `MAX_PAGE` entries, far below this.
@@ -79,23 +79,11 @@ pub struct BrowseWorkers {
     log_level:           String,
     log_format:          String,
     directory:           Arc<dyn BrowseRootDirectory>,
-    /// One per uid ever browsed, never removed: a slot removed while a caller
-    /// still held it would let a second worker start for the same uid.
-    slots:               DashMap<u32, Arc<Slot>>,
+    /// At most one worker per uid.
+    slots:               WorkerSlots<u32, BrowseWorker>,
     /// `max_active` permits, one held by each worker for its life.
     permits:             Arc<Semaphore>,
     sweeper_started:     AtomicBool,
-}
-
-struct Slot {
-    state:  Mutex<SlotState>,
-    notify: Notify,
-}
-
-enum SlotState {
-    Stopped,
-    Starting,
-    Running(Arc<BrowseWorker>),
 }
 
 struct BrowseWorker {
@@ -140,6 +128,18 @@ impl BrowseWorker {
     }
 }
 
+impl SlotWorker for BrowseWorker {
+    fn is_alive(&self) -> impl Future<Output = bool> + Send {
+        BrowseWorker::is_alive(self)
+    }
+}
+
+impl From<StartPanicked> for CtlError {
+    fn from(_: StartPanicked) -> Self {
+        CtlError::new(ErrorCode::Unavailable, "the browse worker could not be started")
+    }
+}
+
 impl BrowseWorkers {
     /// `None` when `workers.browse` is not configured.
     pub fn new(
@@ -160,25 +160,31 @@ impl BrowseWorkers {
             log_level: server.log_level.clone().unwrap_or_else(|| "info".to_string()),
             log_format: server.log_format.clone().unwrap_or_else(|| "text".to_string()),
             directory,
-            slots: DashMap::new(),
+            slots: WorkerSlots::new(),
             permits: Arc::new(Semaphore::new(browse.max_active)),
             sweeper_started: AtomicBool::new(false),
         }))
     }
 
     /// `/_ctl/list` as `uid`.
-    pub async fn list(&self, uid: u32, req: ListRequest) -> Answer {
+    pub async fn list(self: &Arc<Self>, uid: u32, req: ListRequest) -> Answer {
         let root = req.root.clone();
         self.call(uid, &root, browse_ctl::LIST_PATH, &req).await
     }
 
     /// `/_ctl/stat` as `uid`.
-    pub async fn stat(&self, uid: u32, req: StatRequest) -> Answer {
+    pub async fn stat(self: &Arc<Self>, uid: u32, req: StatRequest) -> Answer {
         let root = req.root.clone();
         self.call(uid, &root, browse_ctl::STAT_PATH, &req).await
     }
 
-    async fn call<T: Serialize>(&self, uid: u32, root: &str, path: &str, body: &T) -> Answer {
+    async fn call<T: Serialize>(
+        self: &Arc<Self>,
+        uid: u32,
+        root: &str,
+        path: &str,
+        body: &T,
+    ) -> Answer {
         if uid == 0 {
             return Err(CtlError::new(ErrorCode::Forbidden, "browsing as uid 0 is refused"));
         }
@@ -212,53 +218,28 @@ impl BrowseWorkers {
     /// The uid's worker, staged from `roots`: the running one, or a new one
     /// when none runs, it exited, or it was staged from other roots.
     async fn ensure_running(
-        &self,
+        self: &Arc<Self>,
         uid: u32,
         roots: &[BrowseRootView],
     ) -> std::result::Result<Arc<BrowseWorker>, CtlError> {
         let fingerprint = roots_fingerprint(roots);
-        let slot = Arc::clone(&self.slots.entry(uid).or_insert_with(|| {
-            Arc::new(Slot { state: Mutex::new(SlotState::Stopped), notify: Notify::new() })
-        }));
-
-        loop {
-            let mut state = slot.state.lock().await;
-            let replaced = match &*state {
-                SlotState::Running(w) => {
-                    if w.fingerprint == fingerprint && w.is_alive().await {
-                        return Ok(Arc::clone(w));
+        let (this, roots) = (Arc::clone(self), roots.to_vec());
+        self.slots
+            .ensure(
+                &uid,
+                |w| w.fingerprint == fingerprint,
+                move |replaced| async move {
+                    if let Some(old) = replaced {
+                        tracing::info!(
+                            uid,
+                            "browse worker exited or its roots changed; replacing it"
+                        );
+                        old.terminate().await;
                     }
-                    Some(Arc::clone(w))
-                }
-                SlotState::Stopped => None,
-                SlotState::Starting => {
-                    // Registered before the lock is let go, so the starter's
-                    // notification cannot be missed.
-                    let notified = slot.notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    drop(state);
-                    notified.await;
-                    continue;
-                }
-            };
-            *state = SlotState::Starting;
-            drop(state);
-
-            if let Some(old) = replaced {
-                tracing::info!(uid, "browse worker exited or its roots changed; replacing it");
-                old.terminate().await;
-            }
-            let started = self.start(uid, roots, fingerprint).await;
-
-            let mut state = slot.state.lock().await;
-            *state = match &started {
-                Ok(w) => SlotState::Running(Arc::clone(w)),
-                Err(_) => SlotState::Stopped,
-            };
-            slot.notify.notify_waiters();
-            return started;
-        }
+                    this.start(uid, &roots, fingerprint).await
+                },
+            )
+            .await
     }
 
     async fn start(
@@ -367,34 +348,24 @@ impl BrowseWorkers {
 
     async fn sweep_once(&self) {
         let now = now_unix();
-        let slots: Vec<Arc<Slot>> = self.slots.iter().map(|e| Arc::clone(e.value())).collect();
-        for slot in slots {
-            let mut state = slot.state.lock().await;
-            let SlotState::Running(w) = &*state else { continue };
-            let idle = now.saturating_sub(w.last_used_unix.load(Ordering::Relaxed))
-                >= self.idle_timeout_secs;
-            if !idle && w.is_alive().await {
-                continue;
+        let idle = |w: &BrowseWorker| {
+            now.saturating_sub(w.last_used_unix.load(Ordering::Relaxed)) >= self.idle_timeout_secs
+        };
+        for (uid, w) in self.slots.all_running().await {
+            let dead = !w.is_alive().await;
+            if (dead || idle(&w)) && self.slots.stop_if(&uid, &w, |w| dead || idle(w)).await {
+                if !dead {
+                    tracing::info!(uid, "browse worker idle; stopping it");
+                }
+                w.terminate().await;
             }
-            let w = Arc::clone(w);
-            *state = SlotState::Stopped;
-            drop(state);
-            if idle {
-                tracing::info!(uid = w.uid, "browse worker idle; stopping it");
-            }
-            w.terminate().await;
         }
     }
 
     /// Stop every worker.
     pub async fn shutdown(&self) {
-        let slots: Vec<Arc<Slot>> = self.slots.iter().map(|e| Arc::clone(e.value())).collect();
-        for slot in slots {
-            let mut state = slot.state.lock().await;
-            if let SlotState::Running(w) = std::mem::replace(&mut *state, SlotState::Stopped) {
-                drop(state);
-                w.terminate().await;
-            }
+        for (_, w) in self.slots.stop_all().await {
+            w.terminate().await;
         }
     }
 }

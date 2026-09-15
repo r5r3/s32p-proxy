@@ -35,6 +35,7 @@ mod nss_listener;
 mod responses;
 mod session;
 mod worker_manager;
+mod worker_slots;
 
 use s32p_directory::{
     Directory, ProxyDirectory, UserDoc, openbao::OpenBaoDirectory, yaml::YamlDirectory,

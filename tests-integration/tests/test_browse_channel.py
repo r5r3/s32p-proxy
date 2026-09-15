@@ -14,6 +14,8 @@ Covered:
 * the socket is mode 0660, and malformed calls are refused;
 * one worker serves a uid, started with an environment holding no credential;
 * at `max_active` another uid is refused until a worker idles out;
+* a call hung up while the uid's worker starts leaves that worker to the next
+  call;
 * on OpenBao, where grants change while the proxy runs, a new grant is
   browsable and a withdrawn one refused within the cache TTL, the running
   worker being replaced.
@@ -108,7 +110,7 @@ def _harness(tmp_path_factory, name: str, **kwargs) -> ProxyHarness:
     return ProxyHarness(tmp_path_factory.mktemp(name), browse_enabled=True, **kwargs)
 
 
-def _eventually(check, timeout: float = 15.0):
+def _eventually(check, timeout: float = 15.0, interval: float = 0.25):
     """Call `check` until it returns a truthy value or `timeout` passes; return
     its last value."""
     deadline = time.monotonic() + timeout
@@ -116,7 +118,7 @@ def _eventually(check, timeout: float = 15.0):
         result = check()
         if result or time.monotonic() > deadline:
             return result
-        time.sleep(0.25)
+        time.sleep(interval)
 
 
 def _log(h: ProxyHarness) -> str:
@@ -271,6 +273,36 @@ def test_another_uid_is_refused_at_the_cap_until_a_worker_idles_out(tmp_path_fac
             status, answer = _list(h.channel_socket, NOBODY, "data")
         assert status == 200, answer
         assert "browse worker idle; stopping it" in _log(h)
+    finally:
+        h.stop()
+
+
+def test_a_call_hung_up_while_the_worker_starts_leaves_it_to_the_next_call(tmp_path_factory):
+    """hyper drops a call whose client hangs up. The start it began must still
+    finish and serve the next call, not leave the uid waiting for good."""
+    h = _harness(tmp_path_factory, "browse-hangup")
+    paths = _tree(h.session_dir / "tree")
+    h.directory.add_browse_root("data", paths["data"], grants=(f"uid:{ME}:browse",))
+    h.start()
+    try:
+        body = json.dumps({"uid": ME, "root": "data"}).encode()
+        request = (
+            b"POST /v1/browse/list HTTP/1.1\r\nHost: localhost\r\n"
+            b"Content-Type: application/json\r\n"
+            + f"Content-Length: {len(body)}\r\n\r\n".encode()
+            + body
+        )
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.connect(str(h.channel_socket))
+            sock.sendall(request)
+            # Hang up once the worker's process exists, before it is ready.
+            assert _eventually(lambda: _worker_environs(h), timeout=10, interval=0.005)
+            assert "browse worker started" not in _log(h), "the start finished before the hang-up"
+
+        status, answer = _list(h.channel_socket, ME, "data")
+        assert status == 200, answer
+        assert len(re.findall(rf"browse worker started.*uid={ME}\b", _log(h))) == 1
+        assert len(_worker_environs(h)) == 1
     finally:
         h.stop()
 
