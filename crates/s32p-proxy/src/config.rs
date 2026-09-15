@@ -5,13 +5,31 @@ use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
-    pub version: u32,
-    pub server:  ServerConfig,
-    pub auth:    AuthConfig,
-    pub workers: WorkersConfig,
-    pub routing: RoutingConfig,
+    pub version:        u32,
+    pub server:         ServerConfig,
+    pub auth:           AuthConfig,
+    pub workers:        WorkersConfig,
+    pub routing:        RoutingConfig,
     #[serde(default)]
-    pub session: SessionConfig,
+    pub session:        SessionConfig,
+    /// The socket `s32p-admind` asks the proxy over. Absent: no channel.
+    #[serde(default)]
+    pub admind_channel: Option<AdmindChannelConfig>,
+}
+
+/// The Unix socket `s32p-admind` asks the proxy over: listings and stats as a
+/// uid, answered by that uid's browse worker. Its file mode is the whole access
+/// check.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmindChannelConfig {
+    /// Absolute path of the socket, created at startup with mode `0660`.
+    pub socket: String,
+    /// The group the socket is given. It must hold `admind`'s account and
+    /// nothing else: a member may list and stat as any uid. Unset keeps the
+    /// proxy's own group.
+    #[serde(default)]
+    pub group:  Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -336,6 +354,10 @@ pub struct WorkersConfig {
 
     /// Named worker templates
     pub profiles: BTreeMap<String, WorkerProfile>,
+
+    /// Browse workers, one per uid. Absent: nothing can be browsed.
+    #[serde(default)]
+    pub browse: Option<BrowseWorkersConfig>,
 }
 
 /// The directory stores the uid a worker runs as, and nothing else re-derives
@@ -408,6 +430,46 @@ fn default_reconcile_interval_secs() -> u64 {
 
 fn default_reconcile_grace_secs() -> u64 {
     30
+}
+
+/// Browse workers: a gateway in browse-only mode per uid, under
+/// `restricted-exec --list`, reached over a Unix socket.
+///
+/// Not a profile: no routing entry can name one, and the proxy sets their
+/// environment, Landlock rules and socket itself, so none of it is left to
+/// configure wrongly. A worker is staged from browse roots only and serves no S3.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowseWorkersConfig {
+    /// The `s32p-gateway` binary.
+    pub exec:              String,
+    /// Base directory for the workers' socket directories. Defaults as a uds
+    /// profile's `upstream.uds_run_dir` does.
+    #[serde(default)]
+    pub uds_run_dir:       Option<String>,
+    /// A worker unused this long is stopped. Browsing is bursty, so shorter
+    /// than a data worker's.
+    #[serde(default = "default_browse_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+    /// Browse workers running at once. A uid needing one more is refused until
+    /// one idles out; data workers are never affected.
+    #[serde(default = "default_browse_max_active")]
+    pub max_active:        usize,
+    /// A directory holding more entries is refused rather than listed.
+    #[serde(default = "default_browse_max_entries")]
+    pub max_entries:       usize,
+}
+
+fn default_browse_idle_timeout_secs() -> u64 {
+    120
+}
+
+fn default_browse_max_active() -> usize {
+    200
+}
+
+fn default_browse_max_entries() -> usize {
+    200_000
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -499,6 +561,14 @@ impl Config {
                 )
             })?);
         }
+        if let Some(browse) = self.workers.browse.as_mut()
+            && browse.uds_run_dir.as_deref().is_none_or(|s| s.trim().is_empty())
+        {
+            browse.uds_run_dir =
+                Some(default_uds_run_dir().context(
+                    "workers.browse.uds_run_dir is unset and no default could be derived",
+                )?);
+        }
         Ok(())
     }
 
@@ -516,6 +586,9 @@ impl Config {
             if profile.exec.contains("{{install_bin_dir}}") {
                 profile.exec = profile.exec.replace("{{install_bin_dir}}", install_bin_dir);
             }
+        }
+        if let Some(browse) = self.workers.browse.as_mut() {
+            browse.exec = browse.exec.replace("{{install_bin_dir}}", install_bin_dir);
         }
 
         Ok(())
@@ -631,6 +704,35 @@ impl Config {
             }
         }
 
+        if let Some(browse) = &self.workers.browse {
+            if browse.exec.trim().is_empty() {
+                return Err(anyhow!("workers.browse.exec must not be empty"));
+            }
+            if browse.max_active == 0 {
+                return Err(anyhow!("workers.browse.max_active must be at least 1"));
+            }
+            if browse.max_entries == 0 {
+                return Err(anyhow!("workers.browse.max_entries must be at least 1"));
+            }
+            if browse.uds_run_dir.as_deref().unwrap_or("").trim().is_empty() {
+                return Err(anyhow!(
+                    "workers.browse.uds_run_dir is empty after default resolution"
+                ));
+            }
+        }
+
+        if let Some(channel) = &self.admind_channel {
+            if !Path::new(&channel.socket).is_absolute() {
+                return Err(anyhow!(
+                    "admind_channel.socket must be an absolute path (got {:?})",
+                    channel.socket
+                ));
+            }
+            if channel.group.as_deref().is_some_and(|g| g.trim().is_empty()) {
+                return Err(anyhow!("admind_channel.group must not be empty when set"));
+            }
+        }
+
         // Validate routing targets exist
         for (class, action) in &self.routing.class_map {
             match action {
@@ -731,5 +833,80 @@ backend: openbao
         assert_eq!(auth.cache.buckets_ttl_secs, 30);
         assert_eq!(auth.cache.negative_ttl_secs, 5);
         assert_eq!(auth.cache.max_entries, 4096);
+    }
+
+    /// A complete config with `workers_extra` inside `workers:` (indented two
+    /// spaces) and `top_extra` at the top level.
+    fn config_with(workers_extra: &str, top_extra: &str) -> Result<Config> {
+        Config::from_str(&format!(
+            r#"
+version: 1
+server:
+  listen: "127.0.0.1:9000"
+  public_scheme: "http"
+  region: "us-east-1"
+auth:
+  backend: yaml
+  yaml:
+    path: /etc/s32p/directory.yaml
+workers:
+  posix_root: /tmp/s3
+  launcher:
+    path: /usr/bin/restricted-exec
+    pass_user_flag_if_root: true
+  lifecycle:
+    idle_timeout_secs: 600
+    sweep_interval_secs: 10
+  profiles:
+    gateway:
+      exec: /usr/bin/s32p-gateway
+      args: []
+{workers_extra}
+routing:
+  class_map:
+    other:
+      action: proxy
+      worker_profile: gateway
+{top_extra}
+"#
+        ))
+    }
+
+    const BROWSE: &str = "  browse:\n    exec: /usr/bin/s32p-gateway\n    uds_run_dir: /run/s32p\n";
+
+    #[test]
+    fn browse_workers_and_the_channel_are_absent_unless_configured() {
+        let cfg = config_with("", "").unwrap();
+        assert!(cfg.workers.browse.is_none());
+        assert!(cfg.admind_channel.is_none());
+    }
+
+    #[test]
+    fn browse_workers_take_defaults_and_refuse_fields_they_do_not_have() {
+        let cfg = config_with(
+            BROWSE,
+            "admind_channel:\n  socket: /run/s32p/admind.sock\n  group: s32p-admind\n",
+        )
+        .unwrap();
+        let b = cfg.workers.browse.unwrap();
+        assert_eq!((b.idle_timeout_secs, b.max_active, b.max_entries), (120, 200, 200_000));
+        assert_eq!(cfg.admind_channel.unwrap().group.as_deref(), Some("s32p-admind"));
+
+        // A browse worker's environment is the proxy's to set, not a profile's.
+        assert!(config_with(&format!("{BROWSE}    env: {{}}\n"), "").is_err());
+        assert!(
+            config_with("", "admind_channel:\n  socket: /run/a.sock\n  mode: \"0666\"\n").is_err()
+        );
+    }
+
+    #[test]
+    fn browse_and_channel_settings_are_validated() {
+        assert!(config_with(&format!("{BROWSE}    max_active: 0\n"), "").is_err());
+        assert!(config_with(&format!("{BROWSE}    max_entries: 0\n"), "").is_err());
+        assert!(config_with(&format!("{BROWSE}    exec: \"\"\n"), "").is_err());
+        assert!(config_with("", "admind_channel:\n  socket: run/admind.sock\n").is_err());
+        assert!(
+            config_with("", "admind_channel:\n  socket: /run/a.sock\n  group: \"\"\n").is_err()
+        );
     }
 }

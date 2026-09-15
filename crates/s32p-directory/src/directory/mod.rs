@@ -90,3 +90,10 @@ pub trait BrowseRootDirectory: Send + Sync {
     /// must be called inside a tokio runtime.
     async fn browse_roots_for_uid(&self, uid: u32) -> Result<Option<Vec<BrowseRootView>>>;
 }
+
+/// What the proxy reads: [`Directory`] for the data path and
+/// [`BrowseRootDirectory`] for its browse workers, as one object, so that one
+/// cache in front of the backend serves both.
+pub trait ProxyDirectory: Directory + BrowseRootDirectory {}
+
+impl<T: Directory + BrowseRootDirectory + ?Sized> ProxyDirectory for T {}

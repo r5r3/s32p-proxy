@@ -21,6 +21,11 @@ bytes = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
 
+# The admind channel (HTTP over a Unix socket) and its calls to browse workers
+hyper = { workspace = true, features = ["client", "server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+serde_json = { workspace = true }
+
 # Time and parsing
 time = { workspace = true }
 

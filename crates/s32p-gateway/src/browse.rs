@@ -23,6 +23,7 @@
 
 use std::{
     collections::VecDeque,
+    convert::Infallible,
     ffi::{CStr, CString, OsString},
     io,
     os::{
@@ -30,18 +31,22 @@ use std::{
         unix::ffi::{OsStrExt, OsStringExt},
     },
     path::{Component, Path, PathBuf},
+    sync::Arc,
     time::Instant,
 };
 
+use anyhow::Context;
 use http::{HeaderMap, Method, Request, StatusCode};
-use hyper::body::Incoming;
+use hyper::{body::Incoming, server::conn::http1, service::service_fn};
+use hyper_util::rt::TokioIo;
 use s32p_support::browse_ctl::{
     self, CtlError, Entry, ErrorCode, ListRequest, ListResponse, MAX_PAGE, Meta, StatRequest,
     StatResponse,
 };
 use serde::{Serialize, de::DeserializeOwned};
+use tokio::net::UnixListener;
 
-use crate::{BodyCapErr, Cfg, PeerAddr, Resp, collect_body_capped};
+use crate::{BodyCapErr, Cfg, MAX_REQUEST_HEADERS, PeerAddr, Resp, collect_body_capped};
 
 /// Settings of a worker started with `S32P_BROWSE_ONLY=1`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +67,16 @@ const CTL_BODY_MAX_BYTES: usize = 64 * 1024;
 /// Links followed while resolving one path, as the kernel's `MAXSYMLINKS`.
 const MAX_LINKS: usize = 40;
 
+/// Whether `S32P_BROWSE_ONLY` asks for a browse worker. A value other than 1 or
+/// 0 is an error, not a data worker.
+pub(crate) fn browse_only_requested(var: impl Fn(&str) -> Option<String>) -> anyhow::Result<bool> {
+    match var("S32P_BROWSE_ONLY").as_deref().map(str::trim) {
+        None | Some("" | "0" | "false" | "no") => Ok(false),
+        Some("1" | "true" | "yes") => Ok(true),
+        Some(other) => anyhow::bail!("S32P_BROWSE_ONLY must be 1 or 0, got {other:?}"),
+    }
+}
+
 /// The browse settings from the environment, `None` for a data worker.
 ///
 /// A browse worker must listen on a Unix socket, know the proxy's uid and hold
@@ -72,10 +87,8 @@ pub(crate) fn browse_cfg_from(
     bind_uds: Option<&Path>,
     worker_token: &str,
 ) -> anyhow::Result<Option<BrowseCfg>> {
-    match var("S32P_BROWSE_ONLY").as_deref().map(str::trim) {
-        None | Some("" | "0" | "false" | "no") => return Ok(None),
-        Some("1" | "true" | "yes") => {}
-        Some(other) => anyhow::bail!("S32P_BROWSE_ONLY must be 1 or 0, got {other:?}"),
+    if !browse_only_requested(&var)? {
+        return Ok(None);
     }
     if bind_uds.is_none() {
         anyhow::bail!(
@@ -99,6 +112,43 @@ pub(crate) fn browse_cfg_from(
         })?,
     };
     Ok(Some(BrowseCfg { peer_uid, max_entries }))
+}
+
+/// Serve the control API on `S32P_BIND_UDS` for the life of the process.
+///
+/// A browse worker lists and stats one call at a time for one person, so none of
+/// the S3 worker's machinery is built: no buffer pool, which the S3 defaults
+/// warm to hundreds of MiB, no io_uring, no caches.
+pub(crate) async fn serve(cfg: Arc<Cfg>, browse: BrowseCfg) -> anyhow::Result<()> {
+    let socket = cfg.bind_uds.clone().context("S32P_BROWSE_ONLY needs S32P_BIND_UDS")?;
+    let _ = std::fs::remove_file(&socket);
+    if let Some(parent) = socket.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create UDS dir {}", parent.display()))?;
+    }
+    let listener =
+        UnixListener::bind(&socket).with_context(|| format!("bind uds {}", socket.display()))?;
+    tracing::info!(socket = %socket.display(), "browse worker listening");
+
+    let browse = Arc::new(browse);
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let peer = PeerAddr::Unix(stream.peer_cred().ok().map(|c| c.uid()));
+        let (cfg, browse) = (Arc::clone(&cfg), Arc::clone(&browse));
+        tokio::spawn(async move {
+            let svc = service_fn(move |req| {
+                let (cfg, browse, peer) = (Arc::clone(&cfg), Arc::clone(&browse), peer.clone());
+                async move { Ok::<_, Infallible>(handle(req, &cfg, &browse, Some(&peer)).await) }
+            });
+            if let Err(e) = http1::Builder::new()
+                .max_headers(MAX_REQUEST_HEADERS)
+                .serve_connection(TokioIo::new(stream), svc)
+                .await
+            {
+                tracing::debug!(error = %e, "browse worker: connection error");
+            }
+        });
+    }
 }
 
 /// Answer one request to a browse worker.

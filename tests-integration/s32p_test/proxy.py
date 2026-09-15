@@ -126,6 +126,12 @@ class ProxyHarness:
     # at an OpenBao instead; in that case the caller owns directory seeding
     # (via OpenBaoDirectory) and `self.directory` is None.
     auth_config: dict | None = None
+    # Browse workers and the admind channel (`workers.browse`,
+    # `admind_channel`). Off by default; the browse tests switch them on and
+    # call `channel_socket` as `admind` would.
+    browse_enabled: bool = False
+    browse_max_active: int = 200
+    browse_idle_timeout_secs: int = 120
 
     # Derived in __post_init__
     posix_root: Path = field(init=False)
@@ -133,6 +139,7 @@ class ProxyHarness:
     config_path: Path = field(init=False)
     directory_path: Path = field(init=False)
     log_path: Path = field(init=False)
+    channel_socket: Path = field(init=False)
     directory: YamlDirectory | None = field(init=False)
 
     _proc: subprocess.Popen | None = field(default=None, init=False, repr=False)
@@ -149,6 +156,7 @@ class ProxyHarness:
         self.config_path = self.session_dir / "s32p-proxy.yaml"
         self.directory_path = self.session_dir / "directory.yaml"
         self.log_path = self.session_dir / "proxy.log"
+        self.channel_socket = self.session_dir / "admind.sock"
 
         if self.listen_port == 0:
             self.listen_port = _alloc_port(self.listen_host)
@@ -200,7 +208,7 @@ class ProxyHarness:
             server["tls_cert_path"] = str(self.tls_cert_path)
             server["tls_key_path"] = str(self.tls_key_path)
 
-        return {
+        cfg: dict = {
             "version": 1,
             "server": server,
             "auth": self.auth_config or {
@@ -249,6 +257,15 @@ class ProxyHarness:
                 "max_active": 1000,
             },
         }
+        if self.browse_enabled:
+            cfg["workers"]["browse"] = {
+                "exec": str(gateway_binary()),
+                "uds_run_dir": str(self.uds_run_dir),
+                "idle_timeout_secs": self.browse_idle_timeout_secs,
+                "max_active": self.browse_max_active,
+            }
+            cfg["admind_channel"] = {"socket": str(self.channel_socket)}
+        return cfg
 
     def write_config(self) -> None:
         self.config_path.write_text(yaml.safe_dump(self._build_config(), sort_keys=False))

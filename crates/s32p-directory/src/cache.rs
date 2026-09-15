@@ -23,6 +23,11 @@
 //! spawn's snapshot is. ACL changes therefore propagate at
 //! `max(buckets_ttl, idle_timeout_secs)` worst-case.
 //!
+//! Browse roots by uid are cached the same way, when the backend has them:
+//! `buckets_ttl` for a person, `negative_ttl` for a uid without a passwd
+//! entry. The proxy asks on every browse call, so a withdrawn grant is
+//! still honoured for up to `buckets_ttl`, as a withdrawn bucket grant is.
+//!
 //! # Concurrency notes
 //!
 //! Cold-cache fan-out is deduplicated by per-key single-flight: when N
@@ -46,7 +51,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use tokio::sync::{Mutex, RwLock};
 
-use crate::{Directory, Resolved, UserDoc};
+use crate::{BrowseRootDirectory, BrowseRootView, Directory, Resolved, UserDoc};
 
 /// Cache parameters. Positive entries (user found, buckets list ready)
 /// live for `user_ttl` / `buckets_ttl`; negative `user_by_access_key`
@@ -84,12 +89,15 @@ struct Entry<V> {
 type FlightSlots = Mutex<HashMap<String, Arc<Mutex<()>>>>;
 
 pub struct CachingDirectory<D: ?Sized> {
-    inner:            Arc<D>,
-    cfg:              CacheConfig,
-    users:            RwLock<HashMap<String, Entry<Option<UserDoc>>>>,
-    buckets:          RwLock<HashMap<String, Entry<Resolved>>>,
-    users_inflight:   FlightSlots,
-    buckets_inflight: FlightSlots,
+    inner:                 Arc<D>,
+    cfg:                   CacheConfig,
+    users:                 RwLock<HashMap<String, Entry<Option<UserDoc>>>>,
+    buckets:               RwLock<HashMap<String, Entry<Resolved>>>,
+    users_inflight:        FlightSlots,
+    buckets_inflight:      FlightSlots,
+    /// Keyed by the uid in decimal.
+    browse_roots:          RwLock<HashMap<String, Entry<Option<Vec<BrowseRootView>>>>>,
+    browse_roots_inflight: FlightSlots,
 }
 
 impl<D: Directory + ?Sized> CachingDirectory<D> {
@@ -101,6 +109,8 @@ impl<D: Directory + ?Sized> CachingDirectory<D> {
             buckets: RwLock::new(HashMap::new()),
             users_inflight: Mutex::new(HashMap::new()),
             buckets_inflight: Mutex::new(HashMap::new()),
+            browse_roots: RwLock::new(HashMap::new()),
+            browse_roots_inflight: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -247,6 +257,63 @@ impl<D: Directory + ?Sized> Directory for CachingDirectory<D> {
     }
 }
 
+#[async_trait]
+impl<D: Directory + BrowseRootDirectory + ?Sized> BrowseRootDirectory for CachingDirectory<D> {
+    async fn browse_roots_for_uid(&self, uid: u32) -> Result<Option<Vec<BrowseRootView>>> {
+        let key = uid.to_string();
+        if let Some(hit) = read_fresh(&self.browse_roots, &key).await {
+            tracing::trace!(target: "s32p_directory::cache", uid, map = "browse_roots", "cache hit");
+            return Ok(hit);
+        }
+
+        let key_lock = acquire_flight_slot(&self.browse_roots_inflight, &key).await;
+        let flight = key_lock.lock().await;
+
+        let result = match read_fresh(&self.browse_roots, &key).await {
+            Some(hit) => Ok(hit),
+            None => {
+                let result = self.inner.browse_roots_for_uid(uid).await;
+                match &result {
+                    Ok(value) => {
+                        let ttl = if value.is_some() {
+                            self.cfg.buckets_ttl
+                        } else {
+                            self.cfg.negative_ttl
+                        };
+                        tracing::debug!(
+                            target: "s32p_directory::cache",
+                            uid,
+                            map = "browse_roots",
+                            ttl_secs = ttl.as_secs(),
+                            "cache miss; populated from backend",
+                        );
+                        insert_with_cap(
+                            &self.browse_roots,
+                            &key,
+                            value.clone(),
+                            ttl,
+                            self.cfg.max_entries,
+                        )
+                        .await;
+                    }
+                    Err(_) => tracing::debug!(
+                        target: "s32p_directory::cache",
+                        uid,
+                        map = "browse_roots",
+                        "cache miss; backend error, not cached",
+                    ),
+                }
+                result
+            }
+        };
+
+        drop(flight);
+        drop(key_lock);
+        release_flight_slot(&self.browse_roots_inflight, &key).await;
+        result
+    }
+}
+
 /// Claim or join the per-key flight slot. The returned `Arc<Mutex<()>>`
 /// must subsequently be `.lock().await`ed to serialize with any other
 /// concurrent caller for the same key.
@@ -321,7 +388,7 @@ mod tests {
     use anyhow::anyhow;
 
     use super::*;
-    use crate::{BucketView, types::AccessLevel};
+    use crate::{BucketView, ProxyDirectory, types::AccessLevel};
 
     /// Counts calls and serves canned responses keyed by access key.
     /// `users[key]` is the response shape for that lookup; missing keys
@@ -333,6 +400,8 @@ mod tests {
         user_calls:           AtomicUsize,
         buckets_calls:        AtomicUsize,
         user_error_once_left: AtomicUsize, // emit Err on this many remaining calls
+        browse_roots:         HashMap<u32, Option<Vec<BrowseRootView>>>,
+        browse_calls:         AtomicUsize,
     }
 
     impl MockDirectory {
@@ -343,7 +412,14 @@ mod tests {
                 user_calls:           AtomicUsize::new(0),
                 buckets_calls:        AtomicUsize::new(0),
                 user_error_once_left: AtomicUsize::new(0),
+                browse_roots:         HashMap::new(),
+                browse_calls:         AtomicUsize::new(0),
             }
+        }
+
+        fn with_browse_roots(mut self, uid: u32, roots: Option<Vec<BrowseRootView>>) -> Self {
+            self.browse_roots.insert(uid, roots);
+            self
         }
 
         fn with_user(mut self, k: &str, doc: UserDoc) -> Self {
@@ -384,6 +460,23 @@ mod tests {
             self.buckets_calls.fetch_add(1, Ordering::SeqCst);
             let views = self.buckets.get(k).cloned().unwrap_or_default();
             Ok(Resolved { views, shadowed: vec![] })
+        }
+    }
+
+    #[async_trait]
+    impl BrowseRootDirectory for MockDirectory {
+        async fn browse_roots_for_uid(&self, uid: u32) -> Result<Option<Vec<BrowseRootView>>> {
+            self.browse_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.browse_roots.get(&uid).cloned().unwrap_or(None))
+        }
+    }
+
+    fn sample_root(name: &str) -> BrowseRootView {
+        BrowseRootView {
+            root_id: format!("root-{name}"),
+            name:    name.to_string(),
+            path:    format!("/srv/{name}"),
+            grant:   crate::BrowseGrant::Browse,
         }
     }
 
@@ -537,6 +630,42 @@ mod tests {
         // expiry eviction kicks in.
         let len = cache.users.read().await.len();
         assert!(len <= 4, "users map size {len} must be <= cap of 4");
+    }
+
+    #[tokio::test]
+    async fn browse_roots_are_cached_by_uid_and_a_uid_without_passwd_entry_briefly() {
+        let mock = Arc::new(
+            MockDirectory::new()
+                .with_browse_roots(1000, Some(vec![sample_root("home")]))
+                .with_browse_roots(4242, None),
+        );
+        let cache = CachingDirectory::new(mock.clone(), fast_cfg());
+
+        assert_eq!(cache.browse_roots_for_uid(1000).await.unwrap().unwrap()[0].name, "home");
+        cache.browse_roots_for_uid(1000).await.unwrap();
+        assert_eq!(mock.browse_calls.load(Ordering::SeqCst), 1);
+
+        assert!(cache.browse_roots_for_uid(4242).await.unwrap().is_none());
+        cache.browse_roots_for_uid(4242).await.unwrap();
+        assert_eq!(mock.browse_calls.load(Ordering::SeqCst), 2);
+
+        // Past negative_ttl (40ms), inside buckets_ttl (120ms): only the uid
+        // without a passwd entry is asked again.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        cache.browse_roots_for_uid(1000).await.unwrap();
+        cache.browse_roots_for_uid(4242).await.unwrap();
+        assert_eq!(mock.browse_calls.load(Ordering::SeqCst), 3);
+        assert!(cache.browse_roots_inflight.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_cached_object_serves_the_data_path_and_browse_roots() {
+        let inner: Arc<dyn ProxyDirectory> =
+            Arc::new(MockDirectory::new().with_browse_roots(1000, Some(vec![sample_root("home")])));
+        let proxy: Arc<dyn ProxyDirectory> = Arc::new(CachingDirectory::new(inner, fast_cfg()));
+        let data: Arc<dyn Directory> = proxy.clone();
+        assert!(data.user_by_access_key("nobody").await.unwrap().is_none());
+        assert_eq!(proxy.browse_roots_for_uid(1000).await.unwrap().unwrap().len(), 1);
     }
 
     /// Slow mock whose backend call sleeps, widening the cold-burst race

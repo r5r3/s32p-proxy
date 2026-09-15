@@ -1070,7 +1070,7 @@ fn pick_free_port() -> Result<u16> {
 
 /// Fresh per-spawn token (32 bytes → 43-char URL-safe base64 no-pad).
 /// Used by the session short-circuit between proxy and worker.
-fn gen_worker_token() -> String {
+pub(crate) fn gen_worker_token() -> String {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use rand::RngCore;
     let mut buf = [0u8; 32];
@@ -1078,7 +1078,7 @@ fn gen_worker_token() -> String {
     URL_SAFE_NO_PAD.encode(buf)
 }
 
-async fn wait_until_ready(endpoint: &WorkerEndpoint, timeout: Duration) -> Result<()> {
+pub(crate) async fn wait_until_ready(endpoint: &WorkerEndpoint, timeout: Duration) -> Result<()> {
     let start = time::Instant::now();
     loop {
         let ok = match endpoint {
@@ -1159,7 +1159,7 @@ fn directory_fingerprint(user: &UserDoc, buckets: &[BucketView]) -> u64 {
 /// trust boundary, so this independent check guards the privileged symlink
 /// step regardless. It is intentionally a focused "safe as a path component"
 /// check, not a full S3 validator.
-fn validate_bucket_link_name(name: &str) -> Result<()> {
+pub(crate) fn validate_bucket_link_name(name: &str) -> Result<()> {
     if name.is_empty() {
         return Err(anyhow!("bucket name must not be empty"));
     }
@@ -1175,7 +1175,7 @@ fn validate_bucket_link_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn lchown_if_root(path: &Path, uid: u32, gid: u32) -> Result<()> {
+pub(crate) fn lchown_if_root(path: &Path, uid: u32, gid: u32) -> Result<()> {
     let euid_is_root = unsafe { libc::geteuid() == 0 };
     if !euid_is_root {
         return Ok(());
@@ -1190,7 +1190,7 @@ fn lchown_if_root(path: &Path, uid: u32, gid: u32) -> Result<()> {
     Ok(())
 }
 
-fn chown_if_root(path: &Path, uid: u32, gid: u32) -> Result<()> {
+pub(crate) fn chown_if_root(path: &Path, uid: u32, gid: u32) -> Result<()> {
     let euid_is_root = unsafe { libc::geteuid() == 0 };
     if !euid_is_root {
         return Ok(());
@@ -1215,7 +1215,7 @@ fn chown_if_root(path: &Path, uid: u32, gid: u32) -> Result<()> {
 ///   `starts_with` alone would accept.
 /// - Roots that are themselves non-absolute or contain `..` are ignored
 ///   (config validation already rejects non-absolute roots at startup).
-fn data_path_under_allowed_root(data_path: &str, allowed_roots: &[String]) -> bool {
+pub(crate) fn data_path_under_allowed_root(data_path: &str, allowed_roots: &[String]) -> bool {
     if allowed_roots.is_empty() {
         return true;
     }
@@ -1316,7 +1316,7 @@ fn ensure_dir(path: &Path, mode: u32) -> Result<()> {
 ///   - Disambiguates concurrent proxy processes on the same host that share a worker uid.
 ///   - Disambiguates workers that share `(uid, profile)` within a single proxy — which
 ///     happens when two access keys map to the same uid (a documented design point).
-fn uds_socket_path(
+pub(crate) fn uds_socket_path(
     base: &str,
     uid: u32,
     gid: u32,
@@ -1334,7 +1334,7 @@ fn uds_socket_path(
 /// the per-worker disambiguator in UDS socket paths — 32 bits is enough that
 /// concurrently-spawned workers within one proxy collide with negligible
 /// probability (~10⁻⁶ at 100 workers via birthday bound).
-fn gen_instance_id() -> String {
+pub(crate) fn gen_instance_id() -> String {
     let mut buf = [0u8; 4];
     let rc = unsafe { libc::getrandom(buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
     if rc == buf.len() as isize {

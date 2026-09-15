@@ -27,6 +27,8 @@ use pingora::{
 };
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 
+mod admind_channel;
+mod browse_workers;
 mod config;
 mod conn_limit;
 mod nss_listener;
@@ -34,7 +36,9 @@ mod responses;
 mod session;
 mod worker_manager;
 
-use s32p_directory::{Directory, UserDoc, openbao::OpenBaoDirectory, yaml::YamlDirectory};
+use s32p_directory::{
+    Directory, ProxyDirectory, UserDoc, openbao::OpenBaoDirectory, yaml::YamlDirectory,
+};
 use s32p_support;
 use session::{SessionMode, SessionStore};
 use worker_manager::{WorkerEndpoint, WorkerHandle, WorkerManager};
@@ -1075,8 +1079,9 @@ fn main() -> Result<()> {
         );
     }
 
-    // Build directory backend
-    let inner_directory: Arc<dyn Directory> = match cfg.auth.backend {
+    // Build directory backend. One object serves the data path and the browse
+    // workers, so one cache sits in front of the backend for both.
+    let inner_directory: Arc<dyn ProxyDirectory> = match cfg.auth.backend {
         config::AuthBackend::Yaml => {
             let y = cfg.auth.yaml.as_ref().context("auth.yaml missing")?;
             s32p_support::secret_file::stat_or_reject(std::path::Path::new(&y.path))
@@ -1122,7 +1127,7 @@ fn main() -> Result<()> {
         .cache
         .enabled
         .unwrap_or(matches!(cfg.auth.backend, config::AuthBackend::OpenBao));
-    let directory: Arc<dyn Directory> = if cache_enabled {
+    let directory: Arc<dyn ProxyDirectory> = if cache_enabled {
         let cache_cfg = s32p_directory::CacheConfig {
             user_ttl:     std::time::Duration::from_secs(cfg.auth.cache.user_ttl_secs),
             buckets_ttl:  std::time::Duration::from_secs(cfg.auth.cache.buckets_ttl_secs),
@@ -1154,11 +1159,12 @@ fn main() -> Result<()> {
     let (nss_std_listener, nss_sock_env_value) =
         nss_listener::bind().context("failed to bind nss-proxy listener")?;
 
+    let data_directory: Arc<dyn Directory> = directory.clone();
     let workers = WorkerManager::new(
         cfg.workers.clone(),
         cfg.server.clone(),
         nss_sock_env_value.clone(),
-        Arc::clone(&directory),
+        data_directory,
     );
     if workers.identity_check_active() {
         tracing::info!(
@@ -1176,6 +1182,30 @@ fn main() -> Result<()> {
              launcher.pass_user_flag_if_root = false)"
         );
     }
+
+    let browse_directory: Arc<dyn s32p_directory::BrowseRootDirectory> = directory.clone();
+    let browse = browse_workers::BrowseWorkers::new(&cfg.workers, &cfg.server, browse_directory);
+    if browse.is_some() && !cfg.workers.launcher.landlock {
+        tracing::warn!(
+            "workers.browse without launcher.landlock: browse workers see everything their \
+             uid can, not only their roots"
+        );
+    }
+    let admind_channel = match &cfg.admind_channel {
+        Some(channel) => Some((
+            admind_channel::bind(channel).context("failed to bind admind_channel.socket")?,
+            PathBuf::from(&channel.socket),
+        )),
+        None => {
+            if browse.is_some() {
+                tracing::warn!(
+                    "workers.browse is configured but admind_channel is not: nothing can ask \
+                     a browse worker"
+                );
+            }
+            None
+        }
+    };
 
     let sessions = Arc::new(SessionStore::new(
         cfg.session.max_active,
@@ -1238,5 +1268,11 @@ fn main() -> Result<()> {
 
     server.add_service(proxy);
     server.add_service(background_service("worker-shutdown", WorkerShutdownService { workers }));
+    if let Some((listener, socket)) = admind_channel {
+        server.add_service(background_service(
+            "admind-channel",
+            admind_channel::AdmindChannelService::new(listener, socket, browse),
+        ));
+    }
     server.run_forever();
 }

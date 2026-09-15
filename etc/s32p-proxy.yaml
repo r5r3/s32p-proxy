@@ -136,6 +136,28 @@ workers:
         S32P_LOG_LEVEL: "{{log_level}}"
         S32P_LOG_FORMAT: "{{log_format}}"
 
+  # Browse workers: one per uid, the gateway in browse-only mode, answering
+  # directory listings and stats for s32p-admind through admind_channel below.
+  # Not a profile, so no routing entry can reach one. The proxy stages each
+  # worker with the browse roots the uid holds a grant on, each under a Landlock
+  # --list rule (directories may be listed, no file read), and sets its
+  # environment itself: no credential reaches it. The roots must also lie under
+  # allowed_data_path_roots. Omit the section to disable browsing.
+  # browse:
+  #   exec: "{{install_bin_dir}}/s32p-gateway"
+  #   # Socket directories; defaults as a uds profile's uds_run_dir does.
+  #   # uds_run_dir: "/run/s32p"
+  #   idle_timeout_secs: 120   # browsing is bursty
+  #   max_active: 200          # one more uid is refused until a worker idles out
+  #   max_entries: 200000      # a larger directory is refused, not listed
+
+# The socket s32p-admind asks the proxy over (HTTP): list and stat as a uid.
+# Created with mode 0660; its group must hold admind's account and nothing
+# else, because a member may browse as any uid. Omit to disable.
+# admind_channel:
+#   socket: "/run/s32p/admind.sock"
+#   group: "s32p-admind"
+
 routing:
   class_map:
     # versioning + object_lock use the aws_compat target: per-op the

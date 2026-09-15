@@ -5153,18 +5153,25 @@ fn main() -> Result<()> {
         other => anyhow::bail!("S32P_LOG_FORMAT must be \"text\" or \"json\", got {other:?}"),
     }
 
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    // A browse worker answers one person's listings: two threads, not one per
+    // core. A malformed S32P_BROWSE_ONLY is reported by `load_cfg`.
+    if browse::browse_only_requested(|k| std::env::var(k).ok()).unwrap_or(false) {
+        runtime.worker_threads(2).max_blocking_threads(8);
+    }
+    let runtime = runtime.enable_all().build()?;
     runtime.block_on(async_main())
 }
 
 async fn async_main() -> Result<()> {
     let cfg = Arc::new(load_cfg()?);
-    if let Some(browse) = &cfg.browse {
+    if let Some(browse) = cfg.browse.clone() {
         tracing::info!(
             peer_uid = browse.peer_uid,
             max_entries = browse.max_entries,
             "browse-only worker: control API only, no S3 surface"
         );
+        return browse::serve(cfg, browse).await;
     }
 
     let pool = Arc::new(BufPool::new(cfg.chunk_size, cfg.pool_size));
