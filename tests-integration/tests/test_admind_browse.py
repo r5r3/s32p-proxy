@@ -273,6 +273,9 @@ def test_a_parameter_the_api_does_not_know_is_refused(world):
         {"root": "data", "limit": "lots"},
         {"path": "data/a"},
         {"root": "data", "path": "../outside"},
+        # A page of nothing: refused by the API, not passed to the worker, whose
+        # own refusal would reach the caller as `internal`.
+        {"root": "data", "limit": 0},
     ]:
         status, answer = _browse(admind, cert, **query)
         assert (status, answer) == (400, {"error": "malformed_request"}), query

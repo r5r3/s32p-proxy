@@ -14,10 +14,33 @@
 //!   call, for `admind` to write as `last_used_at`. It **drains** what it
 //!   reports — hence a `POST`, and hence at most one poller.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 pub use crate::browse_ctl::{CtlError, ErrorCode};
 use crate::browse_ctl::{ListRequest, StatRequest};
+
+/// How long the proxy may spend starting a uid's browse worker before it asks
+/// it anything.
+///
+/// Here rather than in the proxy because `admind` has to know it: the two
+/// constants below are what a browse call may cost, and a caller whose own
+/// deadline is shorter abandons calls the proxy is still going to answer.
+pub const BROWSE_WORKER_START: Duration = Duration::from_secs(20);
+
+/// How long one call to a running browse worker may take — a large directory on
+/// a slow filesystem included.
+pub const BROWSE_WORKER_CALL: Duration = Duration::from_secs(60);
+
+/// What one browse call may cost the proxy in the worst case: starting the
+/// worker, and then the call.
+///
+/// `admind`'s own deadline for a browse call is derived from this and is
+/// strictly longer, so a cold worker on a loaded host does not lose the first
+/// call (`s32p-admind`'s `proxy_channel::BROWSE_TIMEOUT`).
+pub const BROWSE_WORKER_WORST_CASE: Duration =
+    Duration::from_secs(BROWSE_WORKER_START.as_secs() + BROWSE_WORKER_CALL.as_secs());
 
 /// `POST` with a [`UidListRequest`], answered as [`crate::browse_ctl::LIST_PATH`] is.
 pub const CHANNEL_LIST_PATH: &str = "/v1/browse/list";

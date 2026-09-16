@@ -11,7 +11,9 @@
 //! 2. **The query is resolved to one directory** — a named root and a relative
 //!    path, or an absolute path matched against the roots ([`target_for`]).
 //! 3. **A path that names no granted root is refused here**, so a pasted path
-//!    from somewhere else never reaches a worker.
+//!    from somewhere else never reaches a worker. So is a `limit` the worker
+//!    would refuse, which would otherwise come back as this service's own
+//!    `internal`.
 //!
 //! The proxy checks the grant again on its side, independently (companion §8.4).
 //! Nothing here is the authority; it is navigation.
@@ -40,6 +42,16 @@ pub fn target_for<'a>(
     query: &BrowseQuery,
     roots: &'a [BrowseRootView],
 ) -> Result<Target<'a>, ErrorCode> {
+    // The one field a caller supplies that goes to the worker verbatim, so the
+    // one it can make a *channel* request malformed with. The worker refuses
+    // `limit: 0`, and that refusal reaches a caller as `internal` — the channel's
+    // `bad_request` means "this service built a bad request", which for every
+    // other field it does. Checked here instead, before anything is built. A
+    // limit above the worker's maximum is not refused: it documents itself as
+    // answering at most `browse_ctl::MAX_PAGE`.
+    if query.limit == Some(0) {
+        return Err(ErrorCode::MalformedRequest);
+    }
     let path = query.path.as_deref().unwrap_or("").trim_end_matches('/');
     match (query.root.as_deref(), path) {
         (None, "") => Ok(Target::Roots),
@@ -333,6 +345,24 @@ mod tests {
             target_for(&query(Some("home"), Some("/scratch/users/alice")), &roots),
             Err(ErrorCode::MalformedRequest)
         );
+    }
+
+    #[test]
+    fn a_page_of_nothing_is_refused_here_rather_than_by_the_worker() {
+        let roots = roots();
+        let mut q = query(Some("home"), Some("alice"));
+        q.limit = Some(0);
+        // Not `internal`, which is what the worker's own refusal maps to.
+        assert_eq!(target_for(&q, &roots), Err(ErrorCode::MalformedRequest));
+        // Refused whatever else the query asks for, the picker included, so the
+        // answer does not depend on which form was used.
+        let mut picker = query(None, None);
+        picker.limit = Some(0);
+        assert_eq!(target_for(&picker, &roots), Err(ErrorCode::MalformedRequest));
+
+        // A limit the worker will cap is not this service's to refuse.
+        q.limit = Some(usize::MAX);
+        assert_eq!(listing(target_for(&q, &roots).unwrap()), ("home", "alice".to_string()));
     }
 
     #[test]

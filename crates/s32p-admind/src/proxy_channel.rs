@@ -5,7 +5,9 @@
 //! - [`Browse::list`] has the person's own browse worker read one directory
 //!   level, for `GET /v1/browse`. Unlike the two below it is **not** best
 //!   effort: a person is waiting for it, so its refusal is the request's
-//!   ([`BrowseFailure`]).
+//!   ([`BrowseFailure`]) — and it is the one call that may have to wait for a
+//!   worker to be started, hence its own, longer deadline
+//!   ([`BROWSE_TIMEOUT`]).
 //! - After every credential write, [`Invalidate::invalidate`] tells the proxy to
 //!   forget that key, so a rotated secret works at once rather than after the
 //!   proxy's cache TTL, and a worker still holding the old one is retired. It is
@@ -36,8 +38,27 @@ use tokio::net::UnixStream;
 
 use crate::keys::KeyStore;
 
-/// One call to the proxy. Both calls are answered from memory.
+/// One call to the proxy. Invalidation and the usage poll are answered out of
+/// the proxy's own memory, so one that has not answered within this is not
+/// going to.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A browse call, which is *not* answered from memory: the proxy may first have
+/// to start the uid's browse worker and then wait for it to read a directory
+/// that may itself be slow ([`channel::BROWSE_WORKER_WORST_CASE`]).
+///
+/// Derived from that worst case rather than chosen, so a call the proxy is
+/// still going to answer is never abandoned here. With the 10 seconds above, a
+/// cold worker on a loaded host lost *every* first call — the person saw
+/// `browse_unavailable` while their own worker was coming up, and only a retry
+/// worked.
+///
+/// A ceiling, not a latency: a listing normally answers in milliseconds. A
+/// client of this API needs a timeout at least as long, and the Rust client's
+/// default is 30 s (`s32p_api::Client`), so a browse call added there must ask
+/// for more, as a login does.
+const BROWSE_TIMEOUT: Duration =
+    Duration::from_secs(channel::BROWSE_WORKER_WORST_CASE.as_secs() + 15);
 
 /// A usage report holds one entry per key used since the last poll.
 const ANSWER_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -97,7 +118,7 @@ impl ProxyChannel {
     }
 
     async fn post<T: serde::de::DeserializeOwned>(&self, path: &str, body: Vec<u8>) -> Result<T> {
-        let (status, bytes) = self.exchange(path, body).await?;
+        let (status, bytes) = self.exchange(path, body, CALL_TIMEOUT).await?;
         if !status.is_success() {
             return Err(anyhow!(
                 "the proxy answered {status}: {}",
@@ -107,8 +128,13 @@ impl ProxyChannel {
         serde_json::from_slice(&bytes).context("the proxy's answer is not this call's")
     }
 
-    /// The status and body of one call, refusals included.
-    async fn exchange(&self, path: &str, body: Vec<u8>) -> Result<(http::StatusCode, Bytes)> {
+    /// The status and body of one call, refusals included, within `deadline`.
+    async fn exchange(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        deadline: Duration,
+    ) -> Result<(http::StatusCode, Bytes)> {
         let exchange = async {
             let stream = UnixStream::connect(&self.socket)
                 .await
@@ -133,9 +159,9 @@ impl ProxyChannel {
                 .to_bytes();
             Ok((status, bytes))
         };
-        tokio::time::timeout(CALL_TIMEOUT, exchange)
+        tokio::time::timeout(deadline, exchange)
             .await
-            .map_err(|_| anyhow!("no answer within {CALL_TIMEOUT:?}"))?
+            .map_err(|_| anyhow!("no answer within {deadline:?}"))?
     }
 }
 
@@ -146,7 +172,7 @@ impl Browse for ProxyChannel {
         let body = serde_json::to_vec(&request)
             .map_err(|e| BrowseFailure::Unreachable(anyhow!("serialising the request: {e}")))?;
         let (status, bytes) = self
-            .exchange(channel::CHANNEL_LIST_PATH, body)
+            .exchange(channel::CHANNEL_LIST_PATH, body, BROWSE_TIMEOUT)
             .await
             .map_err(BrowseFailure::Unreachable)?;
         if status.is_success() {
@@ -346,6 +372,19 @@ mod tests {
 
     fn used(access_key: &str, last_used_at: i64) -> KeyUsage {
         KeyUsage { access_key: access_key.to_string(), requests: 3, last_used_at }
+    }
+
+    #[test]
+    fn a_browse_call_is_waited_for_longer_than_the_proxy_may_take() {
+        // The defect this guards: at 10 seconds — the deadline the other two
+        // calls use — a browse call whose worker still had to be started was
+        // abandoned here while the proxy went on to answer it.
+        assert!(
+            BROWSE_TIMEOUT > channel::BROWSE_WORKER_WORST_CASE,
+            "{BROWSE_TIMEOUT:?} must outlast the proxy's {:?}",
+            channel::BROWSE_WORKER_WORST_CASE
+        );
+        assert!(CALL_TIMEOUT < BROWSE_TIMEOUT);
     }
 
     #[test]

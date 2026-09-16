@@ -51,7 +51,9 @@ pub struct BrowseQuery {
     /// The previous page's [`BrowseListing::next`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
-    /// Entries per page; the worker's own maximum applies above it.
+    /// Entries per page, at least 1; the worker's own maximum applies above it,
+    /// so a larger number is not refused. `0` is `malformed_request`: a page of
+    /// nothing would page for ever.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
 }

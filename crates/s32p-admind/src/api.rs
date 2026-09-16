@@ -169,7 +169,8 @@ async fn browse_route(
     let Some(channel) = state.browse.as_ref() else {
         tracing::warn!(
             uid = who.uid,
-            "a browse call arrived but proxy_channel is not configured; nothing can read a              directory as a person"
+            "a browse call arrived but proxy_channel is not configured; nothing can read a \
+             directory as a person"
         );
         return reply(ErrorCode::BrowseUnavailable);
     };

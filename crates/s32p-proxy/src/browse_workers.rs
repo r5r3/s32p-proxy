@@ -63,10 +63,14 @@ use crate::{
 /// A worker's answer holds at most `MAX_PAGE` entries, far below this.
 const ANSWER_MAX_BYTES: usize = 16 * 1024 * 1024;
 
-/// One call to a worker, a large directory on a slow filesystem included.
-const CALL_TIMEOUT: Duration = Duration::from_secs(60);
-
-const START_TIMEOUT: Duration = Duration::from_secs(20);
+/// One call to a worker, a large directory on a slow filesystem included, and
+/// the time a worker may take to start before it is asked anything.
+///
+/// Both live in [`s32p_support::channel`] because `admind` waits on their sum:
+/// raising either of them here without raising `proxy_channel::BROWSE_TIMEOUT`
+/// there would make `admind` give up on calls this proxy still answers.
+const CALL_TIMEOUT: Duration = s32p_support::channel::BROWSE_WORKER_CALL;
+const START_TIMEOUT: Duration = s32p_support::channel::BROWSE_WORKER_START;
 
 /// A call's outcome: the worker's status and JSON body, passed on as they are,
 /// or the proxy's refusal.
