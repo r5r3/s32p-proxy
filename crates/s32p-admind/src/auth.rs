@@ -546,6 +546,16 @@ mod tests {
     }
 
     #[async_trait::async_trait]
+    impl s32p_directory::BrowseRootDirectory for Stalled {
+        async fn browse_roots_for_uid(
+            &self,
+            _: u32,
+        ) -> anyhow::Result<Option<Vec<s32p_directory::BrowseRootView>>> {
+            std::future::pending().await
+        }
+    }
+
+    #[async_trait::async_trait]
     impl Directory for Stalled {
         async fn user_by_access_key(
             &self,

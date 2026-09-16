@@ -47,7 +47,7 @@ httpdate = "1"
 # workspace rather than two; hyper, hyper-util, tokio-rustls, rustls-pemfile and
 # ipnet are already in the tree as transitive dependencies of pingora and
 # reqwest, so only axum itself is new.
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["server", "tokio"] }
 ipnet = { version = "2", features = ["serde"] }

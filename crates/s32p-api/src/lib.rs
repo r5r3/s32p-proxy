@@ -42,6 +42,7 @@
 //! guesses with no server, no client and no test to keep them honest.
 
 mod auth;
+mod browse;
 mod buckets;
 #[cfg(feature = "client")]
 mod client;
@@ -50,6 +51,9 @@ mod error;
 pub mod paths;
 
 pub use auth::{LoginRequest, LoginResponse};
+pub use browse::{
+    BrowseEntry, BrowseEntryMeta, BrowseListing, BrowseQuery, BrowseResponse, BrowseRoot,
+};
 pub use buckets::{BucketEntry, BucketsResponse, ConflictEntry, ConflictsResponse, UserRef};
 #[cfg(feature = "client")]
 pub use client::{Client, ClientError, Credentials, Trust, admin_base_url};
@@ -60,4 +64,4 @@ pub use error::{ApiError, ErrorCode};
 /// The domain types the responses carry, so that a client can name them without
 /// a dependency of its own on `s32p-directory` — and cannot pick a different
 /// version of them than the contract's.
-pub use s32p_directory::{AccessLevel, NameSource, Principal};
+pub use s32p_directory::{AccessLevel, BrowseGrant, NameSource, Principal};

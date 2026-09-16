@@ -120,6 +120,39 @@ pub enum ErrorCode {
     /// A key's scope names a bucket the caller cannot see — one that does not
     /// exist, or is not shared with them. The two are not told apart.
     InvalidScope,
+    /// The path addressed is not a directory, or passes something that is not
+    /// one.
+    ///
+    /// Separate from [`Self::NotFound`] because it is the one navigation failure
+    /// with an obvious next step — the browse view offers the enclosing
+    /// directory, and *jump to path* says "that is a file" rather than "no such
+    /// path", which sends people looking for a typo that is not there.
+    NotADirectory,
+    /// The directory holds more entries than the browse worker lists
+    /// (`workers.browse.max_entries`).
+    ///
+    /// Its own code because the UI must answer it with the jump-to-path box and
+    /// not an error toast (web UI design §7.1): nothing is wrong, the directory
+    /// is simply too large to page through, and the person already knows where
+    /// they are going.
+    DirectoryTooLarge,
+    /// The caller's own uid may not open or examine the path.
+    ///
+    /// Distinct from [`Self::NotEntitled`], which is about the caller not being
+    /// somebody this service serves, and from [`Self::NotFound`], which would
+    /// send them looking for a path that is there: the grant is theirs, the
+    /// directory exists, and its mode is what refuses — which they can fix.
+    /// Discloses nothing, since the answer is what their own shell would say.
+    PermissionDenied,
+    /// Browsing is unavailable: not configured, or the proxy could not be
+    /// reached, could not start a worker, or did not answer.
+    ///
+    /// **Not about this caller and not about the path** — a retry in a moment
+    /// may succeed, and their other pages still work, which is why it is not
+    /// [`Self::Internal`]. The proxy being at its browse-worker cap answers
+    /// [`Self::Overloaded`] instead: that one clears as soon as somebody's
+    /// worker idles out.
+    BrowseUnavailable,
     /// This caller's uid has sent more requests than its allowance, or has as
     /// many in flight as it may; `Retry-After` says, in seconds, when to try
     /// again.
@@ -155,6 +188,10 @@ impl ErrorCode {
         ErrorCode::TooManyKeys,
         ErrorCode::ConcurrentChange,
         ErrorCode::InvalidScope,
+        ErrorCode::NotADirectory,
+        ErrorCode::DirectoryTooLarge,
+        ErrorCode::PermissionDenied,
+        ErrorCode::BrowseUnavailable,
         ErrorCode::TooManyRequests,
     ];
 
@@ -180,6 +217,10 @@ impl ErrorCode {
             ErrorCode::TooManyKeys => "too_many_keys",
             ErrorCode::ConcurrentChange => "concurrent_change",
             ErrorCode::InvalidScope => "invalid_scope",
+            ErrorCode::NotADirectory => "not_a_directory",
+            ErrorCode::DirectoryTooLarge => "directory_too_large",
+            ErrorCode::PermissionDenied => "permission_denied",
+            ErrorCode::BrowseUnavailable => "browse_unavailable",
             ErrorCode::TooManyRequests => "too_many_requests",
         }
     }
@@ -200,7 +241,10 @@ impl ErrorCode {
             ErrorCode::NotFound => StatusCode::NOT_FOUND,
             ErrorCode::NotEntitled => StatusCode::FORBIDDEN,
             ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
-            ErrorCode::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::Overloaded | ErrorCode::BrowseUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::NotADirectory => StatusCode::CONFLICT,
+            ErrorCode::DirectoryTooLarge => StatusCode::UNPROCESSABLE_ENTITY,
+            ErrorCode::PermissionDenied => StatusCode::FORBIDDEN,
             ErrorCode::TooManyAttempts | ErrorCode::TooManyRequests => {
                 StatusCode::TOO_MANY_REQUESTS
             }
@@ -335,10 +379,14 @@ mod tests {
                 | ErrorCode::TooManyKeys
                 | ErrorCode::ConcurrentChange
                 | ErrorCode::InvalidScope
+                | ErrorCode::NotADirectory
+                | ErrorCode::DirectoryTooLarge
+                | ErrorCode::PermissionDenied
+                | ErrorCode::BrowseUnavailable
                 | ErrorCode::TooManyRequests => {}
             }
         }
-        assert_eq!(ErrorCode::ALL.len(), 19, "a new variant belongs in ALL too");
+        assert_eq!(ErrorCode::ALL.len(), 23, "a new variant belongs in ALL too");
 
         // No duplicates, and no two variants sharing a wire form.
         let mut seen: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();

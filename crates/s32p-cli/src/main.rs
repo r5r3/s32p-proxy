@@ -553,6 +553,16 @@ fn explain(error: ClientError, call: Call) -> anyhow::Error {
             ErrorCode::MalformedRequest | ErrorCode::UnsignedPayload | ErrorCode::BodyHashMismatch,
             _,
         ) => "the service refused the request as malformed, which is a bug in s32p",
+        // Browsing has no command here yet; the sentences exist because the
+        // match is exhaustive, and they are the ones `s32p browse` will want.
+        (ErrorCode::NotADirectory, _) => "that path is not a directory",
+        (ErrorCode::DirectoryTooLarge, _) => {
+            "that directory holds too many entries to list; name a path further down"
+        }
+        (ErrorCode::PermissionDenied, _) => "your account may not read that directory",
+        (ErrorCode::BrowseUnavailable, _) => {
+            "the service cannot browse the filesystem right now; try again shortly"
+        }
     };
     match api.request_id {
         Some(id) => anyhow!("{sentence} ({}, request {id})", api.error),

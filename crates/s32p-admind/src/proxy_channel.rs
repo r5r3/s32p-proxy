@@ -1,7 +1,11 @@
 //! What `admind` asks of the proxy, over the proxy's own Unix socket.
 //!
-//! Two calls, `admind`'s side of [`s32p_support::channel`]:
+//! Three calls, `admind`'s side of [`s32p_support::channel`]:
 //!
+//! - [`Browse::list`] has the person's own browse worker read one directory
+//!   level, for `GET /v1/browse`. Unlike the two below it is **not** best
+//!   effort: a person is waiting for it, so its refusal is the request's
+//!   ([`BrowseFailure`]).
 //! - After every credential write, [`Invalidate::invalidate`] tells the proxy to
 //!   forget that key, so a rotated secret works at once rather than after the
 //!   proxy's cache TTL, and a worker still holding the old one is retired. It is
@@ -24,7 +28,10 @@ use http::{Request, header};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
 use s32p_directory::UserDoc;
-use s32p_support::channel::{self, InvalidateRequest, InvalidateResponse, KeyUsage, UsageReport};
+use s32p_support::{
+    browse_ctl::{CtlError, ErrorCode as CtlErrorCode, ListResponse},
+    channel::{self, InvalidateRequest, InvalidateResponse, KeyUsage, UidListRequest, UsageReport},
+};
 use tokio::net::UnixStream;
 
 use crate::keys::KeyStore;
@@ -46,6 +53,35 @@ pub trait Invalidate: Send + Sync {
     async fn invalidate(&self, access_key: &str);
 }
 
+/// Why a browse call carries no listing.
+#[derive(Debug)]
+pub enum BrowseFailure {
+    /// The proxy, or the worker behind it, refused the call and said why. The
+    /// code is passed on — mapped onto this API's own set, which is narrower.
+    Refused(CtlError),
+    /// Nothing usable came back: browsing is not configured here, the socket
+    /// could not be reached, or the answer was not this call's. Not the
+    /// caller's doing, and a retry may work.
+    Unreachable(anyhow::Error),
+}
+
+impl BrowseFailure {
+    /// The worker's code, when there is one.
+    pub fn code(&self) -> Option<CtlErrorCode> {
+        match self {
+            Self::Refused(e) => Some(e.code),
+            Self::Unreachable(_) => None,
+        }
+    }
+}
+
+/// One directory level, read by the uid's own browse worker. A trait so the
+/// route can be tested without a proxy.
+#[async_trait]
+pub trait Browse: Send + Sync {
+    async fn list(&self, request: UidListRequest) -> Result<ListResponse, BrowseFailure>;
+}
+
 pub struct ProxyChannel {
     socket: PathBuf,
 }
@@ -61,6 +97,18 @@ impl ProxyChannel {
     }
 
     async fn post<T: serde::de::DeserializeOwned>(&self, path: &str, body: Vec<u8>) -> Result<T> {
+        let (status, bytes) = self.exchange(path, body).await?;
+        if !status.is_success() {
+            return Err(anyhow!(
+                "the proxy answered {status}: {}",
+                String::from_utf8_lossy(&bytes)
+            ));
+        }
+        serde_json::from_slice(&bytes).context("the proxy's answer is not this call's")
+    }
+
+    /// The status and body of one call, refusals included.
+    async fn exchange(&self, path: &str, body: Vec<u8>) -> Result<(http::StatusCode, Bytes)> {
         let exchange = async {
             let stream = UnixStream::connect(&self.socket)
                 .await
@@ -83,17 +131,45 @@ impl ProxyChannel {
                 .await
                 .map_err(|e| anyhow!("reading the answer: {e}"))?
                 .to_bytes();
-            if !status.is_success() {
-                return Err(anyhow!(
-                    "the proxy answered {status}: {}",
-                    String::from_utf8_lossy(&bytes)
-                ));
-            }
-            serde_json::from_slice(&bytes).context("the proxy's answer is not this call's")
+            Ok((status, bytes))
         };
         tokio::time::timeout(CALL_TIMEOUT, exchange)
             .await
             .map_err(|_| anyhow!("no answer within {CALL_TIMEOUT:?}"))?
+    }
+}
+
+#[async_trait]
+impl Browse for ProxyChannel {
+    async fn list(&self, request: UidListRequest) -> Result<ListResponse, BrowseFailure> {
+        let uid = request.uid;
+        let body = serde_json::to_vec(&request)
+            .map_err(|e| BrowseFailure::Unreachable(anyhow!("serialising the request: {e}")))?;
+        let (status, bytes) = self
+            .exchange(channel::CHANNEL_LIST_PATH, body)
+            .await
+            .map_err(BrowseFailure::Unreachable)?;
+        if status.is_success() {
+            return serde_json::from_slice(&bytes).map_err(|e| {
+                BrowseFailure::Unreachable(anyhow!("the proxy's answer is not a listing: {e}"))
+            });
+        }
+        // A refusal carries the code; anything else from a socket answering
+        // this path is the proxy misbehaving, not the caller erring.
+        match serde_json::from_slice::<CtlError>(&bytes) {
+            Ok(refusal) => {
+                tracing::debug!(
+                    uid,
+                    code = ?refusal.code,
+                    message = %refusal.message,
+                    "the proxy refused a browse call"
+                );
+                Err(BrowseFailure::Refused(refusal))
+            }
+            Err(e) => Err(BrowseFailure::Unreachable(anyhow!(
+                "the proxy answered {status} with no code: {e}"
+            ))),
+        }
     }
 }
 

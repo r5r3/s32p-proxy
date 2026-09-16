@@ -499,15 +499,15 @@ mod tests {
     fn sample_user(access_key: &str) -> UserDoc {
         UserDoc {
             last_used_at: None,
-            access_key: access_key.to_string(),
-            secret_key: "secret".to_string(),
-            username:   "alice".to_string(),
-            uid:        1000,
-            gid:        1000,
-            kind:       crate::KeyKind::LongTerm,
-            created_at: None,
-            rotated_at: None,
-            scope:      None,
+            access_key:   access_key.to_string(),
+            secret_key:   "secret".to_string(),
+            username:     "alice".to_string(),
+            uid:          1000,
+            gid:          1000,
+            kind:         crate::KeyKind::LongTerm,
+            created_at:   None,
+            rotated_at:   None,
+            scope:        None,
         }
     }
 

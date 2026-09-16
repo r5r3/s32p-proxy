@@ -1,0 +1,214 @@
+//! `GET /v1/browse`.
+//!
+//! One route with two answers in one type. A browse page shows where the person
+//! may look *and* what is in the directory they are looking at, so both come
+//! back together: [`BrowseResponse::roots`] is always there, and
+//! [`BrowseResponse::listing`] is there when a directory was asked for (web UI
+//! design §7.0, one call per page).
+//!
+//! **Only roots the caller holds a grant on** (companion §15 Q5). A root meant
+//! for everybody is granted to the login group, so there is no `everyone`
+//! principal and nothing to filter out here.
+//!
+//! The query names the directory in one of three ways:
+//!
+//! | Query | Answer |
+//! | --- | --- |
+//! | *nothing* | the roots alone — the picker |
+//! | `root=<name>`, optional `path=<relative>` | that directory, listed |
+//! | `path=<absolute>` | the root containing it, listed from there — *jump to path* |
+//!
+//! The absolute form is resolved by the service, not by each client: the
+//! prefix matching is the same in the SPA and in a CLI, and a path under no
+//! granted root has to be refused before a worker is asked anything.
+//!
+//! Paging is the worker's: `after` is the previous page's
+//! [`BrowseListing::next`], `limit` its size.
+//!
+//! **The query's values are percent-encoded**, as building a URL from
+//! parameters produces — a path's `/` on the wire as `%2F`. SigV4 canonicalises
+//! what it is given, so a client that writes the query out by hand with literal
+//! separators signs a different string than the service verifies, and is
+//! refused as a bad signature. Every client here builds the URL from
+//! parameters; this is the reason to keep doing that.
+
+use s32p_directory::BrowseGrant;
+use serde::{Deserialize, Serialize};
+
+/// The query of `GET /v1/browse`. Every field optional; the combinations are the
+/// table in the module docs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowseQuery {
+    /// A root's name, as [`BrowseRoot::name`] gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root:  Option<String>,
+    /// Beneath `root` when one is named, `/`-separated; an absolute path when
+    /// none is. No `.` or `..` component either way — a path is addressed, not
+    /// computed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path:  Option<String>,
+    /// The previous page's [`BrowseListing::next`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Entries per page; the worker's own maximum applies above it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+/// One browse root the caller holds a grant on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowseRoot {
+    /// What a request names it by.
+    pub name:  String,
+    /// Where it starts on the filesystem. Shown, and what *jump to path* is
+    /// matched against; a person who holds a grant on the root may see its
+    /// path.
+    pub path:  String,
+    /// `browse` lists; `browse_register` also registers a bucket on a directory
+    /// the person owns (companion §9.3). It is what decides whether a *register*
+    /// action is offered at all, so it is stated per root rather than left to be
+    /// inferred.
+    pub grant: BrowseGrant,
+}
+
+/// What one `stat` says about a listed entry.
+///
+/// Every field is what the filesystem reports, so the UI can decide locally
+/// whether a directory is registerable — "not yours" is `uid`, and there is no
+/// second call per row (web UI design §7.0).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowseEntryMeta {
+    pub is_dir: bool,
+    pub uid:    u32,
+    pub gid:    u32,
+    /// The owner's user name, absent when the uid resolves to no passwd entry.
+    /// The uid is the identity; this is for display, so a departed account's
+    /// directory still lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner:  Option<String>,
+    /// The group's name, absent on the same terms as `owner`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group:  Option<String>,
+    /// Permission bits, `st_mode & 0o7777`.
+    pub mode:   u32,
+    pub size:   u64,
+    /// Seconds since the epoch.
+    pub mtime:  i64,
+}
+
+/// One name in a listed directory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowseEntry {
+    pub name:    String,
+    /// The entry is a symbolic link, and `meta` is its target's.
+    pub symlink: bool,
+    /// Absent when nothing may be said: a link leading outside the root, to
+    /// nothing, or round a loop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta:    Option<BrowseEntryMeta>,
+}
+
+/// One directory level, as the worker read it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowseListing {
+    /// The root this directory is in — the name, whichever way the request
+    /// named it, so a client that jumped to an absolute path learns which root
+    /// it landed in.
+    pub root:      String,
+    /// Beneath the root, `/`-separated; empty for the root itself.
+    pub path:      String,
+    /// The absolute path of the listed directory: the root's path and `path`
+    /// joined. Registration names a `data_path`, and composing it from two
+    /// fields is one more place for a client to get it wrong.
+    pub data_path: String,
+    pub entries:   Vec<BrowseEntry>,
+    /// Present when entries follow this page: pass it back as
+    /// [`BrowseQuery::after`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next:      Option<String>,
+}
+
+/// `GET /v1/browse`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowseResponse {
+    /// Every root the caller holds a grant on, by name. Always answered, a
+    /// listing included: it is the page's picker and its breadcrumb, and
+    /// reading it costs no call to the proxy.
+    pub roots:   Vec<BrowseRoot>,
+    /// The directory the query named, absent when it named none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing: Option<BrowseListing>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_roots_alone_carry_no_listing_on_the_wire() {
+        let answer = BrowseResponse {
+            roots:   vec![BrowseRoot {
+                name:  "scratch".into(),
+                path:  "/scratch/users".into(),
+                grant: BrowseGrant::BrowseRegister,
+            }],
+            listing: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&answer).unwrap(),
+            r#"{"roots":[{"name":"scratch","path":"/scratch/users","grant":"browse_register"}]}"#
+        );
+    }
+
+    #[test]
+    fn an_unreachable_link_and_an_unnamed_owner_are_left_off_the_wire() {
+        let listing = BrowseListing {
+            root:      "scratch".into(),
+            path:      "alice".into(),
+            data_path: "/scratch/users/alice".into(),
+            entries:   vec![
+                BrowseEntry { name: "out".into(), symlink: true, meta: None },
+                BrowseEntry {
+                    name:    "runs".into(),
+                    symlink: false,
+                    meta:    Some(BrowseEntryMeta {
+                        is_dir: true,
+                        uid:    1000,
+                        gid:    1000,
+                        owner:  None,
+                        group:  Some("physics".into()),
+                        mode:   0o750,
+                        size:   4096,
+                        mtime:  17,
+                    }),
+                },
+            ],
+            next:      None,
+        };
+        let wire = serde_json::to_string(&listing).unwrap();
+        assert!(wire.contains(r#"{"name":"out","symlink":true}"#), "{wire}");
+        assert!(!wire.contains("owner"), "{wire}");
+        assert!(!wire.contains("next"), "{wire}");
+        assert_eq!(serde_json::from_str::<BrowseListing>(&wire).unwrap(), listing);
+    }
+
+    /// The wire form is a query string, which the service decodes with axum —
+    /// the request that carries it is covered there. What is checked here is the
+    /// serde contract every decoder follows: each field optional, and a
+    /// parameter this API does not know refused rather than ignored.
+    #[test]
+    fn a_query_needs_nothing_and_refuses_a_parameter_it_does_not_know() {
+        assert_eq!(serde_json::from_str::<BrowseQuery>("{}").unwrap(), BrowseQuery::default());
+        assert_eq!(
+            serde_json::from_str::<BrowseQuery>(r#"{"root":"scratch","limit":10}"#).unwrap(),
+            BrowseQuery {
+                root:  Some("scratch".into()),
+                path:  None,
+                after: None,
+                limit: Some(10),
+            }
+        );
+        assert!(serde_json::from_str::<BrowseQuery>(r#"{"recursive":true}"#).is_err());
+    }
+}

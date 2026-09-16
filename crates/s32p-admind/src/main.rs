@@ -8,6 +8,7 @@
 mod api;
 mod audit;
 mod auth;
+mod browse;
 mod config;
 mod credentials;
 mod host_pin;
@@ -166,37 +167,42 @@ fn main() -> Result<()> {
             );
             // The proxy, told about every credential change, and polled for what
             // its keys served (companion §6.4, §10.5).
-            let credentials = match &cfg.proxy_channel {
-                Some(channel) => {
-                    let proxy = Arc::new(proxy_channel::ProxyChannel::new(&channel.socket));
-                    proxy_channel::spawn_usage_poller(
-                        Arc::clone(&proxy),
-                        poller_keys,
-                        std::time::Duration::from_secs(channel.usage_poll_interval_secs),
-                    );
-                    tracing::info!(
-                        socket = %channel.socket.display(),
-                        usage_poll_interval_secs = channel.usage_poll_interval_secs,
-                        "the proxy's channel is configured: credential changes are sent to it, \
-                         and its usage counts polled"
-                    );
-                    credentials.with_channel(proxy)
-                }
+            let proxy = cfg.proxy_channel.as_ref().map(|channel| {
+                let proxy = Arc::new(proxy_channel::ProxyChannel::new(&channel.socket));
+                proxy_channel::spawn_usage_poller(
+                    Arc::clone(&proxy),
+                    poller_keys,
+                    std::time::Duration::from_secs(channel.usage_poll_interval_secs),
+                );
+                tracing::info!(
+                    socket = %channel.socket.display(),
+                    usage_poll_interval_secs = channel.usage_poll_interval_secs,
+                    "the proxy's channel is configured: credential changes are sent to it, its \
+                     usage counts polled, and GET /v1/browse served through it"
+                );
+                proxy
+            });
+            // One client, under the two traits its callers name.
+            let invalidate: Option<Arc<dyn proxy_channel::Invalidate>> =
+                proxy.clone().map(|p| p as Arc<dyn proxy_channel::Invalidate>);
+            let browse: Option<Arc<dyn proxy_channel::Browse>> =
+                proxy.clone().map(|p| p as Arc<dyn proxy_channel::Browse>);
+            let credentials = match invalidate {
+                Some(invalidate) => credentials.with_channel(invalidate),
                 None => {
                     tracing::warn!(
                         "proxy_channel is not configured: a credential change reaches the proxy \
-                         only when its cache expires, and no last_used_at is written"
+                         only when its cache expires, no last_used_at is written, and \
+                         GET /v1/browse answers browse_unavailable"
                     );
                     credentials
                 }
             };
-            let app = server::router(
-                auth_state,
-                api::ApiState::new(directory),
-                login,
-                names,
-                Some(credentials),
-            );
+            let api = match browse {
+                Some(browse) => api::ApiState::new(directory).with_browse(browse),
+                None => api::ApiState::new(directory),
+            };
+            let app = server::router(auth_state, api, login, names, Some(credentials));
             server::serve(listener, tls, sources, app, server::shutdown_signal()).await
         })
 }

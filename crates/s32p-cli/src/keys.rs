@@ -144,10 +144,10 @@ mod tests {
     fn a_creation_needs_a_name_not_yet_yours_and_room_for_one_more() {
         let key = |name: &str| KeyView {
             last_used_at_epoch_secs: None,
-            access_key:            name.into(),
-            created_at_epoch_secs: None,
-            rotated_at_epoch_secs: None,
-            scope:                 None,
+            access_key:              name.into(),
+            created_at_epoch_secs:   None,
+            rotated_at_epoch_secs:   None,
+            scope:                   None,
         };
         let listed = KeysResponse { keys: vec![key("alice"), key("alice-ci")], max_keys: 3 };
         assert!(room_for("alice-backup", &listed).is_ok());

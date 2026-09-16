@@ -104,3 +104,11 @@ pub trait BrowseRootDirectory: Send + Sync {
 pub trait ProxyDirectory: Directory + BrowseRootDirectory {}
 
 impl<T: Directory + BrowseRootDirectory + ?Sized> ProxyDirectory for T {}
+
+/// What `s32p-admind` reads for the routes: [`PersonDirectory`] for a person's
+/// buckets and [`BrowseRootDirectory`] for the roots they may look in, as one
+/// object. Both answer by uid and both are uncached there, so splitting them
+/// across two handles would only mean two ways to hold the same client.
+pub trait AdminDirectory: PersonDirectory + BrowseRootDirectory {}
+
+impl<T: PersonDirectory + BrowseRootDirectory + ?Sized> AdminDirectory for T {}

@@ -17,6 +17,13 @@ pub const BUCKETS: &str = "/v1/buckets";
 /// it: one `Resolved` produces both (companion §6.2 requirement 2).
 pub const CONFLICTS: &str = "/v1/conflicts";
 
+/// `GET` — the browse roots the caller holds a grant on, and one directory
+/// beneath one of them (companion §9, §15 Q5).
+///
+/// The query decides which directory, and the roots come back either way, so a
+/// browse page costs one call: [`crate::BrowseQuery`].
+pub const BROWSE: &str = "/v1/browse";
+
 /// `POST` — a username and password, for a portal token (companion §8.5). The
 /// one route on which a signature is optional.
 pub const LOGIN: &str = "/v1/auth/login";
@@ -50,6 +57,7 @@ pub const CREDENTIAL_SCOPE: &str = "/v1/credentials/{access_key}/scope";
 pub const ALL: &[&str] = &[
     BUCKETS,
     CONFLICTS,
+    BROWSE,
     LOGIN,
     LOGOUT,
     CREDENTIALS_SELF,
