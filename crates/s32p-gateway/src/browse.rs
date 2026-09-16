@@ -46,7 +46,10 @@ use s32p_support::browse_ctl::{
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::net::UnixListener;
 
-use crate::{BodyCapErr, Cfg, MAX_REQUEST_HEADERS, PeerAddr, Resp, collect_body_capped};
+use crate::{
+    BodyCapErr, Cfg, MAX_REQUEST_HEADERS, PeerAddr, Resp, collect_body_capped,
+    nss_client::NssClient,
+};
 
 /// Settings of a worker started with `S32P_BROWSE_ONLY=1`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,15 +133,27 @@ pub(crate) async fn serve(cfg: Arc<Cfg>, browse: BrowseCfg) -> anyhow::Result<()
         UnixListener::bind(&socket).with_context(|| format!("bind uds {}", socket.display()))?;
     tracing::info!(socket = %socket.display(), "browse worker listening");
 
+    // Names for the uids and gids a listing reports. Under Landlock this
+    // worker has no `/etc/passwd`, so the answer comes from the proxy's NSS
+    // socket; standalone (dev, tests) it falls back to a local lookup.
+    let names = Arc::new(NssClient::from_env(std::env::var("S32P_NSS_PROXY_SOCK").ok().as_deref()));
+    tracing::info!(
+        backend = if names.is_direct() { "direct" } else { "proxy-socket" },
+        ttl_secs = names.ttl().as_secs(),
+        "browse worker name lookups"
+    );
+    crate::nss_client::spawn_sweeper(Arc::clone(&names));
+
     let browse = Arc::new(browse);
     loop {
         let (stream, _) = listener.accept().await?;
         let peer = PeerAddr::Unix(stream.peer_cred().ok().map(|c| c.uid()));
-        let (cfg, browse) = (Arc::clone(&cfg), Arc::clone(&browse));
+        let (cfg, browse, names) = (Arc::clone(&cfg), Arc::clone(&browse), Arc::clone(&names));
         tokio::spawn(async move {
             let svc = service_fn(move |req| {
-                let (cfg, browse, peer) = (Arc::clone(&cfg), Arc::clone(&browse), peer.clone());
-                async move { Ok::<_, Infallible>(handle(req, &cfg, &browse, Some(&peer)).await) }
+                let (cfg, browse, peer, names) =
+                    (Arc::clone(&cfg), Arc::clone(&browse), peer.clone(), Arc::clone(&names));
+                async move { Ok::<_, Infallible>(handle(req, &cfg, &browse, &names, Some(&peer)).await) }
             });
             if let Err(e) = http1::Builder::new()
                 .max_headers(MAX_REQUEST_HEADERS)
@@ -156,6 +171,7 @@ pub(crate) async fn handle(
     req: Request<Incoming>,
     cfg: &Cfg,
     browse: &BrowseCfg,
+    names: &NssClient,
     peer: Option<&PeerAddr>,
 ) -> Resp {
     let path = req.uri().path().to_string();
@@ -182,10 +198,25 @@ pub(crate) async fn handle(
     let resp = if path == browse_ctl::LIST_PATH {
         let hidden = cfg.mpu_dir_name.clone();
         let max_entries = browse.max_entries;
-        respond(body::<ListRequest>(req).await, move |r| list(&staged, &hidden, max_entries, &r))
-            .await
+        let answer = off_thread(body::<ListRequest>(req).await, move |r| {
+            list(&staged, &hidden, max_entries, &r)
+        })
+        .await;
+        match answer {
+            Ok(mut answer) => {
+                name_entries(names, &mut answer.entries).await;
+                json(StatusCode::OK, &answer)
+            }
+            Err(e) => error(e),
+        }
     } else {
-        respond(body::<StatRequest>(req).await, move |r| stat(&staged, &r)).await
+        match off_thread(body::<StatRequest>(req).await, move |r| stat(&staged, &r)).await {
+            Ok(mut answer) => {
+                (answer.owner, answer.group) = name_pair(names, answer.uid, answer.gid).await;
+                json(StatusCode::OK, &answer)
+            }
+            Err(e) => error(e),
+        }
     };
     tracing::debug!(
         path = %path,
@@ -234,22 +265,39 @@ async fn body<Q: DeserializeOwned>(req: Request<Incoming>) -> Result<Q, CtlError
         .map_err(|e| CtlError::new(ErrorCode::BadRequest, format!("malformed request: {e}")))
 }
 
-/// Run `work` on the parsed request off the async threads, and answer with its
-/// result.
-async fn respond<Q, A, F>(request: Result<Q, CtlError>, work: F) -> Resp
+/// Run `work` on the parsed request off the async threads. The caller finishes
+/// the answer — names are resolved over a socket, which the blocking half
+/// cannot await.
+async fn off_thread<Q, A, F>(request: Result<Q, CtlError>, work: F) -> Result<A, CtlError>
 where
     Q: Send + 'static,
-    A: Serialize + Send + 'static,
+    A: Send + 'static,
     F: FnOnce(Q) -> Result<A, CtlError> + Send + 'static,
 {
-    let request = match request {
-        Ok(r) => r,
-        Err(e) => return error(e),
-    };
+    let request = request?;
     match tokio::task::spawn_blocking(move || work(request)).await {
-        Ok(Ok(answer)) => json(StatusCode::OK, &answer),
-        Ok(Err(e)) => error(e),
-        Err(e) => error(CtlError::new(ErrorCode::Internal, format!("worker task failed: {e}"))),
+        Ok(answer) => answer,
+        Err(e) => Err(CtlError::new(ErrorCode::Internal, format!("worker task failed: {e}"))),
+    }
+}
+
+/// The user and group names of one pair of ids, either absent when nothing
+/// resolves them.
+async fn name_pair(names: &NssClient, uid: u32, gid: u32) -> (Option<String>, Option<String>) {
+    (names.lookup(uid).await, names.lookup_group(gid).await)
+}
+
+/// Name the owner and group of every entry that carries metadata.
+///
+/// One `await` per entry, not per distinct id: the client's cache is the
+/// deduplication, so a page whose thousand entries belong to one person costs
+/// one lookup. A page whose entries each belong to somebody else costs a query
+/// each, which is why the proxy caches on its side as well.
+async fn name_entries(names: &NssClient, entries: &mut [Entry]) {
+    for entry in entries.iter_mut() {
+        if let Some(meta) = entry.meta.as_mut() {
+            (meta.owner, meta.group) = name_pair(names, meta.uid, meta.gid).await;
+        }
     }
 }
 
@@ -550,11 +598,15 @@ fn read_names(dir: BorrowedFd, max: usize) -> Result<Vec<String>, ReadNames> {
     }
 }
 
+/// Everything one `stat` says about an entry. The names of its uid and gid are
+/// filled in afterwards by [`name_entries`], which can await the proxy.
 fn meta(st: &libc::stat64) -> Meta {
     Meta {
         is_dir: st.st_mode & libc::S_IFMT == libc::S_IFDIR,
         uid:    st.st_uid,
         gid:    st.st_gid,
+        owner:  None,
+        group:  None,
         mode:   st.st_mode & 0o7777,
         size:   st.st_size as u64,
         mtime:  st.st_mtime,
@@ -631,6 +683,8 @@ fn stat(staged: &Path, req: &StatRequest) -> Result<StatResponse, CtlError> {
         ino:    st.st_ino,
         uid:    st.st_uid,
         gid:    st.st_gid,
+        owner:  None,
+        group:  None,
         mode:   st.st_mode & 0o7777,
         is_dir: st.st_mode & libc::S_IFMT == libc::S_IFDIR,
     })
@@ -641,6 +695,7 @@ mod tests {
     use std::{
         fs,
         os::unix::fs::{MetadataExt, symlink},
+        time::Duration,
     };
 
     use super::*;
@@ -735,14 +790,45 @@ mod tests {
         let a = entry(&r, "a");
         let md = fs::metadata(t.root().join("a")).unwrap();
         assert!(!a.symlink);
-        let meta = a.meta.unwrap();
+        let meta = a.meta.as_ref().unwrap();
         assert!(meta.is_dir);
         assert_eq!((meta.uid, meta.gid, meta.mode), (md.uid(), md.gid(), md.mode() & 0o7777));
         assert_eq!(meta.mtime, md.mtime());
 
-        let file = entry(&t.list("a").unwrap(), "file.txt").meta.unwrap();
+        let listed = t.list("a").unwrap();
+        let file = entry(&listed, "file.txt").meta.as_ref().unwrap();
         assert!(!file.is_dir);
         assert_eq!(file.size, 5);
+    }
+
+    /// The blocking half reports numbers; the async half names them. Direct
+    /// here, over the proxy's socket in a worker — the plumbing is the same.
+    #[tokio::test]
+    async fn owners_and_groups_are_named_after_the_listing_is_read() {
+        use s32p_support::nss_lookup::{lookup_groupname_blocking, lookup_username_blocking};
+
+        let t = Tree::new("names");
+        let mut r = t.list("").unwrap();
+        assert!(
+            r.entries.iter().all(|e| e.meta.as_ref().is_none_or(|m| m.owner.is_none())),
+            "nothing is named until the names are resolved"
+        );
+
+        let names = NssClient::direct_for_test(Duration::from_secs(60));
+        name_entries(&names, &mut r.entries).await;
+
+        for e in &r.entries {
+            let m = e.meta.as_ref().expect("a plain entry carries metadata");
+            assert_eq!(m.owner, lookup_username_blocking(m.uid), "{}", e.name);
+            assert_eq!(m.group, lookup_groupname_blocking(m.gid), "{}", e.name);
+        }
+        assert!(r.entries.iter().any(|e| e.meta.as_ref().unwrap().owner.is_some()));
+
+        // A stat is named the same way, one pair at a time.
+        let st = t.stat("a").unwrap();
+        assert_eq!((st.owner.clone(), st.group.clone()), (None, None));
+        let named = name_pair(&names, st.uid, st.gid).await;
+        assert_eq!(named, (lookup_username_blocking(st.uid), lookup_groupname_blocking(st.gid)));
     }
 
     #[test]
@@ -759,9 +845,9 @@ mod tests {
         t.link("loop-b", "loop-a");
         let r = t.list("").unwrap();
 
-        assert!(entry(&r, "rel-dir").meta.unwrap().is_dir);
-        assert!(entry(&r, "abs-dir").meta.unwrap().is_dir);
-        assert_eq!(entry(&r, "rel-file").meta.unwrap().size, 5);
+        assert!(entry(&r, "rel-dir").meta.as_ref().unwrap().is_dir);
+        assert!(entry(&r, "abs-dir").meta.as_ref().unwrap().is_dir);
+        assert_eq!(entry(&r, "rel-file").meta.as_ref().unwrap().size, 5);
         for name in ["rel-dir", "rel-file", "abs-dir"] {
             assert!(entry(&r, name).symlink, "{name}");
         }

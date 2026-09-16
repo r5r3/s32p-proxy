@@ -9,6 +9,9 @@ Covered:
 
 * a granted root is listed and stat'ed through the uid's worker, with the
   worker's own answers (a link inside the root followed, one leaving it not);
+* an entry's uid and gid carry their names, which the worker cannot resolve
+  itself — it has no `/etc/passwd` under `--list`, so they came from the
+  proxy's NSS lookup socket;
 * a root the uid holds no grant on, a root whose path is missing, a uid
   without a passwd entry and uid 0 are refused by the proxy;
 * the socket is mode 0660, and malformed calls are refused;
@@ -25,6 +28,7 @@ Covered:
 
 from __future__ import annotations
 
+import grp
 import http.client
 import json
 import os
@@ -169,6 +173,28 @@ def test_a_granted_root_is_listed_through_the_uids_worker(browsing):
 
     status, page = _list(h.channel_socket, ME, "data", path="rel-dir", limit=1)
     assert (status, _names(page), page.get("next")) == (200, ["file.txt"], "file.txt")
+
+
+def test_entries_carry_names_the_worker_could_not_have_resolved_itself(browsing):
+    """The worker runs under `restricted-exec --list` with no `--allow-nss`, so
+    it has neither `/etc/passwd` nor `/etc/group`: a name in its answer can only
+    have come from the proxy over the NSS lookup socket."""
+    h, paths = browsing
+    me = pwd.getpwuid(ME).pw_name
+
+    status, answer = _list(h.channel_socket, ME, "data")
+    assert status == 200, answer
+    entries = {e["name"]: e for e in answer["entries"]}
+    a = entries["a"]["meta"]
+    assert a["owner"] == me
+    assert a["group"] == grp.getgrgid(os.stat(paths["data"] / "a").st_gid).gr_name
+    # A link leading out of the root says nothing at all, names included.
+    assert entries["out"] == {"name": "out", "symlink": True}
+
+    status, stated = _stat(h.channel_socket, ME, "data", "a/file.txt")
+    assert status == 200, stated
+    assert stated["owner"] == me
+    assert stated["group"] == grp.getgrgid(stated["gid"]).gr_name
 
 
 def test_a_path_is_stated_as_the_uid_and_a_link_refused(browsing):

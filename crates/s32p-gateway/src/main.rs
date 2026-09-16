@@ -429,7 +429,7 @@ async fn handle(
 
     // A browse worker has no S3 surface: nothing below runs for it.
     if let Some(browse) = &app.cfg.browse {
-        return Ok(browse::handle(req, &app.cfg, browse, peer.as_ref()).await);
+        return Ok(browse::handle(req, &app.cfg, browse, &app.nss_client, peer.as_ref()).await);
     }
 
     let method = req.method().clone();
@@ -5205,26 +5205,7 @@ async fn async_main() -> Result<()> {
     );
     // Sweep at half the TTL so expired entries survive at most one
     // half-window of stale memory. Same shape as the replay-cache sweeper.
-    {
-        let cache = Arc::clone(&nss_client);
-        let interval = cache.ttl() / 2;
-        tokio::spawn(async move {
-            let mut t = tokio::time::interval(interval);
-            t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                t.tick().await;
-                let stats = cache.sweep();
-                tracing::debug!(
-                    before = stats.before,
-                    after = stats.after,
-                    removed = stats.removed,
-                    elapsed_us = stats.elapsed.as_micros() as u64,
-                    "nss-cache sweep"
-                );
-            }
-        });
-        tracing::info!(interval_secs = interval.as_secs(), "nss-cache sweeper started");
-    }
+    nss_client::spawn_sweeper(Arc::clone(&nss_client));
 
     let app = Arc::new(App {
         cfg: cfg.clone(),

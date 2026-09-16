@@ -9,6 +9,11 @@
 //! started with `S32P_BROWSE_ONLY=1` and an environment built from nothing, so
 //! it serves no S3, holds no credential and cannot open a file for reading.
 //!
+//! It is given the proxy's NSS lookup socket, as a data worker is: with no
+//! `/etc/passwd` or `/etc/group` of its own it could otherwise report a uid and
+//! a gid but no name for either, and that is what a person browsing needs to
+//! see. The socket is abstract, so no Landlock rule is involved.
+//!
 //! Every call reads the uid's roots (through the directory cache), and a worker
 //! staged from a different set is replaced before it is asked anything. So a
 //! withdrawn grant stops a listing at once, with no reconciler. At most
@@ -78,6 +83,9 @@ pub struct BrowseWorkers {
     allowed_roots:       Vec<String>,
     log_level:           String,
     log_format:          String,
+    /// `S32P_NSS_PROXY_SOCK`: the proxy's abstract NSS lookup socket, which
+    /// turns the uids and gids of a listing into names.
+    nss_sock_env:        String,
     directory:           Arc<dyn BrowseRootDirectory>,
     /// At most one worker per uid.
     slots:               WorkerSlots<u32, BrowseWorker>,
@@ -145,6 +153,7 @@ impl BrowseWorkers {
     pub fn new(
         workers: &WorkersConfig,
         server: &ServerConfig,
+        nss_sock_env: String,
         directory: Arc<dyn BrowseRootDirectory>,
     ) -> Option<Arc<Self>> {
         let browse = workers.browse.as_ref()?;
@@ -159,6 +168,7 @@ impl BrowseWorkers {
             allowed_roots: workers.allowed_data_path_roots.clone(),
             log_level: server.log_level.clone().unwrap_or_else(|| "info".to_string()),
             log_format: server.log_format.clone().unwrap_or_else(|| "text".to_string()),
+            nss_sock_env,
             directory,
             slots: WorkerSlots::new(),
             permits: Arc::new(Semaphore::new(browse.max_active)),
@@ -320,6 +330,9 @@ impl BrowseWorkers {
             // The worker takes control calls from this uid alone.
             ("S32P_CONTROL_PEER_UID", unsafe { libc::geteuid() }.to_string()),
             ("S32P_BROWSE_MAX_ENTRIES", self.max_entries.to_string()),
+            // Names for the uids and gids a listing reports; the proxy answers
+            // and caches them for every worker.
+            ("S32P_NSS_PROXY_SOCK", self.nss_sock_env.clone()),
             ("S32P_LOG_LEVEL", self.log_level.clone()),
             ("S32P_LOG_FORMAT", self.log_format.clone()),
             // No /etc/localtime under Landlock.
@@ -702,7 +715,8 @@ browse:
             "listen: 127.0.0.1:9000\npublic_scheme: http\nregion: us-east-1\n",
         )
         .unwrap();
-        BrowseWorkers::new(&workers, &server, Arc::new(roots)).unwrap()
+        BrowseWorkers::new(&workers, &server, "@s32p-nss-test".to_string(), Arc::new(roots))
+            .unwrap()
     }
 
     fn code(answer: Answer) -> ErrorCode {
@@ -759,6 +773,9 @@ browse:
         assert_eq!(env["S32P_BIND_UDS"], "/run/s32p/1-a/browse.sock");
         assert_eq!(env["S32P_POSIX_ROOT"], "/staged");
         assert_eq!(env["S32P_BROWSE_MAX_ENTRIES"], "200000");
+        // Without it the worker reports ids with no names: it has neither
+        // /etc/passwd nor /etc/group of its own.
+        assert_eq!(env["S32P_NSS_PROXY_SOCK"], "@s32p-nss-test");
         assert!(env.keys().all(|k| k.starts_with("S32P_")), "{env:?}");
     }
 }

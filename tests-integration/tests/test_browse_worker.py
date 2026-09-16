@@ -73,12 +73,9 @@ def _entry(answer, name: str):
 
 
 def _skip_unless_runnable() -> None:
-    try:
-        mode = int(Path("/proc/sys/kernel/io_uring_disabled").read_text().strip())
-    except (OSError, ValueError):
-        mode = 0
-    if mode != 0 and os.geteuid() != 0:
-        pytest.skip(f"kernel.io_uring_disabled = {mode}: the gateway needs io_uring")
+    # No io_uring gate here, unlike the S3 worker's tests: a browse-only
+    # gateway builds no io_uring at all (and no buffer pool), so it starts on a
+    # host where `kernel.io_uring_disabled` forbids it.
     probe = subprocess.run(
         [str(restricted_exec_binary()), "--rox", "/", "--", "true"],
         capture_output=True,
@@ -203,6 +200,10 @@ def test_list_shows_links_inside_the_root_and_nothing_about_the_others(worker):
     a = _entry(answer, "a")
     assert not a["symlink"] and a["meta"]["is_dir"]
     assert a["meta"]["uid"] == os.getuid()
+    # No proxy here, so no NSS lookup socket, and Landlock without
+    # `--allow-nss` leaves no /etc/passwd to read: the ids come back without
+    # names rather than the call failing or stalling.
+    assert "owner" not in a["meta"] and "group" not in a["meta"]
     for name in ["rel-dir", "abs-dir"]:
         e = _entry(answer, name)
         assert e["symlink"] and e["meta"]["is_dir"], e

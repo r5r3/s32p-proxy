@@ -52,6 +52,10 @@ pub mod channel;
 /// gateway's standalone fallback.
 pub mod nss_lookup;
 
+/// TTL cache of POSIX names, shared by the proxy listener and the gateway
+/// client in front of their respective lookups.
+pub mod name_cache;
+
 /// Startup-time permission check for secret-bearing config files.
 pub mod secret_file;
 

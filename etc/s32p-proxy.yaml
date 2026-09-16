@@ -142,7 +142,10 @@ workers:
   # worker with the browse roots the uid holds a grant on, each under a Landlock
   # --list rule (directories may be listed, no file read), and sets its
   # environment itself: no credential reaches it. The roots must also lie under
-  # allowed_data_path_roots. Omit the section to disable browsing.
+  # allowed_data_path_roots. A listing reports each entry's uid and gid with
+  # their user and group names beside them: the worker has no /etc/passwd or
+  # /etc/group of its own, so it asks the proxy, which caches the answers for
+  # every worker. Omit the section to disable browsing.
   # browse:
   #   exec: "{{install_bin_dir}}/s32p-gateway"
   #   # Socket directories; defaults as a uds profile's uds_run_dir does.

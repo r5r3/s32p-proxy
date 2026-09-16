@@ -1309,15 +1309,15 @@ mod tests {
     fn user(secret: &str) -> UserDoc {
         UserDoc {
             last_used_at: None,
-            access_key: "AKIATEST".to_string(),
-            secret_key: secret.to_string(),
-            username:   "alice".to_string(),
-            uid:        1000,
-            gid:        1000,
-            kind:       s32p_directory::KeyKind::LongTerm,
-            created_at: None,
-            rotated_at: None,
-            scope:      None,
+            access_key:   "AKIATEST".to_string(),
+            secret_key:   secret.to_string(),
+            username:     "alice".to_string(),
+            uid:          1000,
+            gid:          1000,
+            kind:         s32p_directory::KeyKind::LongTerm,
+            created_at:   None,
+            rotated_at:   None,
+            scope:        None,
         }
     }
 

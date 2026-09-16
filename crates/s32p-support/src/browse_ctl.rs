@@ -10,6 +10,11 @@
 //! the worker's staged set, and `path`, `/`-separated components beneath it,
 //! empty for the root itself. A component may not be `.` or `..`.
 //!
+//! An entry's `uid` and `gid` carry the user and group *names* beside them when
+//! they resolve. The worker has neither `/etc/passwd` nor `/etc/group` under
+//! Landlock, so it asks the proxy over the NSS lookup socket
+//! ([`crate::nss_proto`]), where one cache serves every worker.
+//!
 //! `s32p-admind` reaches the same two calls through the proxy's channel, which
 //! wraps each in the `uid` to act as: [`crate::channel`].
 
@@ -63,11 +68,19 @@ pub struct Entry {
     pub meta:    Option<Meta>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Meta {
     pub is_dir: bool,
     pub uid:    u32,
     pub gid:    u32,
+    /// The owner's user name, `None` when the uid resolves to no passwd entry
+    /// or nothing could be asked. The uid is the identity; the name is for
+    /// display, so a departed account's directory still lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner:  Option<String>,
+    /// The group's name, `None` on the same terms as [`Meta::owner`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group:  Option<String>,
     /// Permission bits, `st_mode & 0o7777`.
     pub mode:   u32,
     pub size:   u64,
@@ -85,12 +98,18 @@ pub struct StatRequest {
     pub path: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatResponse {
     pub dev:    u64,
     pub ino:    u64,
     pub uid:    u32,
     pub gid:    u32,
+    /// The owner's user name, on the same terms as [`Meta::owner`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner:  Option<String>,
+    /// The group's name, on the same terms as [`Meta::owner`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group:  Option<String>,
     /// Permission bits, `st_mode & 0o7777`.
     pub mode:   u32,
     pub is_dir: bool,
@@ -182,6 +201,26 @@ mod tests {
     fn an_unreachable_link_carries_no_meta_on_the_wire() {
         let e = Entry { name: "out".into(), symlink: true, meta: None };
         assert_eq!(serde_json::to_string(&e).unwrap(), r#"{"name":"out","symlink":true}"#);
+    }
+
+    #[test]
+    fn a_name_that_did_not_resolve_is_left_off_the_wire_and_reads_back_as_none() {
+        let m = Meta {
+            is_dir: true,
+            uid:    1000,
+            gid:    1000,
+            owner:  Some("alice".into()),
+            group:  None,
+            mode:   0o755,
+            size:   4096,
+            mtime:  1,
+        };
+        let wire = serde_json::to_string(&m).unwrap();
+        assert_eq!(
+            wire,
+            r#"{"is_dir":true,"uid":1000,"gid":1000,"owner":"alice","mode":493,"size":4096,"mtime":1}"#
+        );
+        assert_eq!(serde_json::from_str::<Meta>(&wire).unwrap(), m);
     }
 
     #[test]

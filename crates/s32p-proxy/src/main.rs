@@ -6,10 +6,7 @@ static GLOBAL: MiMalloc = MiMalloc;
 use std::{
     fs,
     path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -66,18 +63,6 @@ struct S3ProxyApp {
     /// Requests counted per access key, drained by `admind` over the channel
     /// and written there as `last_used_at` (`usage.rs`).
     usage:                   Arc<usage::UsageCounts>,
-    /// Pre-bound abstract NSS lookup listener. The kernel reserves the
-    /// abstract name at startup so workers can include the value in their
-    /// env at spawn time; the accept loop is started lazily from the first
-    /// `request_filter` invocation. `Mutex<Option<_>>` lets us hand the
-    /// listener over exactly once when the loop starts.
-    nss_listener_pending:    Mutex<Option<std::os::unix::net::UnixListener>>,
-    /// Live handle to the running accept loop. Held so the listener stays
-    /// alive for the proxy's lifetime; dropping it would abort the accept
-    /// task and cause every worker's lookup connections to fail.
-    nss_listener_handle:     Mutex<Option<nss_listener::NssListenerHandle>>,
-    /// One-shot guard for starting the nss-proxy accept loop.
-    nss_listener_started:    AtomicBool,
 }
 
 /// Pingora background service that terminates worker processes on graceful
@@ -133,34 +118,38 @@ impl ProxyCtx {
     }
 }
 
-impl S3ProxyApp {
-    /// Lazy-start the nss-proxy accept loop. The abstract socket has
-    /// already been bound at startup (in `run_async_main` before Pingora's
-    /// `Server::bootstrap`), so workers spawned by the WorkerManager can
-    /// already see the abstract name in the kernel; this just moves the
-    /// pre-bound listener into the tokio reactor so connections get
-    /// accepted.
-    fn ensure_nss_listener(&self) {
-        if self
-            .nss_listener_started
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
-        let Some(std_listener) = self.nss_listener_pending.lock().unwrap().take() else {
-            tracing::warn!("nss-proxy listener missing at lazy-start; lookups will fail");
+/// Pingora background service that answers workers' name lookups.
+///
+/// The abstract socket is bound at startup, before Pingora's
+/// `Server::bootstrap`, so a worker can be given the name in its environment
+/// whenever it spawns; the accept loop needs the tokio runtime, so it starts
+/// here. It is a service rather than something the first S3 request starts
+/// lazily, because a browse worker's lookups arrive over the `admind` channel
+/// and a proxy can serve those without ever seeing an S3 request.
+struct NssListenerService {
+    listener: Mutex<Option<std::os::unix::net::UnixListener>>,
+}
+
+#[async_trait]
+impl BackgroundService for NssListenerService {
+    async fn start(&self, mut shutdown: ShutdownWatch) {
+        let Some(std_listener) = self.listener.lock().unwrap().take() else {
+            tracing::warn!("nss-proxy listener missing at start; lookups will fail");
             return;
         };
-        match nss_listener::start_accept_loop(std_listener) {
+        // The handle is held for as long as this service runs: dropping it
+        // aborts the accept loop and every worker's lookups fail.
+        let _handle = match nss_listener::start_accept_loop(std_listener) {
             Ok(handle) => {
-                *self.nss_listener_handle.lock().unwrap() = Some(handle);
                 tracing::info!("nss-proxy accept loop started");
+                handle
             }
             Err(e) => {
                 tracing::error!(error = %e, "nss-proxy accept loop failed to start");
+                return;
             }
-        }
+        };
+        let _ = shutdown.changed().await;
     }
 }
 
@@ -219,7 +208,6 @@ impl ProxyHttp for S3ProxyApp {
         self.workers.start_sweeper();
         self.workers.start_reconciler();
         self.sessions.start_cleanup();
-        self.ensure_nss_listener();
 
         let start = Instant::now();
 
@@ -1198,7 +1186,12 @@ fn main() -> Result<()> {
     }
 
     let browse_directory: Arc<dyn s32p_directory::BrowseRootDirectory> = directory.clone();
-    let browse = browse_workers::BrowseWorkers::new(&cfg.workers, &cfg.server, browse_directory);
+    let browse = browse_workers::BrowseWorkers::new(
+        &cfg.workers,
+        &cfg.server,
+        nss_sock_env_value.clone(),
+        browse_directory,
+    );
     if browse.is_some() && !cfg.workers.launcher.landlock {
         tracing::warn!(
             "workers.browse without launcher.landlock: browse workers see everything their \
@@ -1255,9 +1248,6 @@ fn main() -> Result<()> {
         virtual_hosted_suffixes: cfg.server.virtual_hosted_suffixes.clone(),
         conn_limiter,
         usage: usage.clone(),
-        nss_listener_pending: Mutex::new(Some(nss_std_listener)),
-        nss_listener_handle: Mutex::new(None),
-        nss_listener_started: AtomicBool::new(false),
     };
 
     let pingora_conf = ServerConf {
@@ -1285,6 +1275,10 @@ fn main() -> Result<()> {
     }
 
     server.add_service(proxy);
+    server.add_service(background_service(
+        "nss-lookup",
+        NssListenerService { listener: Mutex::new(Some(nss_std_listener)) },
+    ));
     let channel_workers = workers.clone();
     server.add_service(background_service("worker-shutdown", WorkerShutdownService { workers }));
     if let Some((listener, socket)) = admind_channel {
