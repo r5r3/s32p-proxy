@@ -41,6 +41,13 @@ pub trait Directory: Send + Sync {
     /// The group lookup runs on tokio's blocking pool (NSS can stall), so this
     /// must be called inside a tokio runtime.
     async fn buckets_for_access_key(&self, access_key: &str) -> Result<Resolved>;
+
+    /// Forget whatever is held for `access_key`, so the next read asks the
+    /// backend again. `s32p-admind` calls this over the proxy's channel after
+    /// it has created, rotated, deleted or rescoped a key, in place of waiting
+    /// out a TTL. A backend holds nothing, so this does nothing by default;
+    /// `CachingDirectory` overrides it.
+    async fn invalidate_access_key(&self, _access_key: &str) {}
 }
 
 /// A **person's** view: every bucket a uid can see, whichever of their

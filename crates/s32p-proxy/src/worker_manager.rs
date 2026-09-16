@@ -482,6 +482,24 @@ impl WorkerManager {
             .push(RetiringWorker { handle, terminate_after_unix: deadline });
     }
 
+    /// Retire every worker running for `access_key`, whatever its profile:
+    /// each holds the credential `admind` has just changed. Returns how many.
+    ///
+    /// They drain their in-flight requests for `reconcile_grace_secs` exactly
+    /// as a reconciled worker does, and the next request spawns a fresh one
+    /// from the new credential.
+    pub async fn retire_access_key(self: &Arc<Self>, access_key: &str) -> usize {
+        let grace = self.cfg.lifecycle.reconcile_grace_secs;
+        let mut retired = 0;
+        for (key, handle) in self.slots.all_running().await {
+            if key.access_key == access_key {
+                self.retire_worker(&key, handle, grace).await;
+                retired += 1;
+            }
+        }
+        retired
+    }
+
     /// Returns Some(handle) if the worker is running and alive; otherwise None.
     ///
     /// Only a `Running` slot is inspected: a start in progress is left to

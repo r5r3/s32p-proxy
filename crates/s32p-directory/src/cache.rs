@@ -255,6 +255,22 @@ impl<D: Directory + ?Sized> Directory for CachingDirectory<D> {
         release_flight_slot(&self.buckets_inflight, access_key).await;
         result
     }
+
+    /// Drop both entries for this key, so the next read asks the backend. What
+    /// a key's mutation cannot change is left alone: the browse roots are held
+    /// per uid and follow grants, not credentials.
+    async fn invalidate_access_key(&self, access_key: &str) {
+        let user = self.users.write().await.remove(access_key).is_some();
+        let buckets = self.buckets.write().await.remove(access_key).is_some();
+        tracing::debug!(
+            target: "s32p_directory::cache",
+            access_key,
+            user,
+            buckets,
+            "invalidated on request",
+        );
+        self.inner.invalidate_access_key(access_key).await;
+    }
 }
 
 #[async_trait]
@@ -540,6 +556,45 @@ mod tests {
             mock.user_calls.load(Ordering::SeqCst),
             2,
             "post-TTL call must refetch from the backend"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalidating_a_key_drops_both_of_its_entries_and_keeps_the_others() {
+        let mock = Arc::new(
+            MockDirectory::new()
+                .with_user("k1", sample_user("k1"))
+                .with_user("k2", sample_user("k2"))
+                .with_buckets("k1", vec![sample_bucket("photos", AccessLevel::ReadWrite)]),
+        );
+        let cache = CachingDirectory::new(
+            mock.clone(),
+            CacheConfig {
+                user_ttl:     Duration::from_secs(60),
+                buckets_ttl:  Duration::from_secs(60),
+                negative_ttl: Duration::from_secs(60),
+                max_entries:  4096,
+            },
+        );
+
+        for key in ["k1", "k2"] {
+            cache.user_by_access_key(key).await.unwrap();
+        }
+        cache.buckets_for_access_key("k1").await.unwrap();
+        assert_eq!(
+            (mock.user_calls.load(Ordering::SeqCst), mock.buckets_calls.load(Ordering::SeqCst)),
+            (2, 1)
+        );
+
+        cache.invalidate_access_key("k1").await;
+
+        // k1 is read again, both maps; k2 still comes from the cache.
+        cache.user_by_access_key("k1").await.unwrap();
+        cache.buckets_for_access_key("k1").await.unwrap();
+        cache.user_by_access_key("k2").await.unwrap();
+        assert_eq!(
+            (mock.user_calls.load(Ordering::SeqCst), mock.buckets_calls.load(Ordering::SeqCst)),
+            (3, 2)
         );
     }
 

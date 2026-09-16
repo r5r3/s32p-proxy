@@ -132,6 +132,9 @@ class ProxyHarness:
     browse_enabled: bool = False
     browse_max_active: int = 200
     browse_idle_timeout_secs: int = 120
+    # The channel on its own, without browse workers: for the tests that call
+    # `invalidate` and `usage` as `admind` would.
+    channel_enabled: bool = False
 
     # Derived in __post_init__
     posix_root: Path = field(init=False)
@@ -264,6 +267,7 @@ class ProxyHarness:
                 "idle_timeout_secs": self.browse_idle_timeout_secs,
                 "max_active": self.browse_max_active,
             }
+        if self.browse_enabled or self.channel_enabled:
             cfg["admind_channel"] = {"socket": str(self.channel_socket)}
         return cfg
 

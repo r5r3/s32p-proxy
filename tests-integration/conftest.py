@@ -308,6 +308,16 @@ def _skip_without_io_uring() -> None:
 
 
 @pytest.fixture(scope="session")
+def io_uring_required() -> None:
+    """Skip when this host forbids io_uring, which every data worker needs.
+
+    For tests that build a `ProxyHarness` of their own instead of taking
+    `proxy_harness`, which probes this itself. Browse workers need none of it.
+    """
+    _skip_without_io_uring()
+
+
+@pytest.fixture(scope="session")
 def proxy_harness(tmp_path_factory, request) -> ProxyHarness:
     """Session-scoped: spawn one proxy, seed the directory, tear down at end.
 

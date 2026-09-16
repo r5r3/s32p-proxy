@@ -1,10 +1,18 @@
 //! The proxy's channel for `s32p-admind`: HTTP over a Unix socket.
 //!
-//! `admind` has verified a person's portal token and resolved their uid. It asks
-//! here for what only a process running as that person may learn, one level of
-//! a directory or the identity of a path, and the proxy answers through the
-//! uid's browse worker ([`crate::browse_workers`]). A request carries a uid,
-//! never a credential, and nothing on this socket reaches the S3 listener.
+//! Four calls ([`s32p_support::channel`]), nothing of which reaches the S3
+//! listener:
+//!
+//! - *Browsing.* `admind` has verified a person's portal token and resolved
+//!   their uid, and asks here for what only a process running as that person
+//!   may learn, one level of a directory or the identity of a path. The proxy
+//!   answers through the uid's browse worker ([`crate::browse_workers`]). The
+//!   request carries a uid, never a credential.
+//! - *Invalidation.* After `admind` has written a key, the proxy drops what it
+//!   holds for it — the cached documents, and a worker still running with the
+//!   old credential — instead of serving it until the cache's TTL runs out.
+//! - *Usage.* `admind` polls what the proxy counted per key ([`crate::usage`])
+//!   and writes it as `last_used_at`.
 //!
 //! The socket's mode, `0660` with `admind`'s group, is the whole access check:
 //! whoever can connect may ask as any uid. That grants nothing a directory
@@ -31,11 +39,18 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use pingora::{server::ShutdownWatch, services::background::BackgroundService};
-use s32p_support::browse_ctl::{self, CtlError, ErrorCode, UidListRequest, UidStatRequest};
-use serde::de::DeserializeOwned;
+use s32p_directory::Directory;
+use s32p_support::{
+    browse_ctl::{CtlError, ErrorCode},
+    channel::{self, InvalidateRequest, InvalidateResponse, UidListRequest, UidStatRequest},
+};
+use serde::{Serialize, de::DeserializeOwned};
 use tokio::net::UnixListener;
 
-use crate::{browse_workers::BrowseWorkers, config::AdmindChannelConfig};
+use crate::{
+    browse_workers::BrowseWorkers, config::AdmindChannelConfig, usage::UsageCounts,
+    worker_manager::WorkerManager,
+};
 
 /// A request is a uid, a root's name, a path and a cursor.
 const REQUEST_MAX_BYTES: usize = 64 * 1024;
@@ -123,21 +138,31 @@ fn gid_for_group(name: &str) -> Result<Option<u32>> {
     }
 }
 
+/// What the channel answers from: the browse workers when they are configured,
+/// the directory whose cache an invalidation drops, the workers that hold the
+/// credentials, and the usage counts `admind` drains.
+pub struct Channel {
+    pub browse:    Option<Arc<BrowseWorkers>>,
+    pub directory: Arc<dyn Directory>,
+    pub workers:   Arc<WorkerManager>,
+    pub usage:     Arc<UsageCounts>,
+}
+
 /// Serves the channel once the server runs, and stops the browse workers when it
 /// shuts down gracefully.
 pub struct AdmindChannelService {
     listener: Mutex<Option<std::os::unix::net::UnixListener>>,
     socket:   PathBuf,
-    browse:   Option<Arc<BrowseWorkers>>,
+    channel:  Arc<Channel>,
 }
 
 impl AdmindChannelService {
     pub fn new(
         listener: std::os::unix::net::UnixListener,
         socket: PathBuf,
-        browse: Option<Arc<BrowseWorkers>>,
+        channel: Channel,
     ) -> Self {
-        Self { listener: Mutex::new(Some(listener)), socket, browse }
+        Self { listener: Mutex::new(Some(listener)), socket, channel: Arc::new(channel) }
     }
 }
 
@@ -152,7 +177,7 @@ impl BackgroundService for AdmindChannelService {
                 return;
             }
         };
-        if let Some(browse) = &self.browse {
+        if let Some(browse) = &self.channel.browse {
             browse.start_sweeper();
         }
 
@@ -160,11 +185,11 @@ impl BackgroundService for AdmindChannelService {
             tokio::select! {
                 accepted = listener.accept() => match accepted {
                     Ok((stream, _)) => {
-                        let browse = self.browse.clone();
+                        let channel = Arc::clone(&self.channel);
                         tokio::spawn(async move {
                             let svc = service_fn(move |req| {
-                                let browse = browse.clone();
-                                async move { Ok::<_, Infallible>(handle(req, browse.as_ref()).await) }
+                                let channel = Arc::clone(&channel);
+                                async move { Ok::<_, Infallible>(handle(req, &channel).await) }
                             });
                             if let Err(e) = http1::Builder::new()
                                 .max_headers(64)
@@ -184,28 +209,72 @@ impl BackgroundService for AdmindChannelService {
             }
         }
 
-        if let Some(browse) = &self.browse {
+        if let Some(browse) = &self.channel.browse {
             browse.shutdown().await;
         }
         let _ = std::fs::remove_file(&self.socket);
     }
 }
 
-async fn handle(
-    req: Request<Incoming>,
-    browse: Option<&Arc<BrowseWorkers>>,
-) -> Response<Full<Bytes>> {
+async fn handle(req: Request<Incoming>, channel: &Channel) -> Response<Full<Bytes>> {
     let endpoint = req.uri().path().to_owned();
-    if endpoint != browse_ctl::CHANNEL_LIST_PATH && endpoint != browse_ctl::CHANNEL_STAT_PATH {
+    let known = [
+        channel::CHANNEL_LIST_PATH,
+        channel::CHANNEL_STAT_PATH,
+        channel::CHANNEL_INVALIDATE_PATH,
+        channel::CHANNEL_USAGE_PATH,
+    ];
+    if !known.contains(&endpoint.as_str()) {
         return refused(CtlError::new(ErrorCode::NotFound, format!("no endpoint {endpoint:?}")));
     }
     if req.method() != Method::POST {
-        return refused(CtlError::new(
-            ErrorCode::MethodNotAllowed,
-            "the browse endpoints take POST",
-        ));
+        return refused(CtlError::new(ErrorCode::MethodNotAllowed, "the channel takes POST"));
     }
-    let Some(browse) = browse else {
+
+    if endpoint == channel::CHANNEL_USAGE_PATH {
+        let report = channel.usage.drain();
+        tracing::debug!(
+            keys = report.keys.len(),
+            dropped = report.dropped,
+            "admind polled the usage counts"
+        );
+        return answer(StatusCode::OK, &report);
+    }
+    if endpoint == channel::CHANNEL_INVALIDATE_PATH {
+        return match body::<InvalidateRequest>(req).await {
+            Ok(request) => invalidate(channel, request).await,
+            Err(e) => refused(e),
+        };
+    }
+    browse_call(channel, &endpoint, req).await
+}
+
+/// Drop what the proxy holds for one key: its cached documents, and any worker
+/// still running with the credential `admind` has just changed.
+async fn invalidate(channel: &Channel, request: InvalidateRequest) -> Response<Full<Bytes>> {
+    let access_key = request.access_key;
+    if access_key.is_empty() {
+        return refused(CtlError::new(ErrorCode::BadRequest, "access_key must not be empty"));
+    }
+    let started = Instant::now();
+    channel.directory.invalidate_access_key(&access_key).await;
+    let workers_retired = channel.workers.retire_access_key(&access_key).await;
+    tracing::info!(
+        access_key = %access_key,
+        workers_retired,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "admind invalidated a key"
+    );
+    answer(StatusCode::OK, &InvalidateResponse { workers_retired })
+}
+
+/// One level of a directory, or the identity of a path, as the uid.
+async fn browse_call(
+    channel: &Channel,
+    endpoint: &str,
+    req: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    let Some(browse) = &channel.browse else {
         return refused(CtlError::new(
             ErrorCode::Unavailable,
             "browsing is not configured on this proxy (workers.browse)",
@@ -213,7 +282,7 @@ async fn handle(
     };
 
     let started = Instant::now();
-    let (uid, root, answer) = if endpoint == browse_ctl::CHANNEL_LIST_PATH {
+    let (uid, root, answered) = if endpoint == channel::CHANNEL_LIST_PATH {
         let (uid, req) = match body::<UidListRequest>(req).await {
             Ok(r) => r.into_parts(),
             Err(e) => return refused(e),
@@ -229,7 +298,7 @@ async fn handle(
         (uid, root, browse.stat(uid, req).await)
     };
 
-    let resp = match answer {
+    let resp = match answered {
         Ok((status, body)) => json(status, body),
         Err(e) => refused(e),
     };
@@ -254,6 +323,16 @@ async fn body<Q: DeserializeOwned>(req: Request<Incoming>) -> std::result::Resul
         .map_err(|e| CtlError::new(ErrorCode::BadRequest, format!("malformed request: {e}")))
 }
 
+fn answer<T: Serialize>(status: StatusCode, value: &T) -> Response<Full<Bytes>> {
+    match serde_json::to_vec(value) {
+        Ok(body) => json(status, Bytes::from(body)),
+        Err(e) => {
+            tracing::error!(error = %e, "admind channel: answer not serializable");
+            json(StatusCode::INTERNAL_SERVER_ERROR, Bytes::new())
+        }
+    }
+}
+
 fn json(status: StatusCode, body: Bytes) -> Response<Full<Bytes>> {
     let mut resp = Response::new(Full::new(body));
     *resp.status_mut() = status;
@@ -270,7 +349,80 @@ fn refused(e: CtlError) -> Response<Full<Bytes>> {
 mod tests {
     use std::os::unix::fs::MetadataExt;
 
+    use s32p_directory::{Resolved, UserDoc};
+
     use super::*;
+
+    /// A directory that holds nothing and records what it was asked to forget.
+    #[derive(Default)]
+    struct Invalidated(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl Directory for Invalidated {
+        async fn user_by_access_key(&self, _access_key: &str) -> Result<Option<UserDoc>> {
+            Ok(None)
+        }
+
+        async fn buckets_for_access_key(&self, _access_key: &str) -> Result<Resolved> {
+            Ok(Resolved { views: vec![], shadowed: vec![] })
+        }
+
+        async fn invalidate_access_key(&self, access_key: &str) {
+            self.0.lock().unwrap().push(access_key.to_string());
+        }
+    }
+
+    fn channel_for(directory: Arc<dyn Directory>) -> Channel {
+        let workers: crate::config::WorkersConfig = serde_yaml::from_str(
+            "posix_root: /tmp/s32p-channel-unused\nlauncher:\n  path: /nonexistent/restricted-exec\n  pass_user_flag_if_root: false\nlifecycle:\n  idle_timeout_secs: 600\n  sweep_interval_secs: 10\nprofiles: {}\n",
+        )
+        .unwrap();
+        let server: crate::config::ServerConfig = serde_yaml::from_str(
+            "listen: 127.0.0.1:9000\npublic_scheme: http\nregion: us-east-1\n",
+        )
+        .unwrap();
+        Channel {
+            browse: None,
+            workers: WorkerManager::new(workers, server, String::new(), Arc::clone(&directory)),
+            directory,
+            usage: Arc::new(UsageCounts::new()),
+        }
+    }
+
+    async fn answered<T: DeserializeOwned>(resp: Response<Full<Bytes>>) -> (StatusCode, T) {
+        let status = resp.status();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&body).expect("a JSON answer"))
+    }
+
+    #[tokio::test]
+    async fn invalidating_a_key_drops_it_from_the_cache_and_reports_what_it_stopped() {
+        let directory = Arc::new(Invalidated::default());
+        let channel = channel_for(directory.clone());
+
+        let request = InvalidateRequest { access_key: "AKIA1".to_string() };
+        let (status, answer): (_, InvalidateResponse) =
+            answered(invalidate(&channel, request).await).await;
+        assert_eq!((status, answer.workers_retired), (StatusCode::OK, 0));
+        assert_eq!(directory.0.lock().unwrap().as_slice(), ["AKIA1"]);
+
+        let empty = InvalidateRequest { access_key: String::new() };
+        let (status, error): (_, CtlError) = answered(invalidate(&channel, empty).await).await;
+        assert_eq!((status, error.code), (StatusCode::BAD_REQUEST, ErrorCode::BadRequest));
+        assert_eq!(directory.0.lock().unwrap().len(), 1, "an empty key drops nothing");
+    }
+
+    #[tokio::test]
+    async fn the_usage_counts_are_drained_by_the_poll() {
+        let channel = channel_for(Arc::new(Invalidated::default()));
+        channel.usage.record("AKIA1");
+        channel.usage.record("AKIA1");
+
+        let first = channel.usage.drain();
+        assert_eq!(first.keys.len(), 1);
+        assert_eq!((first.keys[0].access_key.as_str(), first.keys[0].requests), ("AKIA1", 2));
+        assert!(channel.usage.drain().keys.is_empty());
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir =

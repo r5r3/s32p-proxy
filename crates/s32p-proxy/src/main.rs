@@ -34,6 +34,7 @@ mod conn_limit;
 mod nss_listener;
 mod responses;
 mod session;
+mod usage;
 mod worker_manager;
 mod worker_slots;
 
@@ -62,6 +63,9 @@ struct S3ProxyApp {
     /// keep-alive setting is load-bearing — Pingora's default is to never
     /// time out an idle keep-alive connection.
     conn_limiter:            Arc<conn_limit::ConnectionLimiter>,
+    /// Requests counted per access key, drained by `admind` over the channel
+    /// and written there as `last_used_at` (`usage.rs`).
+    usage:                   Arc<usage::UsageCounts>,
     /// Pre-bound abstract NSS lookup listener. The kernel reserves the
     /// abstract name at startup so workers can include the value in their
     /// env at spawn time; the accept loop is started lazily from the first
@@ -880,6 +884,15 @@ impl ProxyHttp for S3ProxyApp {
         }
 
         let status = session.response_written().map(|r| r.status.as_u16()).unwrap_or(0);
+
+        // Usage for `admind`'s `last_used_at`: this request was served by a
+        // worker of that key, and neither the proxy nor the worker refused its
+        // credential. A key whose count stays empty is one nothing uses.
+        if let Some(worker) = &ctx.worker {
+            if !matches!(status, 401 | 403) {
+                self.usage.record(worker.key.access_key.as_str());
+            }
+        }
         let client = session
             .client_addr()
             .map(|a| a.to_string())
@@ -1230,6 +1243,9 @@ fn main() -> Result<()> {
         "connection limiter initialized"
     );
 
+    let usage = Arc::new(usage::UsageCounts::new());
+    let channel_directory: Arc<dyn Directory> = directory.clone();
+
     let app = S3ProxyApp {
         directory,
         workers: workers.clone(),
@@ -1238,6 +1254,7 @@ fn main() -> Result<()> {
         routing: cfg.routing.clone(),
         virtual_hosted_suffixes: cfg.server.virtual_hosted_suffixes.clone(),
         conn_limiter,
+        usage: usage.clone(),
         nss_listener_pending: Mutex::new(Some(nss_std_listener)),
         nss_listener_handle: Mutex::new(None),
         nss_listener_started: AtomicBool::new(false),
@@ -1268,11 +1285,21 @@ fn main() -> Result<()> {
     }
 
     server.add_service(proxy);
+    let channel_workers = workers.clone();
     server.add_service(background_service("worker-shutdown", WorkerShutdownService { workers }));
     if let Some((listener, socket)) = admind_channel {
         server.add_service(background_service(
             "admind-channel",
-            admind_channel::AdmindChannelService::new(listener, socket, browse),
+            admind_channel::AdmindChannelService::new(
+                listener,
+                socket,
+                admind_channel::Channel {
+                    browse,
+                    directory: channel_directory,
+                    workers: channel_workers,
+                    usage,
+                },
+            ),
         ));
     }
     server.run_forever();

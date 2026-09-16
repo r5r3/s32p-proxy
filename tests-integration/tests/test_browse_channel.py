@@ -16,6 +16,8 @@ Covered:
 * at `max_active` another uid is refused until a worker idles out;
 * a call hung up while the uid's worker starts leaves that worker to the next
   call;
+* the channel's other two calls, invalidation and the usage counts, answer here
+  too (what they do to a data worker is `test_channel_invalidate_usage.py`);
 * on OpenBao, where grants change while the proxy runs, a new grant is
   browsable and a withdrawn one refused within the cache TTL, the running
   worker being replaced.
@@ -221,6 +223,21 @@ def test_malformed_calls_are_refused(browsing):
     assert (status, answer["code"]) == (400, "bad_request")
     status, answer = _call(sock, "POST", "/v1/browse/stat", raw=b"{not json")
     assert (status, answer["code"]) == (400, "bad_request")
+
+
+def test_the_channel_also_answers_invalidation_and_usage(browsing):
+    """Both reach the proxy over the same socket. Browsing is not S3 traffic,
+    so it is not counted, and no data worker runs here to be retired."""
+    h, _ = browsing
+    assert _list(h.channel_socket, ME, "data")[0] == 200
+
+    status, report = _call(h.channel_socket, "POST", "/v1/usage")
+    assert (status, report) == (200, {"keys": [], "dropped": 0}), report
+
+    status, answer = _call(
+        h.channel_socket, "POST", "/v1/invalidate", {"access_key": "NOSUCHKEY"}
+    )
+    assert (status, answer) == (200, {"workers_retired": 0}), answer
 
 
 def test_the_channel_socket_is_group_only(browsing):

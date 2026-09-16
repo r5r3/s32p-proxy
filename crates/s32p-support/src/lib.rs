@@ -46,6 +46,7 @@ pub mod nss_proto;
 
 /// Wire types of a browse worker's control API (`/_ctl/list`, `/_ctl/stat`).
 pub mod browse_ctl;
+pub mod channel;
 
 /// Blocking `getpwuid_r` wrapper, shared by the proxy listener and the
 /// gateway's standalone fallback.
