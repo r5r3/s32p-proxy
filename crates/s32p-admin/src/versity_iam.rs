@@ -165,6 +165,7 @@ pub fn versity_iam_to_user_docs(
         };
 
         imported.push(UserDoc {
+            last_used_at: None,
             access_key: access_key.clone(),
             secret_key: secret.to_string(),
             username,

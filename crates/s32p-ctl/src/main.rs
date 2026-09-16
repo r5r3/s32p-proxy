@@ -764,6 +764,7 @@ fn resolve_user_add(args: UserAddArgs) -> Result<(UserDoc, Option<String>)> {
 
     let kind = if args.service { KeyKind::Service } else { KeyKind::LongTerm };
     let user = UserDoc {
+        last_used_at: None,
         access_key,
         secret_key,
         username,
@@ -3020,6 +3021,7 @@ mod tests {
 
     fn doc() -> UserDoc {
         UserDoc {
+            last_used_at: None,
             access_key: "alice".into(),
             secret_key: "s3cr3t".into(),
             username:   "alice".into(),

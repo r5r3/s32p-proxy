@@ -15,27 +15,32 @@ use serde::{Deserialize, Serialize};
 /// its secret: the type has no field for one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyView {
-    pub access_key:            String,
+    pub access_key:              String,
     /// When the key was created, in seconds since the Unix epoch. Absent for a
     /// key created before the date was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created_at_epoch_secs: Option<i64>,
+    pub created_at_epoch_secs:   Option<i64>,
     /// When its secret last changed. Absent if it has not since it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rotated_at_epoch_secs: Option<i64>,
+    pub rotated_at_epoch_secs:   Option<i64>,
+    /// When a request last used it. Absent while nothing has, and up to an hour
+    /// behind: the proxy counts usage and `admind` writes it at most hourly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at_epoch_secs: Option<i64>,
     /// The ids of the buckets this key is confined to (companion §10.1). Absent,
     /// every bucket its person can see.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope:                 Option<Vec<String>>,
+    pub scope:                   Option<Vec<String>>,
 }
 
 impl From<&UserDoc> for KeyView {
     fn from(key: &UserDoc) -> Self {
         Self {
-            access_key:            key.access_key.clone(),
-            created_at_epoch_secs: key.created_at,
-            rotated_at_epoch_secs: key.rotated_at,
-            scope:                 key.scope.clone(),
+            access_key:              key.access_key.clone(),
+            created_at_epoch_secs:   key.created_at,
+            rotated_at_epoch_secs:   key.rotated_at,
+            last_used_at_epoch_secs: key.last_used_at,
+            scope:                   key.scope.clone(),
         }
     }
 }
@@ -142,15 +147,16 @@ mod tests {
 
     fn key() -> UserDoc {
         UserDoc {
-            access_key: "alice-ci".into(),
-            secret_key: "the-secret".into(),
-            username:   "alice".into(),
-            uid:        4242,
-            gid:        4242,
-            kind:       KeyKind::LongTerm,
-            created_at: Some(1_700_000_000),
-            rotated_at: None,
-            scope:      None,
+            last_used_at: None,
+            access_key:   "alice-ci".into(),
+            secret_key:   "the-secret".into(),
+            username:     "alice".into(),
+            uid:          4242,
+            gid:          4242,
+            kind:         KeyKind::LongTerm,
+            created_at:   Some(1_700_000_000),
+            rotated_at:   None,
+            scope:        None,
         }
     }
 

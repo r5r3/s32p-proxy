@@ -15,6 +15,7 @@ mod keys;
 mod ldap;
 mod login;
 mod provider;
+mod proxy_channel;
 mod ratelimit;
 mod server;
 mod source_filter;
@@ -156,12 +157,39 @@ fn main() -> Result<()> {
                 never_login: Arc::from(cfg.auth.never_login.clone()),
                 accounts: login::account_of,
             });
+            let poller_keys: Arc<dyn keys::KeyStore> = key_store.clone();
             let credentials = credentials::CredentialState::new(
                 key_store,
                 directory.clone(),
                 login.clone(),
                 cfg.credentials.max_keys_per_user,
             );
+            // The proxy, told about every credential change, and polled for what
+            // its keys served (companion §6.4, §10.5).
+            let credentials = match &cfg.proxy_channel {
+                Some(channel) => {
+                    let proxy = Arc::new(proxy_channel::ProxyChannel::new(&channel.socket));
+                    proxy_channel::spawn_usage_poller(
+                        Arc::clone(&proxy),
+                        poller_keys,
+                        std::time::Duration::from_secs(channel.usage_poll_interval_secs),
+                    );
+                    tracing::info!(
+                        socket = %channel.socket.display(),
+                        usage_poll_interval_secs = channel.usage_poll_interval_secs,
+                        "the proxy's channel is configured: credential changes are sent to it, \
+                         and its usage counts polled"
+                    );
+                    credentials.with_channel(proxy)
+                }
+                None => {
+                    tracing::warn!(
+                        "proxy_channel is not configured: a credential change reaches the proxy \
+                         only when its cache expires, and no last_used_at is written"
+                    );
+                    credentials
+                }
+            };
             let app = server::router(
                 auth_state,
                 api::ApiState::new(directory),

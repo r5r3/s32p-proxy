@@ -498,6 +498,7 @@ mod tests {
 
     fn sample_user(access_key: &str) -> UserDoc {
         UserDoc {
+            last_used_at: None,
             access_key: access_key.to_string(),
             secret_key: "secret".to_string(),
             username:   "alice".to_string(),

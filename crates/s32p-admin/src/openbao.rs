@@ -1820,6 +1820,7 @@ mod tests {
 
     fn key(access_key: &str, uid: u32) -> UserDoc {
         UserDoc {
+            last_used_at: None,
             access_key: access_key.into(),
             secret_key: "s".into(),
             username: "someone".into(),

@@ -409,6 +409,7 @@ mod tests {
 
     fn key(access_key: &str, scope: Option<&[&str]>) -> KeyView {
         KeyView {
+            last_used_at_epoch_secs: None,
             access_key:            access_key.into(),
             // 1971-01-01 12:00 UTC.
             created_at_epoch_secs: Some(365 * 86_400 + 12 * 3600),

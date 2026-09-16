@@ -58,6 +58,32 @@ pub struct AdmindConfig {
     /// People's long-term keys (companion §10.1, §10.6).
     #[serde(default)]
     pub credentials: CredentialsConfig,
+
+    /// The proxy's channel (companion §8.4; `crate::proxy_channel`). Absent: a
+    /// credential change reaches the proxy only when its cache expires, and no
+    /// `last_used_at` is written. Both are announced at startup.
+    #[serde(default)]
+    pub proxy_channel: Option<ProxyChannelConfig>,
+}
+
+/// Where the proxy listens for `admind`, and how often its usage counts are
+/// drained.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyChannelConfig {
+    /// The proxy's `admind_channel.socket`. `admind` must be able to connect to
+    /// it: it is `0660` with the group that config names.
+    pub socket: PathBuf,
+
+    /// How often the counts are drained. They feed `last_used_at`, which is
+    /// written at most hourly, so this governs how much a proxy restart loses,
+    /// not how fresh the field is.
+    #[serde(default = "default_usage_poll_interval_secs")]
+    pub usage_poll_interval_secs: u64,
+}
+
+fn default_usage_poll_interval_secs() -> u64 {
+    300
 }
 
 /// The ceiling on `credentials.max_keys_per_user`.
@@ -426,6 +452,14 @@ impl AdmindConfig {
         }
         if self.openbao.prefix.trim().is_empty() {
             bail!("openbao.prefix must not be empty");
+        }
+        if let Some(channel) = &self.proxy_channel {
+            if !channel.socket.is_absolute() {
+                bail!("proxy_channel.socket must be an absolute path (got {:?})", channel.socket);
+            }
+            if channel.usage_poll_interval_secs == 0 {
+                bail!("proxy_channel.usage_poll_interval_secs must be at least 1");
+            }
         }
 
         let tokens = &self.auth.portal_tokens;

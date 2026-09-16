@@ -9,24 +9,30 @@ use crate::directory::resolve::NameSource;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UserDoc {
-    pub access_key: String,
-    pub secret_key: String,
-    pub username:   String,
-    pub uid:        u32,
-    pub gid:        u32,
+    pub access_key:   String,
+    pub secret_key:   String,
+    pub username:     String,
+    pub uid:          u32,
+    pub gid:          u32,
     /// A person's key, or a service's credential (companion §10.1). Every
     /// document written before the field is a person's key; the field is
     /// written only for a service, so those documents stay exactly as they were.
     #[serde(default, skip_serializing_if = "KeyKind::is_long_term")]
-    pub kind:       KeyKind,
+    pub kind:         KeyKind,
     /// Unix seconds at which the key was first stored. `None` on documents
     /// written before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created_at: Option<i64>,
+    pub created_at:   Option<i64>,
     /// Unix seconds at which the secret last changed. `None` if it has not
     /// changed since the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rotated_at: Option<i64>,
+    pub rotated_at:   Option<i64>,
+    /// Unix seconds at which a request last used this key. The proxy counts
+    /// usage and `s32p-admind` writes it from the counts it polls, at most once
+    /// per key per hour, so it is approximate by design and lags by up to that
+    /// hour. `None` on a key nothing has used since the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<i64>,
     /// The ids of the buckets this key is confined to (companion §10.1): its
     /// person's view, narrowed to these after resolution (`Resolved::scoped`).
     /// `None`, every bucket the person can see. A scope cannot widen a key: an
@@ -35,7 +41,7 @@ pub struct UserDoc {
     /// **A proxy older than this field ignores it**: upgrade proxies before a
     /// scope is written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope:      Option<Vec<String>>,
+    pub scope:        Option<Vec<String>>,
 }
 
 impl UserDoc {

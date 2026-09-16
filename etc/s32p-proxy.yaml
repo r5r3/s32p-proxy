@@ -151,9 +151,13 @@ workers:
   #   max_active: 200          # one more uid is refused until a worker idles out
   #   max_entries: 200000      # a larger directory is refused, not listed
 
-# The socket s32p-admind asks the proxy over (HTTP): list and stat as a uid.
-# Created with mode 0660; its group must hold admind's account and nothing
-# else, because a member may browse as any uid. Omit to disable.
+# The socket s32p-admind asks the proxy over (HTTP): list and stat as a uid,
+# invalidate one access key (after it has written a credential, so the change
+# does not wait out auth.cache.user_ttl_secs) and drain the per-key usage counts
+# it writes as last_used_at. Created with mode 0660; its group must hold
+# admind's account and nothing else, because a member may browse as any uid.
+# The same path goes in admind's own config as proxy_channel.socket.
+# Omit to disable.
 # admind_channel:
 #   socket: "/run/s32p/admind.sock"
 #   group: "s32p-admind"

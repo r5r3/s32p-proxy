@@ -16,8 +16,12 @@ tracing-subscriber = { workspace = true }
 time = { workspace = true }
 
 axum = { workspace = true }
+bytes = { workspace = true }
 http = { workspace = true }
-hyper = { workspace = true }
+http-body-util = { workspace = true }
+# `client`: the proxy's channel is HTTP over its Unix socket
+# (`crate::proxy_channel`).
+hyper = { workspace = true, features = ["client", "server", "http1"] }
 hyper-util = { workspace = true }
 ipnet = { workspace = true }
 rustls = { workspace = true }

@@ -81,6 +81,7 @@ use crate::{
     keys::KeyStore,
     login::{self, LoginState},
     provider::Person,
+    proxy_channel::Invalidate,
     ratelimit::{Place, SourceKey, TooManyWaiting},
     server::PeerAddr,
 };
@@ -98,6 +99,10 @@ pub struct CredentialState {
     /// A passwd entry by name — for whether a key name is another account's, and
     /// a new key's gid. [`ids_for_username`], unless a test stands in for NSS.
     pub passwd:   fn(&str) -> anyhow::Result<Option<PosixIds>>,
+    /// The proxy, told about every key this service writes
+    /// ([`crate::proxy_channel`]). `None` when no channel is configured, and
+    /// then a change reaches the proxy when its cache expires.
+    pub channel:  Option<Arc<dyn Invalidate>>,
     /// Held from counting a person's keys to storing a new one, so the limit is
     /// exact for this process. Two creations at once are rare; one waiting for
     /// the other costs nothing.
@@ -111,7 +116,29 @@ impl CredentialState {
         login: Option<LoginState>,
         max_keys: u32,
     ) -> Self {
-        Self { keys, people, login, max_keys, passwd: ids_for_username, creating: Arc::default() }
+        Self {
+            keys,
+            people,
+            login,
+            max_keys,
+            passwd: ids_for_username,
+            creating: Arc::default(),
+            channel: None,
+        }
+    }
+
+    /// Tell `channel` about every key these routes write.
+    pub fn with_channel(mut self, channel: Arc<dyn Invalidate>) -> Self {
+        self.channel = Some(channel);
+        self
+    }
+
+    /// The proxy holds a key it must now forget. Best effort: the write has
+    /// happened, and the proxy's cache TTL bounds how long the old one lives.
+    async fn forget(&self, access_key: &str) {
+        if let Some(channel) = &self.channel {
+            channel.invalidate(access_key).await;
+        }
     }
 }
 
@@ -216,6 +243,7 @@ async fn create(
         kind: KeyKind::LongTerm,
         created_at: Some(now_unix()),
         rotated_at: None,
+        last_used_at: None,
         // A new key sees everything its person sees until its owner narrows it.
         scope: None,
     };
@@ -224,6 +252,8 @@ async fn create(
         Ok(false) => return event.refuse(ErrorCode::KeyNameTaken, "a key by that name exists"),
         Err(e) => return failed(&event, "storing the key failed", &e),
     }
+    // A probe for this name may have left a negative entry in the proxy's cache.
+    state.forget(&key.access_key).await;
     event.succeed(StatusCode::CREATED);
     issued(StatusCode::CREATED, &key)
 }
@@ -256,6 +286,7 @@ async fn rotate(
         }
         Err(e) => return failed(&event, "storing the rotated key failed", &e),
     }
+    state.forget(&rotated.access_key).await;
     event.succeed(StatusCode::OK);
     issued(StatusCode::OK, &rotated)
 }
@@ -279,6 +310,7 @@ async fn remove(
     if let Err(e) = state.keys.delete(&key.access_key).await {
         return failed(&event, "deleting the key failed", &e);
     }
+    state.forget(&key.access_key).await;
     event.succeed(StatusCode::NO_CONTENT);
     StatusCode::NO_CONTENT.into_response()
 }
@@ -338,6 +370,7 @@ async fn set_scope(
         }
         Err(e) => return failed(&event, "storing the scope failed", &e),
     }
+    state.forget(&scoped.access_key).await;
     event.succeed(StatusCode::OK);
     no_store(Json(KeyView::from(&scoped)).into_response())
 }
@@ -609,6 +642,7 @@ mod tests {
 
     fn key(access_key: &str, uid: u32, username: &str, kind: KeyKind) -> UserDoc {
         UserDoc {
+            last_used_at: None,
             access_key: access_key.into(),
             secret_key: format!("{access_key}-old-secret"),
             username: username.into(),
@@ -631,9 +665,27 @@ mod tests {
     }
 
     struct Service {
-        router: Router,
-        tokens: Arc<PortalTokens>,
-        limits: Arc<RateLimits>,
+        router:      Router,
+        tokens:      Arc<PortalTokens>,
+        limits:      Arc<RateLimits>,
+        /// The keys the routes told the proxy to forget, in order.
+        invalidated: Arc<Recorder>,
+    }
+
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl Invalidate for Recorder {
+        async fn invalidate(&self, access_key: &str) {
+            self.0.lock().unwrap().push(access_key.to_string());
+        }
+    }
+
+    impl Recorder {
+        fn seen(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
     }
 
     fn service_with(keys: Arc<Memory>, max_keys: u32, with_login: bool) -> Service {
@@ -666,6 +718,7 @@ mod tests {
             never_login:    Arc::from(Vec::new()),
             accounts:       crate::login::account_of,
         });
+        let invalidated = Arc::new(Recorder::default());
         let credentials = CredentialState {
             keys,
             people: Arc::new(Sees),
@@ -673,12 +726,13 @@ mod tests {
             max_keys,
             passwd,
             creating: Arc::default(),
+            channel: Some(invalidated.clone()),
         };
         let names = ServerNames::new(&["admind.example".to_string()]).unwrap();
         let rate_limits = auth.limits.clone();
         let router =
             crate::server::router(auth, ApiState::new(dir), login, names, Some(credentials));
-        Service { router, tokens, limits: rate_limits }
+        Service { router, tokens, limits: rate_limits, invalidated }
     }
 
     fn service(keys: Arc<Memory>) -> Service {
@@ -924,6 +978,44 @@ mod tests {
         assert_eq!((stored.username.as_str(), stored.uid, stored.gid), ("alice", ALICE, 4200));
         assert_eq!((stored.kind, stored.rotated_at), (KeyKind::LongTerm, None));
         assert!(stored.created_at.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_credential_change_tells_the_proxy_to_forget_the_key() {
+        let keys = Memory::with(&[]);
+        let service = service(keys.clone());
+
+        let create = signed("POST", paths::CREDENTIALS, &password(PASSWORD), &token(&service));
+        assert_eq!(call(&service, create).await.0, StatusCode::CREATED);
+        let rotate = signed("POST", &rotate_path("alice"), &password(PASSWORD), &token(&service));
+        assert_eq!(call(&service, rotate).await.0, StatusCode::OK);
+        let scope = signed(
+            "PUT",
+            &paths::credential_scope("alice"),
+            &scope_body(Some(&["b-1"])),
+            &token(&service),
+        );
+        assert_eq!(call(&service, scope).await.0, StatusCode::OK);
+        let delete =
+            signed("DELETE", &paths::credential("alice"), &password(PASSWORD), &token(&service));
+        assert_eq!(call(&service, delete).await.0, StatusCode::NO_CONTENT);
+
+        assert_eq!(service.invalidated.seen(), ["alice"; 4]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_change_tells_the_proxy_nothing() {
+        let keys = Memory::with(&[]);
+        let service = service(keys.clone());
+
+        // Wrong password, an unknown key, and a scope naming a bucket the
+        // caller cannot see: nothing was written, so nothing is forgotten.
+        let wrong = signed("POST", paths::CREDENTIALS, &password("nope"), &token(&service));
+        assert_ne!(call(&service, wrong).await.0, StatusCode::CREATED);
+        let missing =
+            signed("POST", &rotate_path("nosuchkey"), &password(PASSWORD), &token(&service));
+        assert_ne!(call(&service, missing).await.0, StatusCode::OK);
+        assert!(service.invalidated.seen().is_empty(), "{:?}", service.invalidated.seen());
     }
 
     #[tokio::test(start_paused = true)]
