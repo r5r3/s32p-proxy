@@ -49,7 +49,7 @@ use hyper_util::rt::TokioIo;
 use s32p_directory::{BrowseGrant, BrowseRootDirectory, BrowseRootView, posix_users};
 use s32p_support::{
     browse_ctl::{self, CtlError, ErrorCode, ListRequest, StatRequest},
-    channel::StatPurpose,
+    channel::{StatPurpose, UidStatResponse},
 };
 use serde::Serialize;
 use tempfile::TempDir;
@@ -192,31 +192,41 @@ impl BrowseWorkers {
     /// `/_ctl/list` as `uid`. Any grant on the root allows it: both kinds
     /// include browsing.
     pub async fn list(self: &Arc<Self>, uid: u32, req: ListRequest) -> Answer {
-        let root = req.root.clone();
-        self.call(uid, &root, BrowseGrant::Browse, browse_ctl::LIST_PATH, &req).await
+        let (roots, _) = self.roots_for(uid, &req.root, BrowseGrant::Browse).await?;
+        self.ask(uid, &roots, browse_ctl::LIST_PATH, &req).await
     }
 
     /// `/_ctl/stat` as `uid`, for the reason `purpose` gives — which decides the
     /// grant the root must carry ([`required_grant`]).
+    ///
+    /// The answer is the worker's, plus the absolute path it was taken on
+    /// ([`UidStatResponse`]). Only this side can name that path: the worker is
+    /// staged with a link per root and sees the root by its name, and the
+    /// person's own process must not be the one that says where a registration
+    /// points.
     pub async fn stat(
         self: &Arc<Self>,
         uid: u32,
         purpose: StatPurpose,
         req: StatRequest,
     ) -> Answer {
-        let root = req.root.clone();
-        self.call(uid, &root, required_grant(purpose), browse_ctl::STAT_PATH, &req)
-            .await
+        let (roots, held) = self.roots_for(uid, &req.root, required_grant(purpose)).await?;
+        let (status, body) = self.ask(uid, &roots, browse_ctl::STAT_PATH, &req).await?;
+        if !status.is_success() {
+            return Ok((status, body));
+        }
+        named(&held, &req.path, &body).map(|body| (status, body))
     }
 
-    async fn call<T: Serialize>(
+    /// The uid's usable roots and the one `root` names, with its grant checked
+    /// against what the call needs. Everything a call refuses before a worker
+    /// is involved at all.
+    async fn roots_for(
         self: &Arc<Self>,
         uid: u32,
         root: &str,
         required: BrowseGrant,
-        path: &str,
-        body: &T,
-    ) -> Answer {
+    ) -> std::result::Result<(Vec<BrowseRootView>, BrowseRootView), CtlError> {
         if uid == 0 {
             return Err(CtlError::new(ErrorCode::Forbidden, "browsing as uid 0 is refused"));
         }
@@ -268,8 +278,21 @@ impl BrowseWorkers {
             }
             Some(_) => {}
         }
+        // Cloned rather than borrowed: `roots` is moved into the staging of a
+        // worker below, and the caller needs the root it named afterwards.
+        let held = roots.iter().find(|r| r.name == root).expect("just matched").clone();
+        Ok((roots, held))
+    }
 
-        let worker = self.ensure_running(uid, &roots).await?;
+    /// Have the uid's worker answer one call, starting or replacing it first.
+    async fn ask<T: Serialize>(
+        self: &Arc<Self>,
+        uid: u32,
+        roots: &[BrowseRootView],
+        path: &str,
+        body: &T,
+    ) -> Answer {
+        let worker = self.ensure_running(uid, roots).await?;
         worker.touch();
         let answer = call_worker(&worker, path, body).await;
         worker.touch();
@@ -472,6 +495,48 @@ fn usable_roots(uid: u32, roots: Vec<BrowseRootView>, allowed: &[String]) -> Vec
         }
     }
     usable
+}
+
+/// The worker's stat answer, with the absolute path it was taken on.
+///
+/// Parsing and re-emitting it is the one place the proxy is not a pass-through
+/// for a browse call. It buys the property `data_path` documents: the path a
+/// registration stores is composed here, from the root's resolved path and a
+/// relative path the worker has just resolved without following a link.
+fn named(root: &BrowseRootView, rel: &str, body: &Bytes) -> std::result::Result<Bytes, CtlError> {
+    let unreadable = |what: &str, e: &dyn std::fmt::Display| {
+        tracing::warn!(root = %root.name, rel, error = %e, "browse: {what}");
+        CtlError::new(ErrorCode::Internal, "the browse worker's stat answer could not be passed on")
+    };
+    let stat: browse_ctl::StatResponse = serde_json::from_slice(body)
+        .map_err(|e| unreadable("a stat answer could not be read", &e))?;
+    let Some(data_path) = data_path(&root.path, rel) else {
+        // The worker refuses `.` and `..` itself, so this is unreachable. If it
+        // ever is reached, a path this proxy cannot name is not one a
+        // registration may be given.
+        tracing::warn!(root = %root.name, rel, "browse: a stat'ed path this proxy will not name");
+        return Err(CtlError::new(ErrorCode::Internal, "the path could not be named"));
+    };
+    serde_json::to_vec(&UidStatResponse { data_path, stat })
+        .map(Bytes::from)
+        .map_err(|e| unreadable("a stat answer could not be written", &e))
+}
+
+/// `rel` beneath `root_path`, absolute — or `None` when `rel` holds a component
+/// this proxy will not put in a path it hands out.
+fn data_path(root_path: &str, rel: &str) -> Option<String> {
+    let mut out = root_path.trim_end_matches('/').to_string();
+    for part in rel.split('/') {
+        match part {
+            "" => continue,
+            "." | ".." => return None,
+            name => {
+                out.push('/');
+                out.push_str(name);
+            }
+        }
+    }
+    Some(out)
 }
 
 /// The grant a stat's purpose requires on the root.
@@ -856,6 +921,44 @@ browse:
         assert_eq!(
             code(w.stat(1000, StatPurpose::Register, stat("theirs")).await),
             ErrorCode::NoSuchRoot
+        );
+    }
+
+    #[test]
+    fn a_stat_answer_is_named_by_the_roots_resolved_path() {
+        // What `usable_roots` leaves behind: the root's path, resolved.
+        let root = registerable(root("scratch", "/mnt/lustre/scratch/"));
+        let body = Bytes::from(
+            r#"{"dev":1,"ino":2,"uid":1000,"gid":1000,"owner":"alice","mode":493,"is_dir":true}"#,
+        );
+
+        let answer: UidStatResponse =
+            serde_json::from_slice(&named(&root, "alice/runs", &body).unwrap()).unwrap();
+        assert_eq!(answer.data_path, "/mnt/lustre/scratch/alice/runs");
+        // The worker's own fields are passed on untouched.
+        assert_eq!((answer.stat.ino, answer.stat.uid, answer.stat.is_dir), (2, 1000, true));
+        assert_eq!(answer.stat.owner.as_deref(), Some("alice"));
+
+        // The root itself, and the spellings a client may send.
+        for (rel, want) in [
+            ("", "/mnt/lustre/scratch"),
+            ("/", "/mnt/lustre/scratch"),
+            ("a//b/", "/mnt/lustre/scratch/a/b"),
+        ] {
+            let answer: UidStatResponse =
+                serde_json::from_slice(&named(&root, rel, &body).unwrap()).unwrap();
+            assert_eq!(answer.data_path, want, "{rel:?}");
+        }
+
+        // A path that computes where it goes is not one to hand out, even
+        // though the worker refuses it first.
+        assert_eq!(data_path("/mnt/data", "a/../b"), None);
+        assert_eq!(data_path("/mnt/data", "."), None);
+        // And an answer that is not a stat is this proxy's problem, not a
+        // caller's.
+        assert_eq!(
+            named(&root, "a", &Bytes::from_static(b"{}")).unwrap_err().code,
+            ErrorCode::Internal
         );
     }
 

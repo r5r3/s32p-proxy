@@ -21,7 +21,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 pub use crate::browse_ctl::{CtlError, ErrorCode};
-use crate::browse_ctl::{ListRequest, StatRequest};
+use crate::browse_ctl::{ListRequest, StatRequest, StatResponse};
 
 /// How long the proxy may spend starting a uid's browse worker before it asks
 /// it anything.
@@ -128,6 +128,36 @@ impl UidStatRequest {
     }
 }
 
+/// A [`StatResponse`] on the channel, with the absolute path it was taken on.
+///
+/// The path is the **proxy's** to compose, not the worker's: it is what a
+/// registration stores (companion §7.2), and a worker runs as the person, so a
+/// path it claimed would be a path the person chose. The proxy has both halves
+/// — the root's path as it resolved it when staging the worker, and the
+/// request's own path beneath it.
+///
+/// Answered by the channel only. A worker's own socket answers a bare
+/// [`StatResponse`]: it is staged with paths and does not know what they are
+/// called outside its root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UidStatResponse {
+    /// The absolute path that was stat'ed.
+    ///
+    /// **No component of it is a symbolic link**: the root's part is the
+    /// resolved path the worker was staged with, and the rest was resolved
+    /// under `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`. So the path a
+    /// registration stores is the directory whose ownership was just proven,
+    /// and the Landlock rule a data worker builds from it later is built on
+    /// that same directory (§7.3) rather than on wherever a link then pointed.
+    ///
+    /// It may be spelled differently from the `data_path` a listing shows,
+    /// which is composed from the root's path as the *directory* holds it —
+    /// that one is for the person to recognise, this one is for storing.
+    pub data_path: String,
+    #[serde(flatten)]
+    pub stat:      StatResponse,
+}
+
 /// The key `admind` has just written, or deleted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -220,6 +250,30 @@ mod tests {
             serde_json::from_str::<UidStatRequest>(r#"{"uid":7,"root":"h","purpose":"share"}"#)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_stat_answer_carries_the_path_it_was_taken_on_beside_the_workers_fields() {
+        let answer = UidStatResponse {
+            data_path: "/mnt/lustre/scratch/alice/runs".into(),
+            stat:      StatResponse {
+                dev:    42,
+                ino:    7,
+                uid:    1000,
+                gid:    2000,
+                owner:  Some("alice".into()),
+                group:  None,
+                mode:   0o750,
+                is_dir: true,
+            },
+        };
+        let wire = serde_json::to_string(&answer).unwrap();
+        // Flat, so a reader of the answer sees one object and not two.
+        assert_eq!(
+            wire,
+            r#"{"data_path":"/mnt/lustre/scratch/alice/runs","dev":42,"ino":7,"uid":1000,"gid":2000,"owner":"alice","mode":488,"is_dir":true}"#
+        );
+        assert_eq!(serde_json::from_str::<UidStatResponse>(&wire).unwrap(), answer);
     }
 
     #[test]

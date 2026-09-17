@@ -99,7 +99,15 @@ def _tree(base: Path) -> dict[str, Path]:
     (data / "rel-dir").symlink_to("a")
     (data / "out").symlink_to(base / "outside")
     (base / "other").mkdir()
-    return {"data": data, "other": base / "other", "missing": base / "missing"}
+    # A root reached through a symlink, as `/scratch -> /mnt/lustre/scratch` is
+    # on a real cluster.
+    (base / "alias").symlink_to(data)
+    return {
+        "data": data,
+        "alias": base / "alias",
+        "other": base / "other",
+        "missing": base / "missing",
+    }
 
 
 def _skip_without_landlock() -> None:
@@ -158,6 +166,7 @@ def browsing(tmp_path_factory):
     # The same directory, granted the wider of the two rights (§9.3), so the
     # grant is the only difference between the two roots.
     h.directory.add_browse_root("mine", paths["data"], grants=(f"uid:{ME}:browse_register",))
+    h.directory.add_browse_root("aliased", paths["alias"], grants=(f"uid:{ME}:browse_register",))
     h.directory.add_browse_root("other", paths["other"], grants=(f"uid:{OTHER_UID}:browse",))
     h.directory.add_browse_root("missing", paths["missing"], grants=(f"uid:{ME}:browse",))
     h.start()
@@ -230,6 +239,27 @@ def test_a_registration_stat_needs_the_register_grant(browsing):
     assert status == 200, proof
     assert (proof["is_dir"], proof["uid"]) == (True, ME)
     assert (proof["ino"], proof["dev"]) == (shown["ino"], shown["dev"])
+
+
+def test_a_stat_names_the_absolute_path_it_was_taken_on(browsing):
+    """What a registration stores. The proxy composes it from the root's
+    *resolved* path, so a root reached through a symlink still names the real
+    directory — the one whose ownership was just proven (§7.2), and the one a
+    data worker's ruleset is built on later (§7.3)."""
+    h, paths = browsing
+    real = str((paths["data"] / "a").resolve())
+
+    status, answer = _stat(h.channel_socket, ME, "aliased", "a", purpose="register")
+    assert status == 200, answer
+    assert answer["data_path"] == real, answer
+    assert answer["ino"] == os.stat(paths["data"] / "a").st_ino
+
+    # The same directory through a root that spells it directly, and the root
+    # itself, which is the root's own path and no trailing slash.
+    status, direct = _stat(h.channel_socket, ME, "mine", "a")
+    assert (status, direct["data_path"]) == (200, real)
+    status, top = _stat(h.channel_socket, ME, "aliased")
+    assert (status, top["data_path"]) == (200, str(paths["data"].resolve()))
 
 
 @pytest.mark.parametrize(
@@ -357,6 +387,7 @@ def test_a_call_hung_up_while_the_worker_starts_leaves_it_to_the_next_call(tmp_p
     # The same directory, granted the wider of the two rights (§9.3), so the
     # grant is the only difference between the two roots.
     h.directory.add_browse_root("mine", paths["data"], grants=(f"uid:{ME}:browse_register",))
+    h.directory.add_browse_root("aliased", paths["alias"], grants=(f"uid:{ME}:browse_register",))
     h.start()
     try:
         body = json.dumps({"uid": ME, "root": "data"}).encode()
