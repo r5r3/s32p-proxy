@@ -21,15 +21,23 @@ import os
 import pwd
 import socket
 import time
+import uuid
+from dataclasses import replace
 from pathlib import Path
 
 import boto3
 import pytest
-import yaml
 from botocore.client import Config
 from botocore.exceptions import ClientError
 
-from s32p_test.directory import Bucket, Grant, User, YamlDirectory
+from s32p_test.directory import (
+    Bucket,
+    Grant,
+    OpenBaoDirectory,
+    User,
+    YamlDirectory,
+    openbao_setup,
+)
 from s32p_test.proxy import ProxyHarness
 
 ACCESS_KEY = "CHANNELKEY"
@@ -83,15 +91,6 @@ def _s3(h: ProxyHarness, secret: str):
             retries={"max_attempts": 1, "mode": "standard"},
         ),
     )
-
-
-def _rotate(directory_path: Path, secret: str) -> None:
-    """The secret `admind` would write, with everything else left alone."""
-    doc = yaml.safe_load(directory_path.read_text())
-    for user in doc["users"]:
-        if user["access_key"] == ACCESS_KEY:
-            user["secret_key"] = secret
-    directory_path.write_text(yaml.safe_dump(doc, sort_keys=False))
 
 
 @pytest.fixture(scope="module")
@@ -167,15 +166,112 @@ def test_the_counts_report_what_a_key_served_and_a_poll_drains_them(harness):
     assert (status, second["keys"]) == (200, []), second
 
 
-def test_an_invalidated_key_takes_its_new_secret_at_once(harness):
-    h, directory_path = harness
-    assert _get(_s3(h, OLD_SECRET)) == b"hello", "the old secret works to begin with"
+def test_an_invalidation_retires_the_running_worker_and_breaks_nothing(harness):
+    """What the YAML backend can show: the call reaches the proxy, retires the
+    worker running for that key, and leaves a key that is still valid working.
 
-    _rotate(directory_path, NEW_SECRET)
+    It cannot show the *secret* half. `YamlDirectory` parses its file once into
+    a map and never reads it again, so rewriting the file changes nothing the
+    proxy would see, invalidation or not — that claim is proved against the
+    OpenBao backend below, where a rotation is a real write.
+    """
+    h, _ = harness
+    s3 = _s3(h, OLD_SECRET)
+    assert _get(s3) == b"hello", "the key works to begin with"
 
-    # Nothing told the proxy, so it still holds the old key, and the worker
+    status, answer = _invalidate(h.channel_socket, ACCESS_KEY)
+    assert (status, answer["workers_retired"]) == (200, 1), answer
+
+    # A new worker is started for the next request: dropping what the proxy
+    # holds must not cost a valid key its access.
+    assert _get(s3) == b"hello"
+
+
+@pytest.fixture(scope="module")
+def openbao_harness(openbao_server, tmp_path_factory, io_uring_required):
+    """The same proxy on the **OpenBao** backend, where rotating a secret is a
+    write the proxy can see once it stops holding the old one."""
+    session_dir = tmp_path_factory.mktemp("s32p-channel-openbao")
+    creds = session_dir / "creds"
+    prefix = f"channel-{uuid.uuid4().hex[:8]}"
+    openbao_setup(
+        address=openbao_server.address,
+        token=openbao_server.root_token,
+        proxy_role_id_file=creds / "proxy-role-id",
+        proxy_secret_id_file=creds / "proxy-secret-id",
+        admin_role_id_file=creds / "admin-role-id",
+        admin_secret_id_file=creds / "admin-secret-id",
+        prefix=prefix,
+    )
+    directory = OpenBaoDirectory(
+        address=openbao_server.address,
+        role_id_file=creds / "admin-role-id",
+        secret_id_file=creds / "admin-secret-id",
+        prefix=prefix,
+    )
+    me = pwd.getpwuid(os.getuid())
+    user = User(
+        access_key=ACCESS_KEY,
+        secret_key=OLD_SECRET,
+        username=me.pw_name,
+        uid=me.pw_uid,
+        gid=me.pw_gid,
+    )
+    directory.add_user(user)
+    data = session_dir / "buckets" / BUCKET
+    directory.add_bucket(
+        Bucket(
+            name=BUCKET,
+            data_path=data,
+            grants=(Grant("uid", str(me.pw_uid), "read_write"),),
+            bucket_id=f"bkt-{BUCKET}",
+        )
+    )
+    (data / KEY).write_text("hello")
+
+    h = ProxyHarness(
+        session_dir=session_dir,
+        channel_enabled=True,
+        auth_config={
+            "backend": "openbao",
+            "openbao": {
+                "address": openbao_server.address,
+                "approle_mount": "approle",
+                "role_id_file": str(creds / "proxy-role-id"),
+                "secret_id_file": str(creds / "proxy-secret-id"),
+                "kv_mount": "secret",
+                "prefix": prefix,
+            },
+            # Long enough that only an invalidation can end the old key's life.
+            "cache": {
+                "enabled": True,
+                "user_ttl_secs": 600,
+                "buckets_ttl_secs": 600,
+                "negative_ttl_secs": 600,
+            },
+        },
+    )
+    h.start()
+    try:
+        yield h, directory, user
+    finally:
+        h.stop()
+
+
+@pytest.mark.requires_openbao
+def test_an_invalidated_key_takes_its_new_secret_at_once(openbao_harness):
+    """§10.5's claim, end to end on the real backend: a rotated secret works at
+    once rather than after `user_ttl`, and the old one stops."""
+    h, directory, user = openbao_harness
+    old = _s3(h, OLD_SECRET)
+    assert _get(old) == b"hello", "the old secret works to begin with"
+
+    # The rotation an operator or `admind` makes: the same key, a new secret.
+    directory.add_user(replace(user, secret_key=NEW_SECRET))
+
+    # Nothing has told the proxy, so it still holds the old key, and the worker
     # already running still carries the old secret.
-    assert _get(_s3(h, OLD_SECRET)) == b"hello"
+    assert _get(old) == b"hello"
     with pytest.raises(ClientError) as refused:
         _get(_s3(h, NEW_SECRET))
     assert refused.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
@@ -185,7 +281,7 @@ def test_an_invalidated_key_takes_its_new_secret_at_once(harness):
 
     assert _get(_s3(h, NEW_SECRET)) == b"hello", "the new secret works right away"
     with pytest.raises(ClientError) as stale:
-        _get(_s3(h, OLD_SECRET))
+        _get(old)
     assert stale.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
 
 
