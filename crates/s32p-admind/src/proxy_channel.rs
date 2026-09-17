@@ -1,13 +1,18 @@
 //! What `admind` asks of the proxy, over the proxy's own Unix socket.
 //!
-//! Three calls, `admind`'s side of [`s32p_support::channel`]:
+//! Four calls, `admind`'s side of [`s32p_support::channel`]:
 //!
 //! - [`Browse::list`] has the person's own browse worker read one directory
-//!   level, for `GET /v1/browse`. Unlike the two below it is **not** best
-//!   effort: a person is waiting for it, so its refusal is the request's
-//!   ([`BrowseFailure`]) — and it is the one call that may have to wait for a
-//!   worker to be started, hence its own, longer deadline
+//!   level, for `GET /v1/browse`. Unlike the two best-effort calls below it is
+//!   **not** best effort: a person is waiting for it, so its refusal is the
+//!   request's ([`BrowseFailure`]) — and it is one of the two calls that may
+//!   have to wait for a worker to be started, hence their own, longer deadline
 //!   ([`BROWSE_TIMEOUT`]).
+//! - [`Stat::stat`] asks the same worker what one path *is*: the ownership
+//!   proof a registration needs (companion §7.2). The answer carries the
+//!   absolute path it was taken on, composed by the proxy, which is the path a
+//!   registration stores rather than one this service composes
+//!   ([`channel::UidStatResponse`]).
 //! - After every credential write, [`Invalidate::invalidate`] tells the proxy to
 //!   forget that key, so a rotated secret works at once rather than after the
 //!   proxy's cache TTL, and a worker still holding the old one is retired. It is
@@ -32,7 +37,10 @@ use hyper_util::rt::TokioIo;
 use s32p_directory::UserDoc;
 use s32p_support::{
     browse_ctl::{CtlError, ErrorCode as CtlErrorCode, ListResponse},
-    channel::{self, InvalidateRequest, InvalidateResponse, KeyUsage, UidListRequest, UsageReport},
+    channel::{
+        self, InvalidateRequest, InvalidateResponse, KeyUsage, UidListRequest, UidStatRequest,
+        UidStatResponse, UsageReport,
+    },
 };
 use tokio::net::UnixStream;
 
@@ -103,6 +111,26 @@ pub trait Browse: Send + Sync {
     async fn list(&self, request: UidListRequest) -> Result<ListResponse, BrowseFailure>;
 }
 
+/// What one path **is**, as the uid's own worker sees it: the check in front of
+/// a registration (companion §7.1, §7.2).
+///
+/// <div class="warning">No caller yet: the registration route is the first, and
+/// the call itself is covered by this module's tests.</div>
+///
+/// The request says which purpose it is for
+/// ([`s32p_support::channel::StatPurpose`]), and the proxy requires
+/// `browse_register` on the root for a registration's — checked there as well as
+/// here, because the proxy is the side that acts as the person (§8.4, phase
+/// 4.0). A trait, like [`Browse`], so the route can be tested without a proxy.
+// The registration route is its first caller in a shipped build; the call
+// itself is exercised by this module's tests, hence `not(test)`. Once the route
+// calls it, this expectation becomes unfulfilled and says so.
+#[cfg_attr(not(test), expect(dead_code, reason = "the registration route is its first caller"))]
+#[async_trait]
+pub trait Stat: Send + Sync {
+    async fn stat(&self, request: UidStatRequest) -> Result<UidStatResponse, BrowseFailure>;
+}
+
 pub struct ProxyChannel {
     socket: PathBuf,
 }
@@ -165,19 +193,28 @@ impl ProxyChannel {
     }
 }
 
-#[async_trait]
-impl Browse for ProxyChannel {
-    async fn list(&self, request: UidListRequest) -> Result<ListResponse, BrowseFailure> {
-        let uid = request.uid;
-        let body = serde_json::to_vec(&request)
+impl ProxyChannel {
+    /// One browse call: a request naming the uid to act as, and either the
+    /// worker's answer or the refusal that stands in for it.
+    ///
+    /// Both calls are made with [`BROWSE_TIMEOUT`], since either may have to
+    /// wait for the uid's worker to be started.
+    async fn browse_call<A: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        uid: u32,
+        request: &impl serde::Serialize,
+        what: &'static str,
+    ) -> Result<A, BrowseFailure> {
+        let body = serde_json::to_vec(request)
             .map_err(|e| BrowseFailure::Unreachable(anyhow!("serialising the request: {e}")))?;
         let (status, bytes) = self
-            .exchange(channel::CHANNEL_LIST_PATH, body, BROWSE_TIMEOUT)
+            .exchange(path, body, BROWSE_TIMEOUT)
             .await
             .map_err(BrowseFailure::Unreachable)?;
         if status.is_success() {
             return serde_json::from_slice(&bytes).map_err(|e| {
-                BrowseFailure::Unreachable(anyhow!("the proxy's answer is not a listing: {e}"))
+                BrowseFailure::Unreachable(anyhow!("the proxy's answer is not {what}: {e}"))
             });
         }
         // A refusal carries the code; anything else from a socket answering
@@ -196,6 +233,22 @@ impl Browse for ProxyChannel {
                 "the proxy answered {status} with no code: {e}"
             ))),
         }
+    }
+}
+
+#[async_trait]
+impl Browse for ProxyChannel {
+    async fn list(&self, request: UidListRequest) -> Result<ListResponse, BrowseFailure> {
+        self.browse_call(channel::CHANNEL_LIST_PATH, request.uid, &request, "a listing")
+            .await
+    }
+}
+
+#[async_trait]
+impl Stat for ProxyChannel {
+    async fn stat(&self, request: UidStatRequest) -> Result<UidStatResponse, BrowseFailure> {
+        self.browse_call(channel::CHANNEL_STAT_PATH, request.uid, &request, "a stat")
+            .await
     }
 }
 
@@ -303,6 +356,8 @@ mod tests {
     };
 
     use s32p_directory::KeyKind;
+    use s32p_support::browse_ctl::ErrorCode as CtlErrorCode;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
 
@@ -372,6 +427,146 @@ mod tests {
 
     fn used(access_key: &str, last_used_at: i64) -> KeyUsage {
         KeyUsage { access_key: access_key.to_string(), requests: 3, last_used_at }
+    }
+
+    /// A socket that answers one call as the proxy's channel would, and keeps
+    /// the request it was sent.
+    ///
+    /// The two browse calls have no other coverage inside this service: what
+    /// they send, and what they make of an answer, is otherwise only visible
+    /// with a whole proxy running.
+    struct FakeProxy {
+        _dir:    tempfile::TempDir,
+        socket:  PathBuf,
+        request: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl FakeProxy {
+        fn answering(status: &'static str, body: &'static str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("channel.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let request = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&request);
+            tokio::spawn(async move {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                // One read is enough for a request this small, and the answer
+                // does not depend on having all of it.
+                let n = conn.read(&mut buf).await.unwrap();
+                seen.lock().unwrap().extend_from_slice(&buf[..n]);
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length:                      {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                conn.write_all(answer.as_bytes()).await.unwrap();
+                conn.flush().await.unwrap();
+            });
+            Self { _dir: dir, socket, request }
+        }
+
+        /// A socket that accepts and never answers, as a proxy still starting
+        /// the person's worker looks from here.
+        fn silent() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("channel.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            tokio::spawn(async move {
+                let held = listener.accept().await.unwrap();
+                // Kept open, unanswered, for as long as the test runs.
+                std::future::pending::<()>().await;
+                drop(held);
+            });
+            Self { _dir: dir, socket, request: Arc::new(Mutex::new(Vec::new())) }
+        }
+
+        fn channel(&self) -> ProxyChannel {
+            ProxyChannel::new(&self.socket)
+        }
+
+        fn was_sent(&self) -> String {
+            String::from_utf8_lossy(&self.request.lock().unwrap()).to_string()
+        }
+    }
+
+    fn registration_stat() -> UidStatRequest {
+        UidStatRequest {
+            uid:     1000,
+            root:    "scratch".to_string(),
+            path:    "alice/runs".to_string(),
+            purpose: channel::StatPurpose::Register,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_registration_stat_asks_as_the_person_and_says_what_it_is_for() {
+        let proxy = FakeProxy::answering(
+            "200 OK",
+            r#"{"data_path":"/mnt/scratch/alice/runs","dev":1,"ino":2,"uid":1000,"gid":1000,"owner":"alice","mode":493,"is_dir":true}"#,
+        );
+        let answer = Stat::stat(&proxy.channel(), registration_stat()).await.unwrap();
+
+        // The path is the proxy's to compose, and the one a registration stores.
+        assert_eq!(answer.data_path, "/mnt/scratch/alice/runs");
+        assert_eq!((answer.stat.uid, answer.stat.is_dir), (1000, true));
+
+        let sent = proxy.was_sent();
+        assert!(sent.starts_with("POST /v1/browse/stat "), "{sent}");
+        // Without the purpose the proxy would take it for a plain stat and not
+        // require `browse_register` (phase 4.0).
+        assert!(sent.contains(r#""purpose":"register""#), "{sent}");
+        assert!(sent.contains(r#""uid":1000"#), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_stat_carries_the_proxys_own_code() {
+        let proxy = FakeProxy::answering(
+            "403 Forbidden",
+            r#"{"code":"no_register_grant","message":"that root is granted browse"}"#,
+        );
+        let failure = Stat::stat(&proxy.channel(), registration_stat()).await.unwrap_err();
+        assert_eq!(failure.code(), Some(CtlErrorCode::NoRegisterGrant));
+        // And it is one of this API's codes by the time a caller sees it.
+        assert_eq!(crate::browse::failure_code(&failure), s32p_api::ErrorCode::NotFound);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_is_not_a_stat_is_not_the_callers_doing() {
+        for (status, body) in [
+            // The right status, the wrong shape.
+            ("200 OK", r#"{"ino":2}"#),
+            // A failure with no code at all.
+            ("500 Internal Server Error", "<html>"),
+        ] {
+            let proxy = FakeProxy::answering(status, body);
+            let failure = Stat::stat(&proxy.channel(), registration_stat()).await.unwrap_err();
+            assert!(matches!(failure, BrowseFailure::Unreachable(_)), "{status}");
+            assert_eq!(failure.code(), None);
+        }
+
+        // And a socket that is not there at all.
+        let nowhere = ProxyChannel::new("/nonexistent/s32p-admind-test.sock");
+        let failure = Stat::stat(&nowhere, registration_stat()).await.unwrap_err();
+        assert!(matches!(failure, BrowseFailure::Unreachable(_)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stat_outwaits_a_worker_being_started() {
+        // On a virtual clock: nothing here sleeps for real.
+        let proxy = FakeProxy::silent();
+        let channel = proxy.channel();
+        let mut call = Box::pin(Stat::stat(&channel, registration_stat()));
+
+        // Past the deadline the two in-memory calls use, a stat is still
+        // waiting — the proxy may be starting this person's browse worker, and
+        // giving up here is the defect 3.6b fixed.
+        let waited = CALL_TIMEOUT + Duration::from_secs(5);
+        assert!(tokio::time::timeout(waited, &mut call).await.is_err());
+
+        // Past the proxy's own worst case, it gives up rather than hang.
+        let failure = tokio::time::timeout(BROWSE_TIMEOUT, &mut call).await.unwrap().unwrap_err();
+        assert!(matches!(failure, BrowseFailure::Unreachable(_)));
+        assert_eq!(crate::browse::failure_code(&failure), s32p_api::ErrorCode::BrowseUnavailable);
     }
 
     #[test]
