@@ -629,6 +629,34 @@ mod tests {
     }
 
     #[test]
+    fn owner_keeps_the_name_against_an_older_direct_share_of_it() {
+        // The gap the group-share test above leaves open: rank 0 against rank 3
+        // is three steps, so a bug that ranked ownership as a plain *direct*
+        // grant would still win there and nothing would notice. Here the rival
+        // is direct, older, and proposes the very name — `share_as` even wins
+        // the first tie-break after rank — so only rank 0 decides it, which is
+        // §4.2's whole promise: nothing another user pushes at this caller
+        // takes a name they own.
+        let mine = cand_ranked(
+            owned("mine", "data", 1000, Some(999), vec![]),
+            Some(999),
+            NameRank::DirectGrant,
+        );
+        let theirs = cand_named(
+            bucket("theirs", "their-own-name", Some(1), vec![]),
+            Some(1),
+            NameRank::DirectGrant,
+            "data",
+        );
+        for order in [vec![mine.clone(), theirs.clone()], vec![theirs, mine]] {
+            let r = resolve_visible(&caller(1000), order);
+            assert_eq!(names(&r), vec!["data"]);
+            assert_eq!(ids(&r), vec!["mine"], "an owner's own name is not a share's to take");
+            assert_eq!(r.shadowed[0].bucket_id, "theirs");
+        }
+    }
+
+    #[test]
     fn a_direct_share_outranks_a_group_share() {
         let direct = cand_named(
             bucket("d", "orig-d", Some(500), vec![]),

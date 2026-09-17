@@ -58,6 +58,10 @@ OB_BUCKET = "openbao-bucket"
 # needs none.
 OB_OTHER_UID = 525252
 
+# A file in a bucket's own directory, so a test can prove which directory a
+# resolved name reached.
+WHOSE = "whose.txt"
+
 
 @pytest.fixture(scope="session")
 def openbao_harness(openbao_server, tmp_path_factory) -> ProxyHarness:
@@ -139,6 +143,13 @@ def openbao_harness(openbao_server, tmp_path_factory) -> ProxyHarness:
             bucket_id=f"bkt-ob-{suffix}",
             owner_uid=owner_uid,
         ))
+
+    # A marker in each of the two directories that compete for the name
+    # `ob-owned`, so a test can say *which* bucket the name reached and not
+    # merely that the name is listed. A resolution bug that hands our own name
+    # to somebody else's directory keeps both names looking right.
+    (session_dir / "buckets" / "ob-owned" / WHOSE).write_text("ours")
+    (session_dir / "buckets" / "ob-owned-rival" / WHOSE).write_text("the rival's")
 
     # Set after the bucket exists: this is what makes `bkt-ob-aliased` resolve to
     # `ob-aliased` rather than to its canonical name.
@@ -245,10 +256,18 @@ def test_an_alias_comes_from_the_alias_document(openbao_harness):
 def test_ownership_read_from_the_document_outranks_a_share(openbao_harness):
     """rank 0 over rank 2, with `owner_uid` coming out of the bucket document.
     `bkt-ob-owned-rival` pushes `ob-owned` at us; ours keeps it and the rival is
-    shadowed — absent, not renamed."""
-    listed = _listed(_s3(openbao_harness))
+    shadowed — absent, not renamed.
+
+    The names alone do not say that. If the rival took the name, `ob-owned`
+    would still be listed and `ob-owned-rival` still absent, while the name
+    pointed at another user's directory — the silent wrong answer §4.2's rank 0
+    exists to prevent. So the name is followed to the data.
+    """
+    s3 = _s3(openbao_harness)
+    listed = _listed(s3)
     assert "ob-owned" in listed
     assert "ob-owned-rival" not in listed
+    assert s3.get_object(Bucket="ob-owned", Key=WHOSE)["Body"].read() == b"ours"
 
 
 def test_a_resolved_name_is_what_the_worker_staged(openbao_harness):
