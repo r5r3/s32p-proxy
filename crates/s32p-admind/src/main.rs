@@ -8,6 +8,7 @@
 mod api;
 mod audit;
 mod auth;
+mod authorize;
 mod browse;
 mod config;
 mod credentials;

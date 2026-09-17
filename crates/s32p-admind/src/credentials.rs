@@ -21,12 +21,10 @@
 //!
 //! # Who may change a key
 //!
-//! Only a **portal token** signs a change, and the **password** comes with it,
-//! checked as login checks it — the same provider, the same per-username delay,
-//! and a ceiling per caller (§8.6 measure 4). The token says who; the password
-//! authorises. So neither a web UI holding a user's token nor a leaked long-term
-//! key can mint a credential. A wrong password is `invalid_password`, never
-//! `invalid_credentials`, which a client would take for an ended login.
+//! Only a **portal token** signs a change, and the **password** comes with it:
+//! [`crate::authorize`] holds that rule, and its reasons, for every route held
+//! to it. The token says who; the password authorises. So neither a web UI
+//! holding a user's token nor a leaked long-term key can mint a credential.
 //!
 //! A key is the caller's when its document names the caller's uid **and**
 //! username and is a person's key, not a service's (§10.1). Any other key, and a
@@ -58,10 +56,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
-use http::{
-    HeaderValue, StatusCode,
-    header::{CACHE_CONTROL, RETRY_AFTER},
-};
+use http::{HeaderValue, StatusCode, header::CACHE_CONTROL};
 use s32p_api::{
     CreateKeyRequest, ErrorCode, IssuedKey, KeyView, KeysResponse, PasswordRequest, ScopeRequest,
     paths,
@@ -78,11 +73,11 @@ use s32p_directory::{
 use crate::{
     audit::Event,
     auth::{self, Authenticated},
+    authorize,
     keys::KeyStore,
-    login::{self, LoginState},
-    provider::Person,
+    login::LoginState,
     proxy_channel::Invalidate,
-    ratelimit::{Place, SourceKey, TooManyWaiting},
+    ratelimit::Place,
     server::PeerAddr,
 };
 
@@ -187,7 +182,7 @@ async fn create(
     body: Bytes,
 ) -> Response {
     let mut event = Event::for_caller("credential.create", peer.map(|p| p.0.0), &who);
-    let login = match permitted(&state, &who, &event) {
+    let login = match authorize::provider(state.login.as_ref(), &who, &event) {
         Ok(login) => login,
         Err(refused) => return refused,
     };
@@ -199,10 +194,11 @@ async fn create(
     };
     event.target = Some(access_key.clone());
 
-    let person = match recheck(login, &who, &password, place.as_deref(), &mut event).await {
-        Ok(person) => person,
-        Err(refused) => return refused,
-    };
+    let person =
+        match authorize::recheck(login, &who, &password, place.as_deref(), &mut event).await {
+            Ok(person) => person,
+            Err(refused) => return refused,
+        };
     drop(password);
 
     // On the blocking pool: NSS can stall while SSSD waits on its directory.
@@ -324,7 +320,7 @@ async fn set_scope(
 ) -> Response {
     let mut event = Event::for_caller("credential.scope", peer.map(|p| p.0.0), &who);
     event.target = Some(access_key.clone());
-    if let Err(refused) = permitted(&state, &who, &event) {
+    if let Err(refused) = authorize::provider(state.login.as_ref(), &who, &event) {
         return refused;
     }
     let Ok(ScopeRequest { bucket_ids }) = serde_json::from_slice(&body) else {
@@ -375,26 +371,6 @@ async fn set_scope(
     no_store(Json(KeyView::from(&scoped)).into_response())
 }
 
-/// The first refusals of every change: nothing to check a password with, or a
-/// caller not signing with a portal token.
-#[expect(
-    clippy::result_large_err,
-    reason = "the refusal is the response itself, built once per refused request"
-)]
-fn permitted<'a>(
-    state: &'a CredentialState,
-    who: &Authenticated,
-    event: &Event,
-) -> Result<&'a LoginState, Response> {
-    let Some(login) = &state.login else {
-        return Err(event.refuse(ErrorCode::NotFound, "no login provider"));
-    };
-    if !who.portal_token {
-        return Err(event.refuse(ErrorCode::PortalTokenRequired, "signed with a long-term key"));
-    }
-    Ok(login)
-}
-
 /// Why a key that is not the caller's, or no key at all, is `not_found`.
 const NOT_THEIRS: &str = "no such key of the caller's";
 
@@ -412,7 +388,7 @@ async fn checked_key(
     place: Option<&Place>,
     event: &mut Event,
 ) -> Result<(UserDoc, u64), Response> {
-    let login = permitted(state, who, event)?;
+    let login = authorize::provider(state.login.as_ref(), who, event)?;
     let Ok(PasswordRequest { password }) = serde_json::from_slice(body) else {
         return Err(event.refuse(ErrorCode::MalformedRequest, "not a password request"));
     };
@@ -420,7 +396,7 @@ async fn checked_key(
     if validate_access_key(access_key).is_err() {
         return Err(event.refuse(ErrorCode::NotFound, NOT_THEIRS));
     }
-    recheck(login, who, &password, place, event).await?;
+    authorize::recheck(login, who, &password, place, event).await?;
     drop(password);
     owned_key(state, who, access_key, event).await
 }
@@ -444,63 +420,6 @@ async fn owned_key(
         Ok(Some((key, version))) if owned_by(&key, who) => Ok((key, version)),
         Ok(_) => Err(event.refuse(ErrorCode::NotFound, NOT_THEIRS)),
         Err(e) => Err(failed(event, "reading the key failed", &e)),
-    }
-}
-
-/// The password, checked again, for the person the portal token names: login's
-/// own check, with login's limits.
-#[expect(
-    clippy::result_large_err,
-    reason = "the refusal is the response itself, built once per refused request"
-)]
-async fn recheck(
-    login: &LoginState,
-    who: &Authenticated,
-    password: &str,
-    place: Option<&Place>,
-    event: &mut Event,
-) -> Result<Person, Response> {
-    let source = SourceKey::Agent(who.uid);
-    if let Err(retry) = login.limits.admit(&source) {
-        let mut refused = event.refuse(ErrorCode::TooManyAttempts, "caller over its ceiling");
-        refused
-            .headers_mut()
-            .insert(RETRY_AFTER, HeaderValue::from(login::retry_after_secs(retry)));
-        return Err(refused);
-    }
-    // Not held through a password delay: see `Place`.
-    if let Some(place) = place {
-        place.release();
-    }
-    let turn = match login.limits.wait_turn(&who.username, &source).await {
-        Ok(turn) => {
-            event.waited = Some(turn.waited);
-            turn
-        }
-        Err(TooManyWaiting) => {
-            return Err(event.refuse(ErrorCode::Overloaded, "too many password checks waiting"));
-        }
-    };
-
-    match login::check(login, &who.username, password, event).await {
-        Ok(person) => {
-            turn.succeeded();
-            if person.uid != who.uid {
-                // The name is another account now than when the token was issued.
-                return Err(event.refuse(ErrorCode::NotEntitled, "the username is another uid"));
-            }
-            Ok(person)
-        }
-        Err((ErrorCode::InvalidCredentials, reason)) => {
-            turn.failed();
-            Err(event.refuse(ErrorCode::InvalidPassword, reason))
-        }
-        Err((code, reason)) => {
-            if code == ErrorCode::NotEntitled {
-                turn.succeeded();
-            }
-            Err(event.refuse(code, reason))
-        }
     }
 }
 
