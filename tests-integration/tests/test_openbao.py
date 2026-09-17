@@ -126,8 +126,12 @@ def openbao_harness(openbao_server, tmp_path_factory) -> ProxyHarness:
         # Somebody else's bucket, shared to us under a name of their choosing.
         ("shared", "ob-share-canonical", OB_OTHER_UID,
          (Grant("uid", str(me.pw_uid), "read_write", share_as="ob-renamed"),)),
-        # Somebody else's bucket that we renamed for ourselves, below.
-        ("aliased", "ob-alias-canonical", OB_OTHER_UID,
+        # A bucket that is not ours, renamed by us below. Unowned rather than
+        # another uid's, because the alias test writes and reads an object:
+        # rank 1 applies either way (an alias outranks a share and there is no
+        # rank 0 for anyone here), while an owner the directory does not have
+        # would lose the bucket its Landlock rule at spawn (§7.3).
+        ("aliased", "ob-alias-canonical", None,
          (Grant("uid", str(me.pw_uid), "read_write"),)),
         # Ours, and a rival pushing our own name at us from rank 2.
         ("owned", "ob-owned", me.pw_uid,

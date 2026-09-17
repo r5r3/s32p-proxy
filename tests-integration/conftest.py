@@ -446,6 +446,16 @@ def proxy_harness(tmp_path_factory, request) -> ProxyHarness:
     # so "owned by somebody else" needs a *number* that is not ours, not a
     # second real account: `NAME_OTHER_UID` is the synthetic secondary uid,
     # which has no passwd entry and needs none.
+    #
+    # One limit of that device, since §7.3: a bucket whose document names an
+    # owner that does not own the directory loses its Landlock rule when a
+    # worker starts, and every access to it is refused. The directories here all
+    # belong to the test runner, so a scenario that *touches data* must be
+    # unowned (or ours) — a synthetic owner is fine for a scenario that is only
+    # about the name. Nothing is lost: a real deployment cannot produce that
+    # shape either, because a registration only stores an owner it has just
+    # proved (§7.2), and a genuinely shared bucket's owner does own its
+    # directory, so the recheck passes.
     name_owner_uid = me.pw_uid
     name_other_uid = secondary_uid
 
@@ -484,7 +494,12 @@ def proxy_harness(tmp_path_factory, request) -> ProxyHarness:
 
         # A uid grant with no access-key grant at all: reachable only through
         # the uid index, and the name falls back to the canonical one.
-        ("uid-only", "nm-uid-only", name_other_uid,
+        #
+        # Unowned rather than somebody else's, because its test writes and reads
+        # an object: the name model does not care which of the two it is (both
+        # give the caller rank 2), and an owner the directory does not have would
+        # cost it its Landlock rule at spawn (§7.3, above).
+        ("uid-only", "nm-uid-only", None,
          (Grant("uid", str(name_owner_uid), "read_write"),)),
 
         # Unowned and unnamed by the grant: resolves to `bucket.name`, which is
