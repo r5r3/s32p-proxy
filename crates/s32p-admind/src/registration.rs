@@ -29,13 +29,29 @@
 //! buckets — in that order, since a name they already hold is not a quota
 //! problem and "you registered that already" is the answer that helps.
 //!
+//! [`denied`] is asked twice: once on the path the request named, before the
+//! password, and once on the path the proof answered with. The two differ
+//! whenever a browse root is reached through a symbolic link, and `deny_paths`
+//! is the only rule that subtracts from what the grants allow — so which
+//! spelling an operator happened to write must not decide whether it applies.
+//!
 //! # What this does not do
 //!
-//! Nothing tells the proxy about a new or removed bucket, so the S3 path
-//! follows within its cache TTL (`buckets_ttl`, 30 s) — the same delay §10.5
-//! describes for a credential before the channel existed. The channel's
-//! invalidation is per access key, and a person may hold several; doing it here
-//! would mean listing their keys on every registration.
+//! Nothing tells the proxy about a new or removed bucket. A registration is
+//! served over S3 once the proxy's bucket cache has expired
+//! (`auth.cache.buckets_ttl_secs`, 30 s). An unregistration stops being served
+//! when that cache has expired **and** the reconciler has recycled the workers
+//! already running with the bucket in their ruleset
+//! (`workers.lifecycle.reconcile_interval_secs` 60, then
+//! `reconcile_grace_secs` 30) — up to about two minutes, not the half minute the
+//! cache alone suggests.
+//!
+//! The direction matters. A registration arriving late costs nothing, but an
+//! unregistration is a **revocation**: the grants it removes are other people's
+//! shares, and they keep being served for that window. Closing it needs an
+//! invalidation per bucket on the channel; the one that exists is per access
+//! key, and a person may hold several, so reusing it here would mean listing
+//! their keys on every registration.
 //!
 //! Unregistering removes the directory entry and **never touches the
 //! filesystem** (§7.4). It does remove the grants the bucket carried, so the
@@ -58,7 +74,10 @@ use s32p_directory::{
     AccessLevel, AclEntry, BrowseGrant, BrowseRootDirectory, BrowseRootView, Principal,
     validate_bucket_name,
 };
-use s32p_support::channel::{StatPurpose, UidStatRequest, UidStatResponse};
+use s32p_support::{
+    browse_ctl::ErrorCode as CtlErrorCode,
+    channel::{StatPurpose, UidStatRequest, UidStatResponse},
+};
 
 use crate::{
     audit::Event,
@@ -170,6 +189,13 @@ async fn register(
         Ok(proof) => proof,
         Err(refused) => return refused,
     };
+    // The site's denial, again, on the spelling that would be stored: the
+    // request named the root as the directory holds it and the proof names it as
+    // the proxy resolved it, and `deny_paths` is the only rule that subtracts
+    // from the grants.
+    if let Some(refused) = denied(&state, who.uid, &proof.data_path, &event) {
+        return refused;
+    }
     if !proof.stat.is_dir {
         return event.refuse(ErrorCode::NotADirectory, "the path is not a directory");
     }
@@ -219,6 +245,15 @@ async fn register(
                 name = %name,
                 data_path = %proof.data_path,
                 root = %root.name,
+                // For diagnostics only, and deliberately not stored (§7.3):
+                // `st_dev` is not stable across a remount on NFS, Lustre or
+                // GPFS and an inode changes on a restore, so a bucket must
+                // never be dropped over them — but the pair is what tells "the
+                // directory was replaced" from "the directory was renamed"
+                // afterwards, and a log line is the one place it can be kept
+                // without becoming a condition.
+                dev = proof.stat.dev,
+                ino = proof.stat.ino,
                 "a directory was registered"
             );
             (
@@ -332,14 +367,8 @@ async fn where_to_register(
         };
         return Err(event.refuse(code, "no root of the caller's allows registering there"));
     };
-    if let Some(denied) = state.cfg.denies(Path::new(data_path)) {
-        tracing::info!(
-            uid = who.uid,
-            data_path,
-            denied = %denied.display(),
-            "refusing a registration beneath registration.deny_paths"
-        );
-        return Err(event.refuse(ErrorCode::NotRegisterable, "the path is denied by config"));
+    if let Some(refused) = denied(state, who.uid, data_path, event) {
+        return Err(refused);
     }
     let depth = browse::components(&root.path).map(|p| p.len()).unwrap_or(0);
     Ok((root.clone(), asked[depth..].join("/")))
@@ -374,7 +403,25 @@ async fn ownership_proof(
         purpose: StatPurpose::Register,
     };
     channel.stat(request).await.map_err(|failure| {
-        let code = browse::failure_code(&failure);
+        let code = match failure.code() {
+            // `/_ctl/stat` follows no link — a link can be pointed elsewhere
+            // after the check (§7.3) — while `/_ctl/list` follows the ones that
+            // stay inside a root. So this is a directory the person may well be
+            // looking at, and `not_found`, which is the right answer for a
+            // listing of a path that leads out of a root, would tell them there
+            // is nothing there. The place is real and the answer will not change
+            // by retrying, which is what `not_registerable` says.
+            Some(CtlErrorCode::Symlink | CtlErrorCode::OutsideRoot) => {
+                tracing::info!(
+                    uid = who.uid,
+                    root = %root.name,
+                    path,
+                    "refusing a registration of a path the ownership check will not follow"
+                );
+                ErrorCode::NotRegisterable
+            }
+            _ => browse::failure_code(&failure),
+        };
         if code == ErrorCode::BrowseUnavailable {
             tracing::warn!(
                 uid = who.uid,
@@ -384,6 +431,26 @@ async fn ownership_proof(
         }
         event.refuse(code, "the ownership check was refused")
     })
+}
+
+/// `registration.deny_paths`, on one spelling of a path.
+///
+/// Asked twice per registration, because a path has two spellings that are both
+/// right: the one the request named, built from the root's path as the directory
+/// holds it, and the one the ownership proof answered with, built from the path
+/// the proxy resolved (phase 4.1). A root reached through a symbolic link is the
+/// ordinary case, so these differ in the ordinary case — and since `deny_paths`
+/// is the only thing that subtracts from what the browse-root grants allow
+/// (§7.2), a site's denial must not depend on which spelling it was written in.
+fn denied(state: &RegistrationState, uid: u32, path: &str, event: &Event) -> Option<Response> {
+    let denied = state.cfg.denies(Path::new(path))?;
+    tracing::info!(
+        uid,
+        data_path = path,
+        denied = %denied.display(),
+        "refusing a registration beneath registration.deny_paths"
+    );
+    Some(event.refuse(ErrorCode::NotRegisterable, "the path is denied by config"))
 }
 
 /// An internal failure: logged with its cause, answered without one.
@@ -772,6 +839,63 @@ mod tests {
 
         assert!(buckets.owned_by(ALICE).is_empty());
         assert!(proxy.asked().is_empty(), "no worker was asked anything");
+    }
+
+    #[tokio::test]
+    async fn the_site_denial_holds_on_the_spelling_that_would_be_stored() {
+        // The root is reached through a link, which is the ordinary case: the
+        // request names `/scratch/users/...` as the listing showed it, and the
+        // proof answers `/mnt/lustre/users/...`, which is what gets written. A
+        // site that wrote its denial in that second spelling — the one its
+        // bucket documents and `s32p-ctl bucket list` show — denies nothing if
+        // only the request is checked.
+        let buckets: Arc<Memory> = Memory::default().into();
+        let proxy = FakeProxy::owned_by(ALICE, "/mnt/lustre/users/restricted/runs");
+        let cfg = RegistrationConfig {
+            deny_paths: vec!["/mnt/lustre/users/restricted".into()],
+            ..RegistrationConfig::default()
+        };
+        let service = service_with(buckets.clone(), Some(proxy.clone()), cfg);
+        let (status, body) =
+            register_as(&service, &token(&service), "/scratch/users/alice/runs", "runs", PASSWORD)
+                .await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::FORBIDDEN, ErrorCode::NotRegisterable),
+            "a denial must not depend on which spelling of the path it was written in"
+        );
+        assert_eq!(proxy.asked().len(), 1, "the path was proved, and then denied");
+        assert!(buckets.owned_by(ALICE).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_path_the_ownership_check_will_not_follow_is_not_nothing() {
+        // `/_ctl/list` follows a link that stays inside its root and `/_ctl/stat`
+        // follows none, so a person can be looking at a directory that cannot be
+        // registered — and `not_found`, the answer a *listing* gets for such a
+        // path, would say there is nothing there. It is `not_registerable`: a
+        // real place, and retrying will not change it.
+        let buckets: Arc<Memory> = Memory::default().into();
+        let proxy = FakeProxy::owned_by(ALICE, "/scratch/users/alice/link");
+        let service =
+            service_with(buckets.clone(), Some(proxy.clone()), RegistrationConfig::default());
+        for refusal in [CtlErrorCode::Symlink, CtlErrorCode::OutsideRoot] {
+            *proxy.answer.lock().unwrap() = Err(refusal);
+            let (status, body) = register_as(
+                &service,
+                &token(&service),
+                "/scratch/users/alice/link",
+                "runs",
+                PASSWORD,
+            )
+            .await;
+            assert_eq!(
+                (status, code(&body)),
+                (StatusCode::FORBIDDEN, ErrorCode::NotRegisterable),
+                "{refusal:?}"
+            );
+        }
+        assert!(buckets.owned_by(ALICE).is_empty());
     }
 
     #[tokio::test]

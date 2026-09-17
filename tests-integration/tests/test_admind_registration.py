@@ -15,6 +15,10 @@ Covered:
 * a path where the caller may browse but not register, and one under nothing of
   theirs, told apart;
 * a file where a directory was named;
+* a root whose path is a symbolic link: the listing shows the spelling the
+  person recognises and the bucket stores the one the proxy resolved;
+* a directory reached *through* a link, which a listing shows and the ownership
+  check refuses to follow;
 * only a portal token with the password may register, or unregister;
 * unregistering removes the entry and leaves the directory alone.
 
@@ -29,6 +33,7 @@ import json
 import os
 import pwd
 import subprocess
+import urllib.parse
 import uuid
 from pathlib import Path
 
@@ -63,13 +68,27 @@ def _skip_without_landlock() -> None:
 def _tree(base: Path) -> dict[str, Path]:
     """`data/` may be registered in; `nested/` is a root of its own inside it
     that may only be browsed; `shown/` may only be browsed and has nothing
-    above it."""
+    above it.
+
+    `linked/` is a second root on `data/`, reached through a symbolic link — what
+    a site has when `/scratch/users` is a link to the filesystem's own spelling.
+    `data/link-to-a` is a link *inside* a root, which a listing follows and the
+    ownership check does not.
+    """
     data = base / "data"
     (data / "a").mkdir(parents=True)
     (data / "nested" / "deep").mkdir(parents=True)
     (data / "file.txt").write_bytes(b"12345")
+    (data / "link-to-a").symlink_to(data / "a")
     (base / "shown" / "x").mkdir(parents=True)
-    return {"data": data, "nested": data / "nested", "shown": base / "shown"}
+    linked = base / "linked"
+    linked.symlink_to(data)
+    return {
+        "data": data,
+        "nested": data / "nested",
+        "shown": base / "shown",
+        "linked": linked,
+    }
 
 
 @pytest.fixture(scope="module")
@@ -112,6 +131,9 @@ def world(openbao_server, tmp_path_factory, tls_material):
     )
     directory.add_browse_root("nested", paths["nested"], grants=(f"uid:{ME.pw_uid}:browse",))
     directory.add_browse_root("shown", paths["shown"], grants=(f"uid:{ME.pw_uid}:browse",))
+    directory.add_browse_root(
+        "linked", paths["linked"], grants=(f"uid:{ME.pw_uid}:browse_register",)
+    )
 
     proxy = ProxyHarness(
         session_dir,
@@ -198,6 +220,22 @@ def _register(world, signer, data_path: Path | str, name: str, password: str = P
     return r.status_code, r.json() if r.content else {}
 
 
+def _browse(world, signer, **params) -> tuple[int, dict]:
+    """A signed `GET /v1/browse`: what the person is shown, which is where a
+    client takes a `data_path` and a `register_root` from."""
+    admind, cert, _, _ = world
+    query = f"?{urllib.parse.urlencode(params)}" if params else ""
+    r = send_signed(
+        admind,
+        cert,
+        "GET",
+        f"/v1/browse{query}",
+        access_key=signer[0],
+        secret_key=signer[1],
+    )
+    return r.status_code, r.json()
+
+
 def _buckets(world, signer) -> dict[str, dict]:
     r = _send(world, "GET", "/v1/buckets", signer)
     assert r.status_code == 200, r.text
@@ -253,6 +291,50 @@ def test_where_a_registration_may_not_go(world, login):
     # wrong one here would otherwise be the answer.
     status, answer = _register(world, login, paths["data"] / "a", "A", password="wrong")
     assert (status, answer) == (400, {"error": "invalid_bucket_name"}), answer
+
+
+def test_the_path_stored_is_the_one_the_proxy_resolved(world, login):
+    """`linked` is a root whose path is a symbolic link to `data`, which is what
+    a site has whenever a published path is not the filesystem's own.
+
+    Both spellings are right and each has a job (phase 4.1): the listing shows
+    the one the person recognises, and the bucket stores the one the proxy
+    canonicalised while proving ownership. Which means `registration.deny_paths`
+    has two spellings to be written in, and is checked against both.
+    """
+    _, _, _, paths = world
+    status, answer = _browse(world, login, path=str(paths["linked"]))
+    assert status == 200, answer
+    listing = answer["listing"]
+    # What the client is shown, and offered: the link's own spelling.
+    assert listing["data_path"] == str(paths["linked"])
+    assert listing["register_root"] == "linked"
+
+    status, made = _register(world, login, paths["linked"] / "a", "through-a-link")
+    assert status == 201, made
+    assert made["root"] == "linked"
+    # What is stored is the other spelling, and the response says so.
+    assert made["data_path"] == str((paths["data"] / "a").resolve())
+    assert made["data_path"] != str(paths["linked"] / "a")
+    assert _buckets(world, login)["through-a-link"]["data_path"] == made["data_path"]
+
+
+def test_a_directory_reached_through_a_link_is_not_registerable(world, login):
+    """`/_ctl/list` follows a link that stays inside its root and `/_ctl/stat`
+    follows none — a link can be pointed elsewhere after the check (§7.3). So a
+    person can be looking at a directory that cannot be registered, and the
+    answer has to say that rather than `not_found`, which would tell them there
+    is nothing where they are looking.
+    """
+    _, _, _, paths = world
+    link = paths["data"] / "link-to-a"
+    status, answer = _browse(world, login, path=str(link))
+    assert status == 200, answer
+    assert answer["listing"]["register_root"] == "data", "the listing offers it"
+
+    status, answer = _register(world, login, link, "vialink")
+    assert (status, answer) == (403, {"error": "not_registerable"}), answer
+    assert "vialink" not in _buckets(world, login)
 
 
 def test_only_a_portal_token_with_the_password_may_register(world, login):
