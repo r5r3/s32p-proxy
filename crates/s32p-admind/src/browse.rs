@@ -87,7 +87,7 @@ pub fn target_for<'a>(
 /// trying to leave a root — which the worker would refuse anyway, but not
 /// before the prefix matching above had already been done on a path that means
 /// something else.
-fn components(path: &str) -> Result<Vec<&str>, ErrorCode> {
+pub(crate) fn components(path: &str) -> Result<Vec<&str>, ErrorCode> {
     let mut out = Vec::new();
     for part in path.split('/') {
         match part {
@@ -124,7 +124,7 @@ pub fn register_root<'a>(
 /// directory are decided by the wider grant and then by name, so the answer
 /// does not depend on the order they were read in — and a person who may
 /// register somewhere reaches it by pasting its path.
-fn containing_root<'a>(
+pub(crate) fn containing_root<'a>(
     asked: &[&str],
     roots: &'a [BrowseRootView],
     least: BrowseGrant,

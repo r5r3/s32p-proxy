@@ -165,7 +165,7 @@ async fn serve_with(pki: &Pki, login: bool) -> String {
         }
     });
     let names = crate::host_pin::ServerNames::new(&["127.0.0.1".to_string()]).unwrap();
-    let app = server::router(auth, ApiState::new(directory), login, names, None);
+    let app = server::router(auth, ApiState::new(directory), login, names, None, None);
     tokio::spawn(server::serve(
         listener,
         tls,

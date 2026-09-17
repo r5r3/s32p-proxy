@@ -114,18 +114,11 @@ pub trait Browse: Send + Sync {
 /// What one path **is**, as the uid's own worker sees it: the check in front of
 /// a registration (companion §7.1, §7.2).
 ///
-/// <div class="warning">No caller yet: the registration route is the first, and
-/// the call itself is covered by this module's tests.</div>
-///
 /// The request says which purpose it is for
 /// ([`s32p_support::channel::StatPurpose`]), and the proxy requires
 /// `browse_register` on the root for a registration's — checked there as well as
 /// here, because the proxy is the side that acts as the person (§8.4, phase
 /// 4.0). A trait, like [`Browse`], so the route can be tested without a proxy.
-// The registration route is its first caller in a shipped build; the call
-// itself is exercised by this module's tests, hence `not(test)`. Once the route
-// calls it, this expectation becomes unfulfilled and says so.
-#[cfg_attr(not(test), expect(dead_code, reason = "the registration route is its first caller"))]
 #[async_trait]
 pub trait Stat: Send + Sync {
     async fn stat(&self, request: UidStatRequest) -> Result<UidStatResponse, BrowseFailure>;

@@ -9,7 +9,17 @@
 ///
 /// Both in one response because the *My buckets* page shows both and the portal
 /// budget is one call per page (web UI design §7.0).
+///
+/// `POST`, signed with a portal token, with the password — registers a directory
+/// the caller owns as a bucket (companion §7.2).
 pub const BUCKETS: &str = "/v1/buckets";
+
+/// `DELETE`, signed with a portal token, with the password — unregisters one of
+/// the caller's own buckets. A route pattern, which [`bucket`] fills in.
+///
+/// It removes the directory entry and **never touches the filesystem**
+/// (companion §7.4). `POST` on [`BUCKETS`] is the other half.
+pub const BUCKET: &str = "/v1/buckets/{bucket_id}";
 
 /// `GET` — the conflicts alone, for the CLI and for monitoring.
 ///
@@ -56,6 +66,7 @@ pub const CREDENTIAL_SCOPE: &str = "/v1/credentials/{access_key}/scope";
 /// Every route above, for tests and for a service that wants to log its surface.
 pub const ALL: &[&str] = &[
     BUCKETS,
+    BUCKET,
     CONFLICTS,
     BROWSE,
     LOGIN,
@@ -68,6 +79,12 @@ pub const ALL: &[&str] = &[
 ];
 
 const ACCESS_KEY: &str = "{access_key}";
+
+/// [`BUCKET`] for one bucket. Ids are path-safe: a uuid, or an operator's own
+/// id, which the directory validates.
+pub fn bucket(bucket_id: &str) -> String {
+    BUCKET.replace("{bucket_id}", bucket_id)
+}
 
 /// [`CREDENTIAL`] for one key. Access keys are path-safe by their charset.
 pub fn credential(access_key: &str) -> String {

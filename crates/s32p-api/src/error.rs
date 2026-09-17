@@ -153,6 +153,39 @@ pub enum ErrorCode {
     /// [`Self::Overloaded`] instead: that one clears as soon as somebody's
     /// worker idles out.
     BrowseUnavailable,
+    /// The directory may not be registered because the caller does not own it
+    /// (`registration.require_owner`, companion §7.2).
+    ///
+    /// Its own code because it is the one registration failure with an
+    /// explanation the person will otherwise not guess: they can *write* the
+    /// directory, and are still refused. Registering it is what decides who
+    /// else sees it, and that right belongs to its owner.
+    NotTheOwner,
+    /// No root the caller holds `browse_register` on contains the path, or the
+    /// site's `deny_paths` excludes it (companion §7.2, §9.3).
+    ///
+    /// Distinct from [`Self::NotFound`], which would send them looking for a
+    /// path that is there, and from [`Self::PermissionDenied`], which is the
+    /// filesystem's answer: the directory exists and may well be browseable —
+    /// registering *there* is what is not allowed, and only an operator can
+    /// change that. A path under no root of theirs at all is `not_found`
+    /// instead: that one says nothing about what exists.
+    NotRegisterable,
+    /// The caller already has a bucket of that name, or the name is taken in
+    /// their own namespace.
+    ///
+    /// Only their own namespace, since a name is theirs to choose within it
+    /// (companion §4.1): two people may each have a `data`.
+    BucketNameTaken,
+    /// The name cannot be a bucket's: outside the S3 bucket-name rules, which
+    /// this service will not bend, since a name it accepted but a client could
+    /// not address would be worse than a refusal.
+    InvalidBucketName,
+    /// The caller already owns `registration.max_buckets_per_user` buckets.
+    ///
+    /// Not [`Self::Overloaded`]: nothing is busy, and retrying will not help —
+    /// the person unregisters something or asks an operator for more.
+    TooManyBuckets,
     /// This caller's uid has sent more requests than its allowance, or has as
     /// many in flight as it may; `Retry-After` says, in seconds, when to try
     /// again.
@@ -192,6 +225,11 @@ impl ErrorCode {
         ErrorCode::DirectoryTooLarge,
         ErrorCode::PermissionDenied,
         ErrorCode::BrowseUnavailable,
+        ErrorCode::NotTheOwner,
+        ErrorCode::NotRegisterable,
+        ErrorCode::BucketNameTaken,
+        ErrorCode::InvalidBucketName,
+        ErrorCode::TooManyBuckets,
         ErrorCode::TooManyRequests,
     ];
 
@@ -221,6 +259,11 @@ impl ErrorCode {
             ErrorCode::DirectoryTooLarge => "directory_too_large",
             ErrorCode::PermissionDenied => "permission_denied",
             ErrorCode::BrowseUnavailable => "browse_unavailable",
+            ErrorCode::NotTheOwner => "not_the_owner",
+            ErrorCode::NotRegisterable => "not_registerable",
+            ErrorCode::BucketNameTaken => "bucket_name_taken",
+            ErrorCode::InvalidBucketName => "invalid_bucket_name",
+            ErrorCode::TooManyBuckets => "too_many_buckets",
             ErrorCode::TooManyRequests => "too_many_requests",
         }
     }
@@ -250,6 +293,9 @@ impl ErrorCode {
             }
             ErrorCode::MisdirectedRequest => StatusCode::MISDIRECTED_REQUEST,
             ErrorCode::InvalidPassword | ErrorCode::PortalTokenRequired => StatusCode::FORBIDDEN,
+            ErrorCode::NotTheOwner | ErrorCode::NotRegisterable => StatusCode::FORBIDDEN,
+            ErrorCode::InvalidBucketName => StatusCode::BAD_REQUEST,
+            ErrorCode::BucketNameTaken | ErrorCode::TooManyBuckets => StatusCode::CONFLICT,
             ErrorCode::KeyNameTaken | ErrorCode::TooManyKeys | ErrorCode::ConcurrentChange => {
                 StatusCode::CONFLICT
             }
@@ -383,10 +429,15 @@ mod tests {
                 | ErrorCode::DirectoryTooLarge
                 | ErrorCode::PermissionDenied
                 | ErrorCode::BrowseUnavailable
+                | ErrorCode::NotTheOwner
+                | ErrorCode::NotRegisterable
+                | ErrorCode::BucketNameTaken
+                | ErrorCode::InvalidBucketName
+                | ErrorCode::TooManyBuckets
                 | ErrorCode::TooManyRequests => {}
             }
         }
-        assert_eq!(ErrorCode::ALL.len(), 23, "a new variant belongs in ALL too");
+        assert_eq!(ErrorCode::ALL.len(), 28, "a new variant belongs in ALL too");
 
         // No duplicates, and no two variants sharing a wire form.
         let mut seen: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();

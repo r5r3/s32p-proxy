@@ -455,6 +455,7 @@ mod tests {
             None,
             names(),
             None,
+            None,
         );
         (router, state)
     }
@@ -496,6 +497,7 @@ mod tests {
             crate::api::ApiState::new(stalled),
             None,
             names(),
+            None,
             None,
         )
     }
@@ -738,6 +740,7 @@ mod tests {
             None,
             names(),
             None,
+            None,
         );
         let request = || shaped("ANYKEY", "s3", amz_now(), Some(EMPTY_SHA256), vec![]);
 
@@ -839,6 +842,7 @@ mod tests {
             None,
             names(),
             None,
+            None,
         );
         let lost = format!("ASIA{}", "A".repeat(16));
         for _ in 0..5 {
@@ -929,6 +933,7 @@ mod tests {
             crate::api::ApiState::new(stalled),
             None,
             names(),
+            None,
             None,
         );
         // A resolution that never finishes holds its place.

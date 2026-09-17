@@ -871,6 +871,67 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         Ok(id)
     }
 
+    /// Store a bucket a person registered (companion §7.2): **owned**, so its
+    /// name is claimed in that person's own namespace and a name already theirs
+    /// is a refusal rather than a shadowed duplicate.
+    ///
+    /// `Ok(None)` is that refusal — the caller's answer to give, not an error.
+    /// The name is claimed before the document is written, as
+    /// [`Self::upsert_bucket`] does it, so a failure in between leaves a claim
+    /// with nothing behind it and `reindex-names` is what clears it.
+    pub async fn create_owned_bucket(
+        &self,
+        owner_uid: u32,
+        name: &str,
+        data_path: &str,
+        acl: Vec<AclEntry>,
+    ) -> Result<Option<String>> {
+        s32p_directory::validate_bucket_name(name)?;
+        let id = Uuid::new_v4().to_string();
+        match self.claim_name(Some(owner_uid), name, &id).await? {
+            NameClaim::HeldByOther(holder) => {
+                tracing::info!(
+                    name,
+                    owner_uid,
+                    holder = holder.as_str(),
+                    "the name is already this owner's; refusing the registration"
+                );
+                return Ok(None);
+            }
+            NameClaim::Claimed | NameClaim::AlreadyOurs | NameClaim::Vanished => {}
+        }
+        self.upsert_bucket(BucketDoc {
+            id: id.clone(),
+            name: name.to_string(),
+            data_path: data_path.to_string(),
+            acl,
+            owner_uid: Some(owner_uid),
+            created_at: Some(s32p_directory::now_unix()),
+        })
+        .await?;
+        Ok(Some(id))
+    }
+
+    /// The canonical names this owner holds — one per bucket they own, which is
+    /// what `registration.max_buckets_per_user` counts.
+    ///
+    /// From the claim index rather than by listing every bucket: the index is
+    /// what a name is refused against, so counting it counts exactly what the
+    /// person may still create. A claim whose bucket is gone counts until
+    /// `reindex-names` removes it, exactly as a stale key-index entry counts
+    /// towards `max_keys_per_user`.
+    pub async fn owned_names(&self, owner_uid: u32) -> Result<Vec<String>> {
+        let root = self.layout.idx_name_root(Some(owner_uid));
+        let Some(names) = self.kv_list_opt(&root).await? else {
+            return Ok(Vec::new());
+        };
+        Ok(names
+            .into_iter()
+            .map(|n| n.trim_end_matches('/').to_string())
+            .filter(|n| !n.is_empty())
+            .collect())
+    }
+
     pub async fn upsert_bucket(&self, mut bucket: BucketDoc) -> Result<()> {
         if bucket.id.trim().is_empty() {
             return Err(anyhow!("bucket.id must not be empty"));

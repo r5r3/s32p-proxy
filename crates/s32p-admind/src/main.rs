@@ -10,6 +10,7 @@ mod audit;
 mod auth;
 mod authorize;
 mod browse;
+mod buckets;
 mod config;
 mod credentials;
 mod host_pin;
@@ -19,6 +20,7 @@ mod login;
 mod provider;
 mod proxy_channel;
 mod ratelimit;
+mod registration;
 mod server;
 mod source_filter;
 #[cfg(any(test, feature = "static-auth"))]
@@ -160,6 +162,8 @@ fn main() -> Result<()> {
                 accounts: login::account_of,
             });
             let poller_keys: Arc<dyn keys::KeyStore> = key_store.clone();
+            // The same client again, as the writer of buckets (companion §7.2).
+            let bucket_store: Arc<dyn buckets::BucketStore> = key_store.clone();
             let credentials = credentials::CredentialState::new(
                 key_store,
                 directory.clone(),
@@ -179,7 +183,8 @@ fn main() -> Result<()> {
                     socket = %channel.socket.display(),
                     usage_poll_interval_secs = channel.usage_poll_interval_secs,
                     "the proxy's channel is configured: credential changes are sent to it, its \
-                     usage counts polled, and GET /v1/browse served through it"
+                     usage counts polled, and GET /v1/browse and the ownership check behind \
+                     POST /v1/buckets served through it"
                 );
                 proxy
             });
@@ -188,22 +193,52 @@ fn main() -> Result<()> {
                 proxy.clone().map(|p| p as Arc<dyn proxy_channel::Invalidate>);
             let browse: Option<Arc<dyn proxy_channel::Browse>> =
                 proxy.clone().map(|p| p as Arc<dyn proxy_channel::Browse>);
+            let stat: Option<Arc<dyn proxy_channel::Stat>> =
+                proxy.clone().map(|p| p as Arc<dyn proxy_channel::Stat>);
             let credentials = match invalidate {
                 Some(invalidate) => credentials.with_channel(invalidate),
                 None => {
                     tracing::warn!(
                         "proxy_channel is not configured: a credential change reaches the proxy \
                          only when its cache expires, no last_used_at is written, and \
-                         GET /v1/browse answers browse_unavailable"
+                         GET /v1/browse and POST /v1/buckets answer browse_unavailable"
                     );
                     credentials
                 }
             };
+            // Registering needs a password to authorise it and a worker to
+            // prove ownership with, so it is served only with both.
+            let registration = login.clone().map(|login| {
+                let state = registration::RegistrationState::new(
+                    bucket_store,
+                    directory.clone(),
+                    Some(login),
+                    cfg.registration.clone(),
+                );
+                match stat {
+                    Some(stat) => state.with_stat(stat),
+                    None => state,
+                }
+            });
+            if registration.is_none() {
+                tracing::info!(
+                    "no login provider is configured: POST /v1/buckets and DELETE \
+                     /v1/buckets/{{id}} are not served"
+                );
+            } else {
+                tracing::info!(
+                    require_owner = cfg.registration.require_owner,
+                    deny_paths = cfg.registration.deny_paths.len(),
+                    max_buckets_per_user = cfg.registration.max_buckets_per_user,
+                    "registration is served"
+                );
+            }
             let api = match browse {
                 Some(browse) => api::ApiState::new(directory).with_browse(browse),
                 None => api::ApiState::new(directory),
             };
-            let app = server::router(auth_state, api, login, names, Some(credentials));
+            let app =
+                server::router(auth_state, api, login, names, Some(credentials), registration);
             server::serve(listener, tls, sources, app, server::shutdown_signal()).await
         })
 }

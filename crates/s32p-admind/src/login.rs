@@ -486,7 +486,7 @@ mod tests {
             accounts,
         });
         let names = crate::host_pin::ServerNames::new(&[HOST.to_string()]).unwrap();
-        let router = crate::server::router(auth, ApiState::new(dir), login, names, None);
+        let router = crate::server::router(auth, ApiState::new(dir), login, names, None, None);
         Service { router, tokens, provider }
     }
 

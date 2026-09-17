@@ -487,7 +487,10 @@ def test_an_unknown_config_key_is_refused(tmp_path_factory, tls_material):
         cert=cert,
         key=key,
         # A restriction from a later phase, which this build does not know yet.
-        extra_config={"registration": {"deny_paths": ["/scratch/restricted"]}},
+        # (`registration` was this key until phase 4.5 implemented it — which is
+        # the point: a build that knows a key accepts it, and one that does not
+        # must refuse it rather than ignore it.)
+        extra_config={"sharing": {"max_shares_per_bucket": 100}},
     )
     rc, log = h.run_until_exit()
     assert rc != 0, f"admind must refuse an unknown config key; it exited 0:\n{log}"

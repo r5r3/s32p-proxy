@@ -563,6 +563,23 @@ fn explain(error: ClientError, call: Call) -> anyhow::Error {
         (ErrorCode::BrowseUnavailable, _) => {
             "the service cannot browse the filesystem right now; try again shortly"
         }
+        // Registering has no command here yet either.
+        (ErrorCode::NotTheOwner, _) => {
+            "that directory is not yours; registering it decides who else may see it, so its \
+             owner has to do it"
+        }
+        (ErrorCode::NotRegisterable, _) => {
+            "buckets may not be registered there; your site decides where they may be, and an \
+             operator can say where"
+        }
+        (ErrorCode::BucketNameTaken, _) => "you already have a bucket of that name",
+        (ErrorCode::InvalidBucketName, _) => {
+            "that is not a usable bucket name: 3–63 characters of a–z, 0–9, dots and dashes, \
+             starting and ending with a letter or digit"
+        }
+        (ErrorCode::TooManyBuckets, _) => {
+            "you have as many buckets as your site allows; unregister one, or ask an operator"
+        }
     };
     match api.request_id {
         Some(id) => anyhow!("{sentence} ({}, request {id})", api.error),

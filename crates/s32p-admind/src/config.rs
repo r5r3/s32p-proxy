@@ -8,7 +8,10 @@
 //! see no error, and get no restriction. So the struct grows one phase at a time
 //! and a config written for a later version fails to start, loudly.
 
-use std::{net::SocketAddr, path::PathBuf};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, bail};
 use ipnet::IpNet;
@@ -60,10 +63,89 @@ pub struct AdmindConfig {
     pub credentials: CredentialsConfig,
 
     /// The proxy's channel (companion §8.4; `crate::proxy_channel`). Absent: a
-    /// credential change reaches the proxy only when its cache expires, and no
-    /// `last_used_at` is written. Both are announced at startup.
+    /// credential change reaches the proxy only when its cache expires, no
+    /// `last_used_at` is written, and neither browsing nor registration is
+    /// served. All of it is announced at startup.
     #[serde(default)]
     pub proxy_channel: Option<ProxyChannelConfig>,
+
+    /// Registering a directory as a bucket (companion §7.2;
+    /// `crate::registration`).
+    #[serde(default)]
+    pub registration: RegistrationConfig,
+}
+
+/// The ceiling on `registration.max_buckets_per_user`: high enough for any
+/// person's own use, low enough that a runaway script cannot fill the
+/// directory.
+const MAX_BUCKETS_PER_USER: u32 = 1000;
+
+/// What a registration must satisfy beyond the browse-root grants, which are the
+/// directory's and say *where* a person may register at all (§9.4).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RegistrationConfig {
+    /// Refuse a directory whose owner is not the caller (companion §7.2).
+    ///
+    /// **A rule, not a conservative default.** Registering a directory makes
+    /// the caller the party who decides who *else* sees it. A group-writable
+    /// project directory that any member could register is one any member could
+    /// then share outward — to a user outside the group, or to a second group —
+    /// without its owner ever being asked. Turning this off is not "being
+    /// permissive": it transfers the sharing right to everyone with write
+    /// access. The group-managed case is served by group-owned buckets with a
+    /// designated administrator (§15 Q2), not by this key.
+    pub require_owner: bool,
+
+    /// Paths beneath which nothing may be registered, whatever grant a browse
+    /// root carries. The grants say where registration is *possible*; this
+    /// subtracts from them, and it is the only thing that does (§4.3 of the
+    /// phase notes: a narrower nested root is not a denial).
+    pub deny_paths: Vec<PathBuf>,
+
+    /// How many buckets one person may own. Counted from the names they hold in
+    /// their own namespace.
+    pub max_buckets_per_user: u32,
+}
+
+impl Default for RegistrationConfig {
+    fn default() -> Self {
+        Self {
+            require_owner:        true,
+            deny_paths:           Vec::new(),
+            max_buckets_per_user: 50,
+        }
+    }
+}
+
+impl RegistrationConfig {
+    /// Whether `path` is beneath a `deny_paths` entry, component-wise so that
+    /// `/data/restricted2` is not beneath `/data/restricted`.
+    pub fn denies(&self, path: &Path) -> Option<&Path> {
+        self.deny_paths
+            .iter()
+            .find(|denied| path.starts_with(denied))
+            .map(PathBuf::as_path)
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.max_buckets_per_user == 0 {
+            bail!("registration.max_buckets_per_user must be at least 1");
+        }
+        if self.max_buckets_per_user > MAX_BUCKETS_PER_USER {
+            bail!(
+                "registration.max_buckets_per_user {} is above the ceiling of \
+                 {MAX_BUCKETS_PER_USER}",
+                self.max_buckets_per_user
+            );
+        }
+        for path in &self.deny_paths {
+            if !path.is_absolute() {
+                bail!("registration.deny_paths {} is not absolute", path.display());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Where the proxy listens for `admind`, and how often its usage counts are
@@ -541,6 +623,7 @@ impl AdmindConfig {
         if !(1..=MAX_KEYS_PER_USER).contains(&self.credentials.max_keys_per_user) {
             bail!("credentials.max_keys_per_user must be between 1 and {MAX_KEYS_PER_USER}");
         }
+        self.registration.check()?;
 
         if let Some(ldap) = &self.ldap {
             ldap.validate()?;

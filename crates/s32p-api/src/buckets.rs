@@ -1,4 +1,7 @@
-//! `GET /v1/buckets` and `GET /v1/conflicts`.
+//! `GET /v1/buckets` and `GET /v1/conflicts`, and the registration that makes
+//! one: `POST /v1/buckets`, `DELETE /v1/buckets/{bucket_id}`.
+
+use std::fmt;
 
 use s32p_directory::{AccessLevel, NameSource, Resolved};
 use serde::{Deserialize, Serialize};
@@ -284,4 +287,57 @@ mod tests {
         );
         assert_eq!(serde_json::from_str::<BucketsResponse>(&json).unwrap(), r);
     }
+}
+
+/// `POST /v1/buckets`: register a directory the caller owns as a bucket of
+/// theirs (companion §7.2).
+///
+/// **The path is absolute**, exactly as a listing gave it
+/// ([`crate::BrowseListing::data_path`]), and the service resolves which root
+/// the registration is made under — among the caller's roots that contain the
+/// path and carry `browse_register`, the deepest. A client does not name the
+/// root: the root that *allows* registering here need not be the one the
+/// directory was browsed through, and repeating that resolution in every client
+/// is how they come to disagree (phase 4.3).
+///
+/// The **password** comes with it, as it does with every change to a
+/// credential, and only a portal token may sign the request (§8.6 measure 4):
+/// a bucket is how a directory becomes readable over S3 at all, so a credential
+/// that leaked must not be able to make one.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterRequest {
+    /// The absolute path of the directory to register.
+    pub data_path: String,
+    /// The bucket's name, in the caller's own namespace (§4.1). Two people may
+    /// each have a `data`.
+    pub name:      String,
+    pub password:  String,
+}
+
+impl fmt::Debug for RegisterRequest {
+    /// Never the password, in a log line or a panic.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegisterRequest")
+            .field("data_path", &self.data_path)
+            .field("name", &self.name)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+/// What a registration made.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisteredBucket {
+    pub bucket_id: String,
+    pub name:      String,
+    /// The path as it was **stored**, which is the one the proxy resolved while
+    /// proving the caller owns it. It may be spelled differently from the
+    /// `data_path` the request named — a root reached through a symbolic link is
+    /// the ordinary case — and this is the spelling every later check uses
+    /// (phase 4.1).
+    pub data_path: String,
+    /// The browse root the registration was made under, so the answer says
+    /// which grant allowed it.
+    pub root:      String,
 }

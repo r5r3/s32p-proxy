@@ -54,7 +54,10 @@ pub use auth::{LoginRequest, LoginResponse};
 pub use browse::{
     BrowseEntry, BrowseEntryMeta, BrowseListing, BrowseQuery, BrowseResponse, BrowseRoot,
 };
-pub use buckets::{BucketEntry, BucketsResponse, ConflictEntry, ConflictsResponse, UserRef};
+pub use buckets::{
+    BucketEntry, BucketsResponse, ConflictEntry, ConflictsResponse, RegisterRequest,
+    RegisteredBucket, UserRef,
+};
 #[cfg(feature = "client")]
 pub use client::{Client, ClientError, Credentials, Trust, admin_base_url};
 pub use credentials::{

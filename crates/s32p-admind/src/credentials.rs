@@ -650,7 +650,7 @@ mod tests {
         let names = ServerNames::new(&["admind.example".to_string()]).unwrap();
         let rate_limits = auth.limits.clone();
         let router =
-            crate::server::router(auth, ApiState::new(dir), login, names, Some(credentials));
+            crate::server::router(auth, ApiState::new(dir), login, names, Some(credentials), None);
         Service { router, tokens, limits: rate_limits, invalidated }
     }
 
