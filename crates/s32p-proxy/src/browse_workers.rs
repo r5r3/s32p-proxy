@@ -2,7 +2,13 @@
 //!
 //! The `admind` channel asks for a listing or a stat *as a uid*. This module
 //! answers it: it reads the browse roots the uid holds a grant on, refuses a
-//! root outside them, and has that uid's worker do the reading, as the uid.
+//! root outside them or one whose grant is narrower than the call needs
+//! ([`required_grant`]), and has that uid's worker do the reading, as the uid.
+//!
+//! `admind` checks the same grant first, from an uncached read. Both checks
+//! stand: `admind` navigates, this side is the one that may act as the person
+//! (companion §8.4), and a check on only one of them would be a decision no
+//! process is left to enforce.
 //!
 //! A worker is staged from [`BrowseRootView`]s only: each root a link in its
 //! staged directory and a `--list` Landlock rule, never `--ro` or `--rw`. It is
@@ -40,8 +46,11 @@ use bytes::Bytes;
 use http::{Request, StatusCode, header};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
-use s32p_directory::{BrowseRootDirectory, BrowseRootView, posix_users};
-use s32p_support::browse_ctl::{self, CtlError, ErrorCode, ListRequest, StatRequest};
+use s32p_directory::{BrowseGrant, BrowseRootDirectory, BrowseRootView, posix_users};
+use s32p_support::{
+    browse_ctl::{self, CtlError, ErrorCode, ListRequest, StatRequest},
+    channel::StatPurpose,
+};
 use serde::Serialize;
 use tempfile::TempDir;
 use tokio::{
@@ -180,22 +189,31 @@ impl BrowseWorkers {
         }))
     }
 
-    /// `/_ctl/list` as `uid`.
+    /// `/_ctl/list` as `uid`. Any grant on the root allows it: both kinds
+    /// include browsing.
     pub async fn list(self: &Arc<Self>, uid: u32, req: ListRequest) -> Answer {
         let root = req.root.clone();
-        self.call(uid, &root, browse_ctl::LIST_PATH, &req).await
+        self.call(uid, &root, BrowseGrant::Browse, browse_ctl::LIST_PATH, &req).await
     }
 
-    /// `/_ctl/stat` as `uid`.
-    pub async fn stat(self: &Arc<Self>, uid: u32, req: StatRequest) -> Answer {
+    /// `/_ctl/stat` as `uid`, for the reason `purpose` gives — which decides the
+    /// grant the root must carry ([`required_grant`]).
+    pub async fn stat(
+        self: &Arc<Self>,
+        uid: u32,
+        purpose: StatPurpose,
+        req: StatRequest,
+    ) -> Answer {
         let root = req.root.clone();
-        self.call(uid, &root, browse_ctl::STAT_PATH, &req).await
+        self.call(uid, &root, required_grant(purpose), browse_ctl::STAT_PATH, &req)
+            .await
     }
 
     async fn call<T: Serialize>(
         self: &Arc<Self>,
         uid: u32,
         root: &str,
+        required: BrowseGrant,
         path: &str,
         body: &T,
     ) -> Answer {
@@ -218,8 +236,37 @@ impl BrowseWorkers {
                 ));
             }
         };
-        if !roots.iter().any(|r| r.name == root) {
-            return Err(CtlError::new(ErrorCode::NoSuchRoot, format!("no browse root {root:?}")));
+        match roots.iter().find(|r| r.name == root) {
+            None => {
+                return Err(CtlError::new(
+                    ErrorCode::NoSuchRoot,
+                    format!("no browse root {root:?}"),
+                ));
+            }
+            // The grant is checked here as well as in `admind`, on this proxy's
+            // own read of the directory (companion §8.4): `admind` navigates,
+            // and this is the side that may act as the person. A narrower grant
+            // here than there means this proxy's cached roots are behind — up to
+            // the cache's TTL for a *widened* grant, since nothing pushes a
+            // grant change the way a credential change is pushed.
+            Some(held) if held.grant < required => {
+                tracing::info!(
+                    uid,
+                    root,
+                    held = held.grant.as_str(),
+                    required = required.as_str(),
+                    "browse: the root's grant is narrower than the call needs"
+                );
+                return Err(CtlError::new(
+                    ErrorCode::NoRegisterGrant,
+                    format!(
+                        "browse root {root:?} is granted {} to uid {uid}, not {}",
+                        held.grant.as_str(),
+                        required.as_str()
+                    ),
+                ));
+            }
+            Some(_) => {}
         }
 
         let worker = self.ensure_running(uid, &roots).await?;
@@ -425,6 +472,19 @@ fn usable_roots(uid: u32, roots: Vec<BrowseRootView>, allowed: &[String]) -> Vec
         }
     }
     usable
+}
+
+/// The grant a stat's purpose requires on the root.
+///
+/// A plain stat needs nothing a listing does not: `/_ctl/list` already reports
+/// `uid`, `gid` and `mode` for every entry it returns. A registration stat is
+/// the ownership proof §7.2 accepts, and registering is the separate right of
+/// §9.3 — so it needs the root to carry `browse_register`.
+fn required_grant(purpose: StatPurpose) -> BrowseGrant {
+    match purpose {
+        StatPurpose::Show => BrowseGrant::Browse,
+        StatPurpose::Register => BrowseGrant::BrowseRegister,
+    }
 }
 
 /// What a worker was staged from: each root's id, name and resolved path, in
@@ -727,6 +787,11 @@ browse:
         answer.unwrap_err().code
     }
 
+    /// The same root, granted wider.
+    fn registerable(root: BrowseRootView) -> BrowseRootView {
+        BrowseRootView { grant: BrowseGrant::BrowseRegister, ..root }
+    }
+
     #[tokio::test]
     async fn uid_0_an_unknown_uid_and_an_ungranted_root_are_refused_before_any_worker() {
         let s = Scratch::new("refusals");
@@ -744,8 +809,54 @@ browse:
         assert_eq!(code(w.list(2000, list("home")).await), ErrorCode::UnknownUser);
         assert_eq!(code(w.list(1000, list("proj")).await), ErrorCode::NoSuchRoot);
         let stat = StatRequest { root: "proj".to_string(), path: String::new() };
-        assert_eq!(code(w.stat(1000, stat).await), ErrorCode::NoSuchRoot);
+        assert_eq!(code(w.stat(1000, StatPurpose::Show, stat).await), ErrorCode::NoSuchRoot);
         assert!(w.slots.is_empty(), "no worker was asked for");
+    }
+
+    #[tokio::test]
+    async fn a_registration_stat_needs_the_register_grant_and_a_listing_does_not() {
+        let s = Scratch::new("grants");
+        let w = workers(
+            Roots(HashMap::from([(
+                1000,
+                Some(vec![root("shown", &s.path("")), registerable(root("mine", &s.path("")))]),
+            )])),
+            10,
+        );
+        let stat = |root: &str| StatRequest { root: root.to_string(), path: String::new() };
+        let list = |root: &str| ListRequest {
+            root:  root.to_string(),
+            path:  String::new(),
+            after: None,
+            limit: None,
+        };
+
+        // A root granted `browse` may be listed and stat'ed, and not registered
+        // in — the refusal says which of the two it is.
+        assert_eq!(
+            code(w.stat(1000, StatPurpose::Register, stat("shown")).await),
+            ErrorCode::NoRegisterGrant
+        );
+        assert!(w.slots.is_empty(), "refused before a worker was asked for");
+
+        // Everything else gets as far as the worker, which cannot start here
+        // (the configured exec does not exist). What matters is that the grant
+        // no longer refuses it.
+        for answer in [
+            w.stat(1000, StatPurpose::Show, stat("shown")).await,
+            w.list(1000, list("shown")).await,
+            w.stat(1000, StatPurpose::Register, stat("mine")).await,
+            w.stat(1000, StatPurpose::Show, stat("mine")).await,
+        ] {
+            assert_eq!(code(answer), ErrorCode::Unavailable);
+        }
+
+        // A root that is not the caller's at all is still answered as such,
+        // whatever the purpose: "not yours" is not "not registerable".
+        assert_eq!(
+            code(w.stat(1000, StatPurpose::Register, stat("theirs")).await),
+            ErrorCode::NoSuchRoot
+        );
     }
 
     #[tokio::test]

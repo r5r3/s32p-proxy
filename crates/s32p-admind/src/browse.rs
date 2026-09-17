@@ -185,6 +185,11 @@ pub fn failure_code(failure: &BrowseFailure) -> ErrorCode {
         // somebody browsing can be done for, which is what `not_entitled` is.
         Some(CtlErrorCode::Forbidden | CtlErrorCode::UnknownUser) => ErrorCode::NotEntitled,
         Some(CtlErrorCode::NoSuchRoot | CtlErrorCode::NotFound) => ErrorCode::NotFound,
+        // Reached only when the proxy's view of the caller's grants is behind
+        // this one's — a listing needs no more than `browse`, and phase 4's
+        // registration answers its own code before the channel is asked. "No
+        // root of that name you may do this in" is the same answer as no root.
+        Some(CtlErrorCode::NoRegisterGrant) => ErrorCode::NotFound,
         // A path that leads out of the root, or passes a link the worker will
         // not follow, is not a path this API shows — the same answer as one
         // that is not there.
@@ -414,6 +419,7 @@ mod tests {
         let refused = |code| BrowseFailure::Refused(CtlError::new(code, "why"));
         let cases = [
             (CtlErrorCode::NoSuchRoot, ErrorCode::NotFound),
+            (CtlErrorCode::NoRegisterGrant, ErrorCode::NotFound),
             (CtlErrorCode::NotFound, ErrorCode::NotFound),
             (CtlErrorCode::OutsideRoot, ErrorCode::NotFound),
             (CtlErrorCode::Symlink, ErrorCode::NotFound),

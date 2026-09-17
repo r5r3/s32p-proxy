@@ -290,12 +290,12 @@ async fn browse_call(
         let root = req.root.clone();
         (uid, root, browse.list(uid, req).await)
     } else {
-        let (uid, req) = match body::<UidStatRequest>(req).await {
+        let (uid, purpose, req) = match body::<UidStatRequest>(req).await {
             Ok(r) => r.into_parts(),
             Err(e) => return refused(e),
         };
         let root = req.root.clone();
-        (uid, root, browse.stat(uid, req).await)
+        (uid, root, browse.stat(uid, purpose, req).await)
     };
 
     let resp = match answered {

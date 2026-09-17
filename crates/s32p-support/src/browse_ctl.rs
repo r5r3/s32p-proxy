@@ -127,6 +127,16 @@ pub enum ErrorCode {
     MethodNotAllowed,
     /// `root` names no browse root the person holds a grant on.
     NoSuchRoot,
+    /// The person may browse `root` but not register there: the root's grant is
+    /// `browse`, and the call asked for what `browse_register` allows
+    /// (companion §9.3).
+    ///
+    /// Produced by the proxy, never by a worker — a worker is staged from paths
+    /// and knows nothing about grants. Distinct from [`Self::NoSuchRoot`] so
+    /// that a proxy log tells "there is no such root of yours" from "that root
+    /// is not one you may register in", which is the disagreement worth
+    /// noticing: `admind` checks the same grant first, from an uncached read.
+    NoRegisterGrant,
     /// Nothing exists at `path`, or on the channel, no such endpoint.
     NotFound,
     /// `path` is not a directory, or passes something that is not one.
@@ -157,7 +167,9 @@ impl ErrorCode {
     pub fn status(self) -> StatusCode {
         match self {
             Self::BadRequest => StatusCode::BAD_REQUEST,
-            Self::Forbidden | Self::PermissionDenied => StatusCode::FORBIDDEN,
+            Self::Forbidden | Self::PermissionDenied | Self::NoRegisterGrant => {
+                StatusCode::FORBIDDEN
+            }
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::NoSuchRoot | Self::NotFound | Self::UnknownUser => StatusCode::NOT_FOUND,
             Self::Busy | Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,

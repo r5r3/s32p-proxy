@@ -6,7 +6,9 @@
 //!
 //! - [`CHANNEL_LIST_PATH`] and [`CHANNEL_STAT_PATH`] carry a
 //!   [`crate::browse_ctl`] request together with the `uid` to act as, and
-//!   answer as that uid's browse worker does.
+//!   answer as that uid's browse worker does. A stat also says **why** it is
+//!   asked ([`StatPurpose`]), because the two purposes need different grants on
+//!   the root.
 //! - [`CHANNEL_INVALIDATE_PATH`] drops what the proxy holds for one access
 //!   key, so a key `admind` has just created, rotated, deleted or rescoped
 //!   takes effect at once instead of after the cache's TTL.
@@ -75,20 +77,54 @@ impl UidListRequest {
     }
 }
 
+/// Why a path is being stat'ed, which decides the grant the proxy requires on
+/// the root (companion §9.3).
+///
+/// On the wire so that the requirement is stated rather than inferred from the
+/// endpoint: one call answers both purposes, and a proxy must not have to guess
+/// which one it is serving.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatPurpose {
+    /// Show what a path is. Any grant on the root is enough: a listing already
+    /// reports the same fields for every entry it returns, so this adds only
+    /// `dev` and `ino` to what browsing gives.
+    #[default]
+    Show,
+    /// The ownership proof in front of a registration (companion §7.2), which
+    /// needs `browse_register` on the root.
+    Register,
+}
+
+impl StatPurpose {
+    /// Whether this is the default, so it is left off the wire.
+    pub fn is_show(&self) -> bool {
+        matches!(self, Self::Show)
+    }
+}
+
 /// A [`StatRequest`] on the channel, made as the person with `uid`.
+///
+/// `purpose` is absent on the wire unless it is [`StatPurpose::Register`], so a
+/// request from an older `admind` reads as a plain stat. The other direction
+/// **fails closed** and by construction: `deny_unknown_fields` makes a proxy
+/// that predates the field refuse a registration stat as `bad_request` rather
+/// than answer it without checking the grant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UidStatRequest {
-    pub uid:  u32,
-    pub root: String,
+    pub uid:     u32,
+    pub root:    String,
     #[serde(default)]
-    pub path: String,
+    pub path:    String,
+    #[serde(default, skip_serializing_if = "StatPurpose::is_show")]
+    pub purpose: StatPurpose,
 }
 
 impl UidStatRequest {
-    pub fn into_parts(self) -> (u32, StatRequest) {
-        let Self { uid, root, path } = self;
-        (uid, StatRequest { root, path })
+    pub fn into_parts(self) -> (u32, StatPurpose, StatRequest) {
+        let Self { uid, root, path, purpose } = self;
+        (uid, purpose, StatRequest { root, path })
     }
 }
 
@@ -146,12 +182,44 @@ mod tests {
                 }
             )
         );
+        // A stat from an `admind` that predates `purpose` is a plain one.
         let s: UidStatRequest = serde_json::from_str(r#"{"uid":7,"root":"home"}"#).unwrap();
-        assert_eq!(s.into_parts(), (7, StatRequest { root: "home".into(), path: "".into() }));
+        assert_eq!(
+            s.into_parts(),
+            (7, StatPurpose::Show, StatRequest { root: "home".into(), path: "".into() })
+        );
         assert!(serde_json::from_str::<UidListRequest>(r#"{"root":"home"}"#).is_err());
         assert!(serde_json::from_str::<UidStatRequest>(r#"{"uid":7,"root":"h","as":0}"#).is_err());
         assert_eq!(ErrorCode::Busy.status(), http::StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(serde_json::to_string(&ErrorCode::UnknownUser).unwrap(), r#""unknown_user""#);
+    }
+
+    #[test]
+    fn a_stat_says_why_it_is_asked_and_says_nothing_when_it_is_a_plain_one() {
+        let plain = UidStatRequest {
+            uid:     7,
+            root:    "home".into(),
+            path:    "a".into(),
+            purpose: StatPurpose::Show,
+        };
+        assert_eq!(
+            serde_json::to_string(&plain).unwrap(),
+            r#"{"uid":7,"root":"home","path":"a"}"#,
+            "the default is left off, so an older proxy sees the request it knows"
+        );
+
+        let register = UidStatRequest { purpose: StatPurpose::Register, ..plain };
+        let wire = serde_json::to_string(&register).unwrap();
+        assert_eq!(wire, r#"{"uid":7,"root":"home","path":"a","purpose":"register"}"#);
+        assert_eq!(serde_json::from_str::<UidStatRequest>(&wire).unwrap(), register);
+        assert_eq!(register.into_parts().1, StatPurpose::Register);
+
+        // And a purpose this build does not know is refused, not taken for the
+        // default: the grant to require would be a guess.
+        assert!(
+            serde_json::from_str::<UidStatRequest>(r#"{"uid":7,"root":"h","purpose":"share"}"#)
+                .is_err()
+        );
     }
 
     #[test]

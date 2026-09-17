@@ -82,8 +82,9 @@ def _list(sock: Path, uid: int, root: str, **fields):
     return _call(sock, "POST", "/v1/browse/list", {"uid": uid, "root": root, **fields})
 
 
-def _stat(sock: Path, uid: int, root: str, path: str = ""):
-    return _call(sock, "POST", "/v1/browse/stat", {"uid": uid, "root": root, "path": path})
+def _stat(sock: Path, uid: int, root: str, path: str = "", **fields):
+    body = {"uid": uid, "root": root, "path": path, **fields}
+    return _call(sock, "POST", "/v1/browse/stat", body)
 
 
 def _names(answer) -> list[str]:
@@ -154,6 +155,9 @@ def browsing(tmp_path_factory):
     h = _harness(tmp_path_factory, "browse")
     paths = _tree(h.session_dir / "tree")
     h.directory.add_browse_root("data", paths["data"], grants=(f"uid:{ME}:browse",))
+    # The same directory, granted the wider of the two rights (§9.3), so the
+    # grant is the only difference between the two roots.
+    h.directory.add_browse_root("mine", paths["data"], grants=(f"uid:{ME}:browse_register",))
     h.directory.add_browse_root("other", paths["other"], grants=(f"uid:{OTHER_UID}:browse",))
     h.directory.add_browse_root("missing", paths["missing"], grants=(f"uid:{ME}:browse",))
     h.start()
@@ -208,6 +212,26 @@ def test_a_path_is_stated_as_the_uid_and_a_link_refused(browsing):
     assert (status, answer["code"]) == (409, "symlink")
 
 
+def test_a_registration_stat_needs_the_register_grant(browsing):
+    """The proxy checks the grant against its own read of the directory, not
+    only `admind`'s: browsing a root and registering in it are separate rights,
+    and the side that may act as the person is the one that has to enforce it."""
+    h, _ = browsing
+
+    # `data` is granted `browse`. It may be shown — a listing reports the same
+    # fields for every entry anyway — and not registered in.
+    status, shown = _stat(h.channel_socket, ME, "data", "a")
+    assert status == 200, shown
+    status, answer = _stat(h.channel_socket, ME, "data", "a", purpose="register")
+    assert (status, answer["code"]) == (403, "no_register_grant"), answer
+
+    # `mine` is that same directory granted `browse_register`.
+    status, proof = _stat(h.channel_socket, ME, "mine", "a", purpose="register")
+    assert status == 200, proof
+    assert (proof["is_dir"], proof["uid"]) == (True, ME)
+    assert (proof["ino"], proof["dev"]) == (shown["ino"], shown["dev"])
+
+
 @pytest.mark.parametrize(
     ("uid", "root", "want"),
     [
@@ -248,6 +272,10 @@ def test_malformed_calls_are_refused(browsing):
     status, answer = _list(sock, ME, "data", act_as=0)
     assert (status, answer["code"]) == (400, "bad_request")
     status, answer = _call(sock, "POST", "/v1/browse/stat", raw=b"{not json")
+    assert (status, answer["code"]) == (400, "bad_request")
+    # A purpose this proxy does not know is refused rather than taken for a
+    # plain stat: the grant to require would be a guess.
+    status, answer = _stat(sock, ME, "data", purpose="share")
     assert (status, answer["code"]) == (400, "bad_request")
 
 
@@ -326,6 +354,9 @@ def test_a_call_hung_up_while_the_worker_starts_leaves_it_to_the_next_call(tmp_p
     h = _harness(tmp_path_factory, "browse-hangup")
     paths = _tree(h.session_dir / "tree")
     h.directory.add_browse_root("data", paths["data"], grants=(f"uid:{ME}:browse",))
+    # The same directory, granted the wider of the two rights (§9.3), so the
+    # grant is the only difference between the two roots.
+    h.directory.add_browse_root("mine", paths["data"], grants=(f"uid:{ME}:browse_register",))
     h.start()
     try:
         body = json.dumps({"uid": ME, "root": "data"}).encode()
