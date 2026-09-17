@@ -2264,13 +2264,31 @@ struct RuntimeFrame {
     idx:     usize,
 }
 
+/// A directory the kernel refused to let this worker read.
+///
+/// Its own type so a caller can tell it from "the listing broke": deeper down a
+/// walk it is skipped, but for a bucket's own root it is the answer. That is the
+/// case the §7.3 ownership recheck produces — a bucket whose directory is no
+/// longer its owner's loses its Landlock rule — and an empty listing would say
+/// "nothing here" about a directory this worker may not read.
+#[derive(Debug)]
+struct Denied;
+
+impl std::fmt::Display for Denied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("permission denied")
+    }
+}
+
+impl std::error::Error for Denied {}
+
 fn read_dir_sorted(dir_fs: &Path) -> Result<Vec<DirItem>> {
     let mut out = Vec::new();
     let rd = match fs::read_dir(dir_fs) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            return Err(anyhow!("permission denied"));
+            return Err(anyhow!(Denied));
         }
         Err(e) => return Err(anyhow!("read_dir failed: {e}")),
     };
@@ -2583,6 +2601,18 @@ async fn handle_list_objects_v2(
             if let Err(e) =
                 ensure_frame_loaded(top, &cfg, bucket, leaf_filter.as_deref(), is_root_frame)
             {
+                // The bucket's own root, refused by the kernel, is the answer:
+                // an empty listing would report "nothing here" about a directory
+                // this worker may not read. One unreadable directory *inside* a
+                // bucket is still skipped — a partial listing is better than no
+                // listing, and that is a mode, not a denial of the bucket.
+                if is_root_frame && e.downcast_ref::<Denied>().is_some() {
+                    tracing::warn!(bucket, "the bucket's directory may not be read");
+                    return s32p_support::s3resp::access_denied(
+                        "permission denied",
+                        Some(req.uri().path()),
+                    );
+                }
                 tracing::warn!("Failed to load directory {}: {}", top.dir_key, e);
                 stack.pop();
                 continue;
@@ -2893,6 +2923,18 @@ async fn handle_list_objects_v1(
             if let Err(e) =
                 ensure_frame_loaded(top, &cfg, bucket, leaf_filter.as_deref(), is_root_frame)
             {
+                // The bucket's own root, refused by the kernel, is the answer:
+                // an empty listing would report "nothing here" about a directory
+                // this worker may not read. One unreadable directory *inside* a
+                // bucket is still skipped — a partial listing is better than no
+                // listing, and that is a mode, not a denial of the bucket.
+                if is_root_frame && e.downcast_ref::<Denied>().is_some() {
+                    tracing::warn!(bucket, "the bucket's directory may not be read");
+                    return s32p_support::s3resp::access_denied(
+                        "permission denied",
+                        Some(req.uri().path()),
+                    );
+                }
                 tracing::warn!("Failed to load directory {}: {}", top.dir_key, e);
                 stack.pop();
                 continue;

@@ -672,6 +672,7 @@ impl WorkerManager {
             // ACL snapshot the proxy already ships in `S32P_BUCKET_ACL`.
             let mut ro_count = 0usize;
             let mut rw_count = 0usize;
+            let mut owned_count = 0usize;
             for b in buckets {
                 let flag = match b.access {
                     AccessLevel::ReadOnly => {
@@ -684,6 +685,21 @@ impl WorkerManager {
                     }
                 };
                 cmd.arg(flag).arg(&b.data_path);
+                // §7.3: the ownership a registration proved once, rechecked
+                // here every time a worker starts — by the launcher, on the
+                // descriptor it builds the rule from, and as the person, since
+                // this proxy must not stat a user's paths (invariant 1). A
+                // registered directory swapped for a link to somebody else's
+                // then loses its rule instead of being re-exported to everyone
+                // the bucket is shared with.
+                //
+                // Only a bucket that has an owner: `owner_uid: None` is
+                // operator-created, and nothing about it was ever proved this
+                // way (§7.3).
+                if let Some(owner_uid) = b.owner_uid {
+                    owned_count += 1;
+                    cmd.arg("--owner").arg(format!("{owner_uid}:{}", b.data_path));
+                }
             }
             // UDS workers need to bind(2) a new socket in the per-uid run dir.
             if let WorkerEndpoint::Uds(sock_path) = &endpoint {
@@ -704,8 +720,9 @@ impl WorkerManager {
             tracing::debug!(
                 buckets_ro = ro_count,
                 buckets_rw = rw_count,
+                buckets_owner_checked = owned_count,
                 landlock_strict = self.cfg.launcher.landlock_strict,
-                "landlock enabled: --rw staged_root + per-bucket --ro/--rw data_paths (+ uds parent), --resolve-libs"
+                "landlock enabled: --rw staged_root + per-bucket --ro/--rw data_paths (+ --owner for                  an owned bucket, + uds parent), --resolve-libs"
             );
         }
 
