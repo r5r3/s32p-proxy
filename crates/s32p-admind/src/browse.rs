@@ -19,7 +19,7 @@
 //! Nothing here is the authority; it is navigation.
 
 use s32p_api::{BrowseEntry, BrowseEntryMeta, BrowseListing, BrowseQuery, BrowseRoot, ErrorCode};
-use s32p_directory::BrowseRootView;
+use s32p_directory::{BrowseGrant, BrowseRootView};
 use s32p_support::browse_ctl::{ErrorCode as CtlErrorCode, ListResponse};
 
 use crate::proxy_channel::BrowseFailure;
@@ -72,7 +72,8 @@ pub fn target_for<'a>(
                 return Err(ErrorCode::MalformedRequest);
             }
             let asked = components(absolute)?;
-            let root = containing_root(&asked, roots).ok_or(ErrorCode::NotFound)?;
+            let root =
+                containing_root(&asked, roots, BrowseGrant::Browse).ok_or(ErrorCode::NotFound)?;
             let depth = components(&root.path)?.len();
             Ok(Target::Listing { root, path: asked[depth..].join("/") })
         }
@@ -98,16 +99,41 @@ fn components(path: &str) -> Result<Vec<&str>, ErrorCode> {
     Ok(out)
 }
 
-/// The granted root that contains `asked`, by components so that
-/// `/scratch/users2` is not inside `/scratch/users`.
+/// The root a registration at `asked` would be made under: the deepest root
+/// that contains the path **and** carries `browse_register`.
+///
+/// A different question from which root a listing comes through, and the answer
+/// is often a different root. Grants across roots **add up**: a root with only
+/// `browse` nested inside one that carries `browse_register` does not take that
+/// right away, since nothing in the model makes a narrower root a denial and
+/// `registration.deny_paths` is what subtracts (companion §7.2, §9.3). So a
+/// directory browsed through the nested root is still registerable — under the
+/// wider one above it, which is the root a registration must name for the proxy
+/// to accept it (§9.3, phase 4.0).
+pub fn register_root<'a>(
+    asked: &[&str],
+    roots: &'a [BrowseRootView],
+) -> Option<&'a BrowseRootView> {
+    containing_root(asked, roots, BrowseGrant::BrowseRegister)
+}
+
+/// The root that contains `asked` and carries at least `least`, by components so
+/// that `/scratch/users2` is not inside `/scratch/users`.
 ///
 /// The deepest match wins, since roots may nest. Two roots on the same
 /// directory are decided by the wider grant and then by name, so the answer
 /// does not depend on the order they were read in — and a person who may
 /// register somewhere reaches it by pasting its path.
-fn containing_root<'a>(asked: &[&str], roots: &'a [BrowseRootView]) -> Option<&'a BrowseRootView> {
+fn containing_root<'a>(
+    asked: &[&str],
+    roots: &'a [BrowseRootView],
+    least: BrowseGrant,
+) -> Option<&'a BrowseRootView> {
     let mut best: Option<(usize, &BrowseRootView)> = None;
     for root in roots {
+        if root.grant < least {
+            continue;
+        }
         let Ok(root_parts) = components(&root.path) else { continue };
         if root_parts.len() > asked.len() || asked[..root_parts.len()] != root_parts[..] {
             continue;
@@ -135,14 +161,28 @@ pub fn roots_view(roots: &[BrowseRootView]) -> Vec<BrowseRoot> {
         .collect()
 }
 
-/// The worker's answer as the API carries it, with the absolute path of the
-/// directory that was listed.
-pub fn listing_view(root: &BrowseRootView, path: &str, answer: ListResponse) -> BrowseListing {
+/// The worker's answer as the API carries it: the absolute path of the directory
+/// that was listed, and the root a registration of it would be made under.
+///
+/// `roots` is the caller's whole list, because the root that allows registering
+/// here need not be the one this listing came through ([`register_root`]).
+pub fn listing_view(
+    root: &BrowseRootView,
+    path: &str,
+    roots: &[BrowseRootView],
+    answer: ListResponse,
+) -> BrowseListing {
+    let data_path = data_path(&root.path, path);
+    // The path is built from a root's own path, which the directory validated as
+    // a plain absolute one, and a path already in components; a listed directory
+    // that cannot be split is simply not offered for registration.
+    let under = components(&data_path).ok().and_then(|parts| register_root(&parts, roots));
     BrowseListing {
-        root:      root.name.clone(),
-        path:      path.to_string(),
-        data_path: data_path(&root.path, path),
-        entries:   answer
+        root: root.name.clone(),
+        path: path.to_string(),
+        register_root: under.map(|r| r.name.clone()),
+        data_path,
+        entries: answer
             .entries
             .into_iter()
             .map(|e| BrowseEntry {
@@ -160,7 +200,7 @@ pub fn listing_view(root: &BrowseRootView, path: &str, answer: ListResponse) -> 
                 }),
             })
             .collect(),
-        next:      answer.next,
+        next: answer.next,
     }
 }
 
@@ -394,7 +434,7 @@ mod tests {
             next:    Some("runs".into()),
         };
 
-        let view = listing_view(&root, "alice", answer);
+        let view = listing_view(&root, "alice", std::slice::from_ref(&root), answer);
         assert_eq!(view.root, "home");
         assert_eq!(view.path, "alice");
         // The root's trailing slash does not double up.
@@ -409,9 +449,57 @@ mod tests {
 
         // The root itself: no trailing component, no trailing slash.
         assert_eq!(
-            listing_view(&root, "", ListResponse { entries: vec![], next: None }).data_path,
+            listing_view(
+                &root,
+                "",
+                std::slice::from_ref(&root),
+                ListResponse { entries: vec![], next: None }
+            )
+            .data_path,
             "/scratch/users"
         );
+    }
+
+    #[test]
+    fn a_wider_root_above_a_browse_only_one_is_where_a_registration_goes() {
+        // `nested` (browse) sits inside `home` (browse_register), as a root made
+        // to let a wider group discover a subtree would.
+        let roots = roots();
+        let under = |path: &str| {
+            let parts = components(path).unwrap();
+            register_root(&parts, &roots).map(|r| r.name.clone())
+        };
+
+        // Browsed through `nested`, registered under `home`: a narrower root
+        // nested inside a wider one is not a denial.
+        assert_eq!(under("/scratch/users/alice/shared/x"), Some("home".to_string()));
+        assert_eq!(under("/scratch/users/bob"), Some("home".to_string()));
+        // `proj` carries `browse` alone and nothing above it is granted.
+        assert_eq!(under("/data/proj/x"), None);
+        assert_eq!(under("/etc"), None);
+
+        // The deepest root that carries the grant, when several do.
+        let deep = root("deep", "/scratch/users/alice", BrowseGrant::BrowseRegister);
+        let mut nested_register = roots.clone();
+        nested_register.push(deep);
+        let parts = components("/scratch/users/alice/runs").unwrap();
+        assert_eq!(register_root(&parts, &nested_register).map(|r| r.name.as_str()), Some("deep"));
+    }
+
+    #[test]
+    fn a_listing_says_which_root_a_registration_of_it_would_name() {
+        let roots = roots();
+        let nested = roots.iter().find(|r| r.name == "nested").unwrap();
+        let empty = || ListResponse { entries: vec![], next: None };
+
+        // Listed through the root that may only be browsed; registerable under
+        // the one above it, which is what a client offers the action for.
+        let view = listing_view(nested, "x", &roots, empty());
+        assert_eq!((view.root.as_str(), view.register_root.as_deref()), ("nested", Some("home")));
+
+        // A root with nothing granted above it: no action to offer.
+        let proj = roots.iter().find(|r| r.name == "proj").unwrap();
+        assert_eq!(listing_view(proj, "", &roots, empty()).register_root, None);
     }
 
     #[test]

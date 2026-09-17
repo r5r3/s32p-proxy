@@ -245,6 +245,27 @@ def test_an_absolute_path_lands_in_the_root_that_holds_it(world):
     assert answer["listing"]["data_path"] == str(paths["nested"] / "deep")
 
 
+def test_a_listing_says_which_root_a_registration_would_name(world):
+    """Grants across roots add up. `nested` may only be browsed, but it sits
+    inside `data`, which may be registered in — so a directory listed through
+    `nested` is still registerable, under `data` (§7.2, §9.3). A client offers
+    the action by reading this field rather than matching prefixes itself."""
+    admind, cert, _, paths = world
+
+    status, answer = _browse(admind, cert, root="data", path="a")
+    assert (status, answer["listing"]["register_root"]) == (200, "data"), answer
+
+    status, answer = _browse(admind, cert, root="nested")
+    listing = answer["listing"]
+    assert (status, listing["root"], listing["register_root"]) == (200, "nested", "data"), answer
+
+    # Jumped to rather than navigated: the same answer, and the same two roots.
+    status, answer = _browse(admind, cert, path=str(paths["nested"] / "deep"))
+    listing = answer["listing"]
+    assert (status, listing["root"], listing["path"]) == (200, "nested", "deep"), answer
+    assert listing["register_root"] == "data", answer
+
+
 def test_a_path_outside_every_granted_root_is_refused(world):
     admind, cert, _, paths = world
     for query in [

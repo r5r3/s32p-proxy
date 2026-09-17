@@ -22,6 +22,11 @@
 //! prefix matching is the same in the SPA and in a CLI, and a path under no
 //! granted root has to be refused before a worker is asked anything.
 //!
+//! For the same reason a listing says whether the directory it shows may be
+//! **registered**, and under which root
+//! ([`BrowseListing::register_root`]) — which is not always the root the
+//! listing came through.
+//!
 //! Paging is the worker's: `after` is the previous page's
 //! [`BrowseListing::next`], `limit` its size.
 //!
@@ -117,18 +122,36 @@ pub struct BrowseListing {
     /// The root this directory is in — the name, whichever way the request
     /// named it, so a client that jumped to an absolute path learns which root
     /// it landed in.
-    pub root:      String,
+    pub root:          String,
     /// Beneath the root, `/`-separated; empty for the root itself.
-    pub path:      String,
+    pub path:          String,
     /// The absolute path of the listed directory: the root's path and `path`
-    /// joined. Registration names a `data_path`, and composing it from two
+    /// joined. A registration names this path, and composing it from two
     /// fields is one more place for a client to get it wrong.
-    pub data_path: String,
-    pub entries:   Vec<BrowseEntry>,
+    pub data_path:     String,
+    /// The root a registration of this directory would be made under, absent
+    /// when the caller may not register here.
+    ///
+    /// **Not always [`Self::root`].** A listing comes through the *deepest*
+    /// root that contains it, which is the right answer for navigating; being
+    /// allowed to register is a different question, because grants across roots
+    /// add up. A root with only `browse` nested inside one with
+    /// `browse_register` does not take that right away — `deny_paths` is what
+    /// subtracts (companion §7.2, §9.3) — so a directory listed through the
+    /// nested root is still registerable, under the wider one above it.
+    ///
+    /// Answered here so that a client offers the action by reading one field
+    /// rather than repeating the service's prefix matching, which is the same
+    /// reason the absolute form of the query is resolved server-side. The name
+    /// rather than a flag, so the UI can say which grant allows it and a
+    /// registration is traceable to that root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub register_root: Option<String>,
+    pub entries:       Vec<BrowseEntry>,
     /// Present when entries follow this page: pass it back as
     /// [`BrowseQuery::after`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next:      Option<String>,
+    pub next:          Option<String>,
 }
 
 /// `GET /v1/browse`.
@@ -166,10 +189,13 @@ mod tests {
     #[test]
     fn an_unreachable_link_and_an_unnamed_owner_are_left_off_the_wire() {
         let listing = BrowseListing {
-            root:      "scratch".into(),
-            path:      "alice".into(),
-            data_path: "/scratch/users/alice".into(),
-            entries:   vec![
+            root:          "scratch".into(),
+            path:          "alice".into(),
+            data_path:     "/scratch/users/alice".into(),
+            // Nothing the caller may register in: left off the wire, as a
+            // missing owner and an absent cursor are.
+            register_root: None,
+            entries:       vec![
                 BrowseEntry { name: "out".into(), symlink: true, meta: None },
                 BrowseEntry {
                     name:    "runs".into(),
@@ -186,12 +212,13 @@ mod tests {
                     }),
                 },
             ],
-            next:      None,
+            next:          None,
         };
         let wire = serde_json::to_string(&listing).unwrap();
         assert!(wire.contains(r#"{"name":"out","symlink":true}"#), "{wire}");
         assert!(!wire.contains("owner"), "{wire}");
         assert!(!wire.contains("next"), "{wire}");
+        assert!(!wire.contains("register_root"), "{wire}");
         assert_eq!(serde_json::from_str::<BrowseListing>(&wire).unwrap(), listing);
     }
 

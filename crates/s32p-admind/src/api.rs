@@ -184,7 +184,7 @@ async fn browse_route(
     match channel.list(request).await {
         Ok(answer) => Json(BrowseResponse {
             roots:   browse::roots_view(&roots),
-            listing: Some(browse::listing_view(root, &path, answer)),
+            listing: Some(browse::listing_view(root, &path, &roots, answer)),
         })
         .into_response(),
         Err(failure) => {
