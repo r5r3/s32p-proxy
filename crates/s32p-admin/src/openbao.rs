@@ -94,6 +94,15 @@ impl NameIndexReport {
 /// changed the index between the read and the write.
 const KEY_INDEX_ATTEMPTS: usize = 8;
 
+/// The same, for a bucket's grant index.
+const INDEX_ATTEMPTS: usize = 8;
+
+/// How often a change to a bucket document is tried when another writer
+/// changed the document between the read and the write. Each attempt is
+/// computed afresh from what is stored then, so a retry is never a blind
+/// overwrite.
+const BUCKET_WRITE_ATTEMPTS: usize = 8;
+
 /// Why an entry in a uid's key index names no key of that uid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StaleKeyReason {
@@ -367,32 +376,75 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         Ok(self.kv_get_opt::<IndexDoc>(rel_path).await?.unwrap_or_default())
     }
 
-    async fn index_write(&self, rel_path: &str, idx: &IndexDoc) -> Result<()> {
-        if idx.bucket_ids.is_empty() {
-            self.kv_delete_metadata(rel_path).await?;
-        } else {
-            self.kv_put(rel_path, idx).await?;
+    /// Make the grant index at `rel_path` name `bucket_id` (`present`) or not.
+    /// `true` if the index changed.
+    ///
+    /// With check-and-set, as the key index is: once people share their own
+    /// buckets, two owners sharing to one recipient at once write the same
+    /// index, and an entry lost there is a grant the read path never finds — the
+    /// share is stored and invisible. An index left empty is written empty
+    /// rather than deleted, since a delete cannot be conditional on the version.
+    async fn bucket_index_update(
+        &self,
+        rel_path: &str,
+        bucket_id: &str,
+        present: bool,
+    ) -> Result<bool> {
+        for _ in 0..INDEX_ATTEMPTS {
+            let (mut idx, version) =
+                match self.client.kv2_read_with_meta::<IndexDoc>(&self.kv_mount, rel_path).await? {
+                    Some((idx, meta)) => (idx, meta.version),
+                    None => (IndexDoc::default(), 0),
+                };
+            if idx.bucket_ids.iter().any(|x| x == bucket_id) == present {
+                return Ok(false);
+            }
+            if present {
+                idx.bucket_ids.push(bucket_id.to_string());
+                idx.bucket_ids.sort();
+                idx.bucket_ids.dedup();
+            } else {
+                idx.bucket_ids.retain(|x| x != bucket_id);
+            }
+            match self.client.kv2_write_cas(&self.kv_mount, rel_path, &idx, version).await? {
+                CasOutcome::Written => return Ok(true),
+                CasOutcome::Conflict => continue,
+            }
         }
+        Err(anyhow!(
+            "the grant index {rel_path} kept changing while bucket {bucket_id} was being written \
+             to it; try again"
+        ))
+    }
+
+    async fn index_add_bucket(&self, principal: &Principal, bucket_id: &str) -> Result<()> {
+        self.bucket_index_update(&self.idx_for_principal(principal), bucket_id, true)
+            .await?;
         Ok(())
     }
 
-    async fn index_add_bucket(&self, rel_path: &str, bucket_id: &str) -> Result<()> {
-        let mut idx = self.index_read(rel_path).await?;
-        if !idx.bucket_ids.iter().any(|x| x == bucket_id) {
-            idx.bucket_ids.push(bucket_id.to_string());
-            idx.bucket_ids.sort();
-            idx.bucket_ids.dedup();
-            self.index_write(rel_path, &idx).await?;
+    /// Take `bucket_id` out of `principal`'s grant index once the bucket no
+    /// longer grants it.
+    ///
+    /// A write of the bucket racing this can grant the principal again and make
+    /// sure of the entry, all before this takes it out. So the document is read
+    /// again afterwards, and the entry put back if it grants the principal:
+    /// whichever of the two finishes last, a grant keeps its entry. The rule
+    /// every bucket write follows is that an index may name a bucket that does
+    /// not grant its principal — the read path checks the ACL and drops it — but
+    /// never miss one that does.
+    async fn index_remove_bucket(&self, principal: &Principal, bucket_id: &str) -> Result<()> {
+        let path = self.idx_for_principal(principal);
+        if !self.bucket_index_update(&path, bucket_id, false).await? {
+            return Ok(());
         }
-        Ok(())
-    }
-
-    async fn index_remove_bucket(&self, rel_path: &str, bucket_id: &str) -> Result<()> {
-        let mut idx = self.index_read(rel_path).await?;
-        let before = idx.bucket_ids.len();
-        idx.bucket_ids.retain(|x| x != bucket_id);
-        if idx.bucket_ids.len() != before {
-            self.index_write(rel_path, &idx).await?;
+        let key = principal_key(principal);
+        if self
+            .get_bucket(bucket_id)
+            .await?
+            .is_some_and(|b| b.acl.iter().any(|e| principal_key(&e.principal) == key))
+        {
+            self.bucket_index_update(&path, bucket_id, true).await?;
         }
         Ok(())
     }
@@ -407,21 +459,6 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             Principal::Uid { uid } => self.layout.idx_uid_grant(*uid),
             Principal::GroupName { name } => self.layout.idx_group(name),
         }
-    }
-
-    async fn add_bucket_to_indices(&self, bucket_id: &str, acl: &[AclEntry]) -> Result<()> {
-        for e in acl {
-            self.index_add_bucket(&self.idx_for_principal(&e.principal), bucket_id).await?;
-        }
-        Ok(())
-    }
-
-    async fn remove_bucket_from_indices(&self, bucket_id: &str, acl: &[AclEntry]) -> Result<()> {
-        for e in acl {
-            self.index_remove_bucket(&self.idx_for_principal(&e.principal), bucket_id)
-                .await?;
-        }
-        Ok(())
     }
 
     /* ----------------------------- Key index ----------------------------- */
@@ -641,18 +678,16 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         if cleanup_acls {
             let idx = self.index_read(&self.layout.idx_access_key(ak)).await?;
             for bucket_id in idx.bucket_ids {
-                if let Some(mut b) =
-                    self.kv_get_opt::<BucketDoc>(&self.layout.bucket(&bucket_id)).await?
-                {
+                // A bucket deleted since the index was read has nothing to clean.
+                self.modify_bucket(&bucket_id, |b| {
                     let before = b.acl.len();
                     b.acl.retain(|e| match &e.principal {
                         Principal::AccessKey { access_key } => access_key != ak,
                         _ => true,
                     });
-                    if b.acl.len() != before {
-                        self.set_bucket_acl(&bucket_id, b.acl).await?;
-                    }
-                }
+                    Ok(b.acl.len() != before)
+                })
+                .await?;
             }
         }
 
@@ -836,6 +871,30 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         Ok(())
     }
 
+    /// Drop `bucket_id`'s claim on `name` because a write moved it elsewhere —
+    /// unless the stored document, read afterwards, is called that again.
+    ///
+    /// A concurrent write can rename the bucket back, find the claim still there
+    /// and so not make it, all before this removes it. Reading the document
+    /// after the release and claiming again if it uses the name means whichever
+    /// finishes last, a bucket keeps the claim on its name.
+    async fn release_name_unless_used(
+        &self,
+        owner_uid: Option<u32>,
+        name: &str,
+        bucket_id: &str,
+    ) -> Result<()> {
+        self.release_name(owner_uid, name, bucket_id).await?;
+        if self
+            .get_bucket(bucket_id)
+            .await?
+            .is_some_and(|b| b.name == name && b.owner_uid == owner_uid)
+        {
+            self.claim_name(owner_uid, name, bucket_id).await?;
+        }
+        Ok(())
+    }
+
     /// Enforce the claim for a bucket that is being created, renamed, or having
     /// its owner changed.
     ///
@@ -847,15 +906,18 @@ path "{kv_mount}/metadata/{prefix}/*" {{
     /// shadows the loser deterministically, and turning that into a hard error
     /// would break existing workflows to enforce a namespace nobody registers
     /// into.
+    ///
+    /// `true` if this call made the claim, so that a write which then does not
+    /// land knows the claim is its own to give back.
     async fn reserve_name(
         &self,
         owner_uid: Option<u32>,
         name: &str,
         bucket_id: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         match self.claim_name(owner_uid, name, bucket_id).await? {
-            NameClaim::Claimed | NameClaim::AlreadyOurs => Ok(()),
-            NameClaim::Vanished => Ok(()),
+            NameClaim::Claimed => Ok(true),
+            NameClaim::AlreadyOurs | NameClaim::Vanished => Ok(false),
             NameClaim::HeldByOther(holder) => {
                 if owner_uid.is_none() {
                     tracing::warn!(
@@ -865,7 +927,7 @@ path "{kv_mount}/metadata/{prefix}/*" {{
                         "two owner-less buckets share a name; resolution will shadow one of \
                          them. Rename one, or give them owners."
                     );
-                    return Ok(());
+                    return Ok(false);
                 }
                 Err(anyhow!(
                     "name {name:?} is already used by bucket {holder} for this owner; \
@@ -894,7 +956,7 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             owner_uid: None,
             created_at: Some(s32p_directory::now_unix()),
         };
-        self.upsert_bucket(bucket).await?;
+        self.create_new_bucket(bucket).await?;
         Ok(id)
     }
 
@@ -903,9 +965,9 @@ path "{kv_mount}/metadata/{prefix}/*" {{
     /// is a refusal rather than a shadowed duplicate.
     ///
     /// `Ok(None)` is that refusal — the caller's answer to give, not an error.
-    /// The name is claimed before the document is written, as
-    /// [`Self::upsert_bucket`] does it, so a failure in between leaves a claim
-    /// with nothing behind it and `reindex-names` is what clears it.
+    /// The name is claimed before the document is written, as every bucket
+    /// write does it, so a failure in between leaves a claim with nothing
+    /// behind it and `reindex-names` is what clears it.
     pub async fn create_owned_bucket(
         &self,
         owner_uid: u32,
@@ -927,7 +989,7 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             }
             NameClaim::Claimed | NameClaim::AlreadyOurs | NameClaim::Vanished => {}
         }
-        self.upsert_bucket(BucketDoc {
+        self.create_new_bucket(BucketDoc {
             id: id.clone(),
             name: name.to_string(),
             data_path: data_path.to_string(),
@@ -937,6 +999,17 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         })
         .await?;
         Ok(Some(id))
+    }
+
+    /// Write a bucket under an id just generated. `cas = 0`, so this can only
+    /// create: a fresh UUID that is already taken is a fault to report, never a
+    /// document to replace.
+    async fn create_new_bucket(&self, bucket: BucketDoc) -> Result<()> {
+        let id = bucket.id.clone();
+        match self.write_bucket(bucket, None).await? {
+            CasOutcome::Written => Ok(()),
+            CasOutcome::Conflict => Err(anyhow!("bucket id {id} was already taken")),
+        }
     }
 
     /// The canonical names this owner holds — one per bucket they own, which is
@@ -959,7 +1032,100 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             .collect())
     }
 
-    pub async fn upsert_bucket(&self, mut bucket: BucketDoc) -> Result<()> {
+    /// Store `bucket` as given, whatever is stored under its id now — the
+    /// operator's write (`bucket add --bucket-id`, `import-yaml`).
+    ///
+    /// Last writer wins for the document, deliberately: that is what an
+    /// operator stating a bucket means. What check-and-set still buys here is
+    /// that the indices and the name claim are moved from the document this
+    /// write actually replaced, never from an older one read before a
+    /// concurrent change.
+    pub async fn upsert_bucket(&self, bucket: BucketDoc) -> Result<()> {
+        let path = self.layout.bucket(bucket.id.trim());
+        for _ in 0..BUCKET_WRITE_ATTEMPTS {
+            let stored = self.client.kv2_read_with_meta::<BucketDoc>(&self.kv_mount, &path).await?;
+            let stored = stored.map(|(doc, meta)| (doc, meta.version));
+            match self.write_bucket(bucket.clone(), stored).await? {
+                CasOutcome::Written => return Ok(()),
+                CasOutcome::Conflict => continue,
+            }
+        }
+        Err(anyhow!("bucket {} kept changing while it was being written; try again", bucket.id))
+    }
+
+    /// Change one stored bucket: `change` edits a copy of what is stored and
+    /// says whether it changed anything. `Ok(None)` if there is no such bucket.
+    ///
+    /// The write is conditional on the version `change` was shown, and on a
+    /// conflict the bucket is read again and `change` run on that — so it may
+    /// run more than once, and must compute its edit from the document it is
+    /// given rather than from anything read before. Two consequences that
+    /// phase 5 depends on: two concurrent shares of one bucket both land, and a
+    /// bucket deleted meanwhile stays deleted — a write conditional on a version
+    /// of a document that no longer exists is refused, so nothing here can
+    /// write an unregistered bucket back.
+    ///
+    /// Returns the document as stored afterwards: the new one, or the unchanged
+    /// one if `change` said there was nothing to do.
+    pub async fn modify_bucket<F>(
+        &self,
+        bucket_id: &str,
+        mut change: F,
+    ) -> Result<Option<BucketDoc>>
+    where
+        F: FnMut(&mut BucketDoc) -> Result<bool> + Send,
+    {
+        let bid = bucket_id.trim();
+        if bid.is_empty() {
+            return Err(anyhow!("bucket_id must not be empty"));
+        }
+        let path = self.layout.bucket(bid);
+        for _ in 0..BUCKET_WRITE_ATTEMPTS {
+            let Some((stored, meta)) =
+                self.client.kv2_read_with_meta::<BucketDoc>(&self.kv_mount, &path).await?
+            else {
+                return Ok(None);
+            };
+            let mut changed = stored.clone();
+            if !change(&mut changed)? {
+                return Ok(Some(stored));
+            }
+            // The id is the document's address: an edit may not move it.
+            changed.id = stored.id.clone();
+            match self.write_bucket(changed, Some((stored, meta.version))).await? {
+                CasOutcome::Written => return self.get_bucket(bid).await,
+                CasOutcome::Conflict => continue,
+            }
+        }
+        Err(anyhow!("bucket {bid} kept changing while it was being written; try again"))
+    }
+
+    /// The one place a bucket document is written: `bucket` replaces `stored`,
+    /// the document and KV version it was computed from, or is created if
+    /// `stored` is `None`. `Conflict` if the stored version is no longer
+    /// `stored`'s.
+    ///
+    /// The order is what keeps the indices and the name claims safe to read at
+    /// any moment, including after an interruption or a lost race:
+    ///
+    /// 1. The new name is claimed. A name another bucket of this owner holds is
+    ///    a refusal, and nothing has been written.
+    /// 2. Each principal the write adds is put in its grant index.
+    /// 3. The document is written, conditional on the version.
+    /// 4. Only then are withdrawn principals taken out of their indices and the
+    ///    old name released.
+    ///
+    /// So an index may name a bucket that does not grant its principal, which
+    /// the read path checks and ignores, but never misses one that does; and a
+    /// claim may outlive its bucket's use of the name, which `reindex-names`
+    /// clears, but a bucket's own name is never unclaimed. A write that loses
+    /// the race gives back a claim it made and leaves any index entries it
+    /// added: they are of the harmless kind, and the retry wants them anyway.
+    async fn write_bucket(
+        &self,
+        mut bucket: BucketDoc,
+        stored: Option<(BucketDoc, u64)>,
+    ) -> Result<CasOutcome> {
         if bucket.id.trim().is_empty() {
             return Err(anyhow!("bucket.id must not be empty"));
         }
@@ -977,8 +1143,7 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             .with_context(|| format!("bucket id {}", bucket.id))?;
         s32p_directory::validate_acl(&bucket.acl)
             .with_context(|| format!("bucket {} ({})", bucket.id, bucket.name))?;
-        let existing = self.kv_get_opt::<BucketDoc>(&self.layout.bucket(&bucket.id)).await?;
-        if let Some(old) = &existing {
+        if let Some((old, _)) = &stored {
             // Re-writing a bucket must not re-date it or its standing grants:
             // `created_at` decides who keeps a contested name (resolve.rs).
             bucket.created_at = old.created_at.or(bucket.created_at);
@@ -986,71 +1151,120 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         }
         bucket.acl = normalize_acl(bucket.acl);
 
-        // Claim the name before the document is written, so a refused claim
-        // leaves nothing behind. On a rename the old claim is released only
-        // after the new one succeeds — the reverse order would free the old
-        // name and then fail, leaving the bucket holding neither.
-        let previous_name_claim = existing
+        // 1. The name. Claimed on every write, not only on a rename, so a write
+        // also repairs a claim an interruption lost.
+        let renamed = stored
             .as_ref()
-            .filter(|old| old.name != bucket.name || old.owner_uid != bucket.owner_uid)
-            .map(|old| (old.owner_uid, old.name.clone()));
-        self.reserve_name(bucket.owner_uid, &bucket.name, &bucket.id).await?;
+            .is_none_or(|(old, _)| old.name != bucket.name || old.owner_uid != bucket.owner_uid);
+        let claimed_now = self.reserve_name(bucket.owner_uid, &bucket.name, &bucket.id).await?;
 
-        if let Some(old) = existing {
-            let old_acl = normalize_acl(old.acl);
-            let new_acl = bucket.acl.clone();
-
-            // Diff on the principals themselves, never on a parsed
-            // `principal_key` string: the string form needs a catch-all arm,
-            // and a catch-all here means a grant kind the dispatch does not
-            // know is stored in the document but never indexed — invisible to
-            // the read path, with nothing to warn about it.
-            let old_by_key: HashMap<String, Principal> = old_acl
-                .iter()
-                .map(|e| (principal_key(&e.principal), e.principal.clone()))
-                .collect();
-            let new_by_key: HashMap<String, Principal> = new_acl
-                .iter()
-                .map(|e| (principal_key(&e.principal), e.principal.clone()))
-                .collect();
-
-            for (key, principal) in &old_by_key {
-                if !new_by_key.contains_key(key) {
-                    self.index_remove_bucket(&self.idx_for_principal(principal), &bucket.id)
-                        .await?;
-                }
+        // 2. Grants added. Diffed on the principals themselves, never on a
+        // parsed `principal_key` string: the string form needs a catch-all arm,
+        // and a catch-all here means a grant kind the dispatch does not know is
+        // stored in the document but never indexed — invisible to the read
+        // path, with nothing to warn about it.
+        let old_by_key: HashMap<String, Principal> = stored
+            .as_ref()
+            .map(|(old, _)| {
+                normalize_acl(old.acl.clone())
+                    .into_iter()
+                    .map(|e| (principal_key(&e.principal), e.principal))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let new_by_key: HashMap<String, Principal> = bucket
+            .acl
+            .iter()
+            .map(|e| (principal_key(&e.principal), e.principal.clone()))
+            .collect();
+        for (key, principal) in &new_by_key {
+            if !old_by_key.contains_key(key) {
+                self.index_add_bucket(principal, &bucket.id).await?;
             }
-            for (key, principal) in &new_by_key {
-                if !old_by_key.contains_key(key) {
-                    self.index_add_bucket(&self.idx_for_principal(principal), &bucket.id).await?;
-                }
-            }
-        } else {
-            self.add_bucket_to_indices(&bucket.id, &bucket.acl).await?;
         }
 
-        self.kv_put(&self.layout.bucket(&bucket.id), &bucket).await?;
-
-        if let Some((old_owner, old_name)) = previous_name_claim {
-            self.release_name(old_owner, &old_name, &bucket.id).await?;
+        // 3. The document.
+        let version = stored.as_ref().map_or(0, |(_, version)| *version);
+        let path = self.layout.bucket(&bucket.id);
+        if self.client.kv2_write_cas(&self.kv_mount, &path, &bucket, version).await?
+            == CasOutcome::Conflict
+        {
+            if claimed_now && renamed {
+                self.release_name_unless_used(bucket.owner_uid, &bucket.name, &bucket.id)
+                    .await?;
+            }
+            return Ok(CasOutcome::Conflict);
         }
+
+        // 4. Grants withdrawn, and the name given up.
+        for (key, principal) in &old_by_key {
+            if !new_by_key.contains_key(key) {
+                self.index_remove_bucket(principal, &bucket.id).await?;
+            }
+        }
+        if let Some((old, _)) = stored.filter(|_| renamed) {
+            self.release_name_unless_used(old.owner_uid, &old.name, &bucket.id).await?;
+        }
+        Ok(CasOutcome::Written)
+    }
+
+    /// Remove a bucket: its document, its grant index entries and its name
+    /// claim. **The filesystem is never touched.**
+    pub async fn delete_bucket(&self, bucket_id: &str) -> Result<()> {
+        self.delete_bucket_where(bucket_id, |_| true).await?;
         Ok(())
     }
 
-    pub async fn delete_bucket(&self, bucket_id: &str) -> Result<()> {
+    /// Remove a bucket only if `keep_going` accepts the stored document, as it
+    /// is when it is removed: `false` if there was no such bucket, or it was
+    /// not accepted.
+    ///
+    /// A KV v2 delete cannot be conditional on a version, so the condition is
+    /// made by a write that can: every grant is withdrawn with check-and-set on
+    /// the version `keep_going` was shown, and only then is the document
+    /// deleted. That makes "the owner unregisters" mean the owner as of the
+    /// deletion, not as of an earlier read, and it puts a concurrent share
+    /// either before the withdrawal — seen and un-indexed here — or after it,
+    /// where it lands on a document with no other grant, and is removed with
+    /// it. The one residue is that last case's index entry, naming a bucket
+    /// that no longer exists, which the read path skips.
+    pub async fn delete_bucket_where<F>(&self, bucket_id: &str, keep_going: F) -> Result<bool>
+    where
+        F: Fn(&BucketDoc) -> bool + Send,
+    {
         let bid = bucket_id.trim();
         if bid.is_empty() {
             return Err(anyhow!("bucket_id must not be empty"));
         }
-
-        let Some(bucket) = self.kv_get_opt::<BucketDoc>(&self.layout.bucket(bid)).await? else {
-            return Ok(());
-        };
-
-        self.remove_bucket_from_indices(bid, &bucket.acl).await?;
-        self.release_name(bucket.owner_uid, &bucket.name, bid).await?;
-        self.kv_delete_metadata(&self.layout.bucket(bid)).await?;
-        Ok(())
+        let path = self.layout.bucket(bid);
+        for _ in 0..BUCKET_WRITE_ATTEMPTS {
+            let Some((bucket, meta)) =
+                self.client.kv2_read_with_meta::<BucketDoc>(&self.kv_mount, &path).await?
+            else {
+                return Ok(false);
+            };
+            if !keep_going(&bucket) {
+                return Ok(false);
+            }
+            let withdrawn = BucketDoc { acl: Vec::new(), ..bucket.clone() };
+            if self
+                .client
+                .kv2_write_cas(&self.kv_mount, &path, &withdrawn, meta.version)
+                .await?
+                == CasOutcome::Conflict
+            {
+                continue;
+            }
+            // The document first: from here no write conditional on any
+            // version of it can land, so nothing puts it back.
+            self.kv_delete_metadata(&path).await?;
+            for e in &bucket.acl {
+                self.index_remove_bucket(&e.principal, bid).await?;
+            }
+            self.release_name(bucket.owner_uid, &bucket.name, bid).await?;
+            return Ok(true);
+        }
+        Err(anyhow!("bucket {bid} kept changing while it was being deleted; try again"))
     }
 
     pub async fn list_buckets(&self) -> Result<Vec<BucketDoc>> {
@@ -1074,18 +1288,36 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         Ok(out)
     }
 
+    /// Replace a bucket's whole ACL. Standing grants keep their dates.
     pub async fn set_bucket_acl(&self, bucket_id: &str, acl: Vec<AclEntry>) -> Result<()> {
-        let bid = bucket_id.trim();
-        if bid.is_empty() {
-            return Err(anyhow!("bucket_id must not be empty"));
+        let found = self
+            .modify_bucket(bucket_id, |bucket| {
+                bucket.acl = acl.clone();
+                Ok(true)
+            })
+            .await?;
+        if found.is_none() {
+            return Err(anyhow!("bucket not found: {}", bucket_id.trim()));
         }
+        Ok(())
+    }
 
-        let Some(mut bucket) = self.kv_get_opt::<BucketDoc>(&self.layout.bucket(bid)).await? else {
-            return Err(anyhow!("bucket not found: {bid}"));
-        };
-
-        bucket.acl = acl;
-        self.upsert_bucket(bucket).await?;
+    /// Hand a bucket to another owner, or to none. The name claim moves into
+    /// the new owner's namespace and is refused if they already use the name;
+    /// moving *to* `_operator` cannot be refused — that namespace warns on a
+    /// duplicate rather than rejecting, since operator-created buckets have
+    /// always been allowed to share a name.
+    pub async fn set_bucket_owner(&self, bucket_id: &str, owner_uid: Option<u32>) -> Result<()> {
+        let found = self
+            .modify_bucket(bucket_id, |bucket| {
+                let changed = bucket.owner_uid != owner_uid;
+                bucket.owner_uid = owner_uid;
+                Ok(changed)
+            })
+            .await?;
+        if found.is_none() {
+            return Err(anyhow!("bucket not found: {}", bucket_id.trim()));
+        }
         Ok(())
     }
 
@@ -1115,43 +1347,48 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             validate_bucket_name(name).context("share_as")?;
         }
 
-        let Some(bucket) = self.get_bucket(bucket_id).await? else {
+        let found = self
+            .modify_bucket(bucket_id, |bucket| {
+                let previous = bucket
+                    .acl
+                    .iter()
+                    .find(|e| matches!(&e.principal, Principal::Uid { uid: u } if *u == uid));
+                let created_at = previous.and_then(|e| e.created_at).or_else(|| Some(now_unix()));
+                bucket
+                    .acl
+                    .retain(|e| !matches!(&e.principal, Principal::Uid { uid: u } if *u == uid));
+                bucket.acl.push(AclEntry {
+                    principal: Principal::Uid { uid },
+                    access,
+                    share_as: share_as.clone(),
+                    created_at,
+                });
+                Ok(true)
+            })
+            .await?;
+        if found.is_none() {
             return Err(anyhow!("bucket not found: {}", bucket_id.trim()));
-        };
-
-        let previous = bucket
-            .acl
-            .iter()
-            .find(|e| matches!(&e.principal, Principal::Uid { uid: u } if *u == uid));
-        let created_at = previous.and_then(|e| e.created_at).or_else(|| Some(now_unix()));
-
-        let mut acl: Vec<AclEntry> = bucket
-            .acl
-            .iter()
-            .filter(|e| !matches!(&e.principal, Principal::Uid { uid: u } if *u == uid))
-            .cloned()
-            .collect();
-        acl.push(AclEntry { principal: Principal::Uid { uid }, access, share_as, created_at });
-
-        self.set_bucket_acl(bucket_id, acl).await
+        }
+        Ok(())
     }
 
     /// Withdraw one person's grant. `false` if they had none.
     pub async fn unshare_bucket(&self, bucket_id: &str, uid: u32) -> Result<bool> {
-        let Some(bucket) = self.get_bucket(bucket_id).await? else {
+        let mut removed = false;
+        let found = self
+            .modify_bucket(bucket_id, |bucket| {
+                let before = bucket.acl.len();
+                bucket
+                    .acl
+                    .retain(|e| !matches!(&e.principal, Principal::Uid { uid: u } if *u == uid));
+                removed = bucket.acl.len() != before;
+                Ok(removed)
+            })
+            .await?;
+        if found.is_none() {
             return Err(anyhow!("bucket not found: {}", bucket_id.trim()));
-        };
-        let before = bucket.acl.len();
-        let acl: Vec<AclEntry> = bucket
-            .acl
-            .into_iter()
-            .filter(|e| !matches!(&e.principal, Principal::Uid { uid: u } if *u == uid))
-            .collect();
-        if acl.len() == before {
-            return Ok(false);
         }
-        self.set_bucket_acl(bucket_id, acl).await?;
-        Ok(true)
+        Ok(removed)
     }
 
     /* ----------------------------- Browse roots ----------------------------- */

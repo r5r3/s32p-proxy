@@ -995,3 +995,115 @@ def test_re_adding_a_service_credential_keeps_it_one_unless_told(claim_dir, open
 
     add("--long-term", secret="three")
     assert "kind" not in _kv_get(openbao_server, claim_dir, "users/k-svc")
+
+
+# ---------------------------------------------------------------------------
+# Bucket writes under concurrency (phase 5.0)
+#
+# Once people share their own buckets, two writers on one bucket — or on one
+# recipient's grant index — are ordinary. Every bucket write is conditional on
+# the version it was computed from and retried from a fresh read, and every
+# grant-index write is check-and-set. Without either, the later writer silently
+# drops the earlier one's grant, and a share racing an unregister can write the
+# deleted bucket back.
+
+
+def _uid_grants(server, d, uid: int) -> list[str]:
+    doc = _kv_get(server, d, f"index/uid_grant/{uid}")
+    return [] if doc is None else doc["bucket_ids"]
+
+
+def _acl_uids(server, d, bucket_id: str) -> set[int]:
+    doc = _kv_get(server, d, f"buckets/{bucket_id}")
+    assert doc is not None, bucket_id
+    return {e["principal"]["uid"] for e in doc["acl"] if e["principal"]["type"] == "uid"}
+
+
+RECIPIENTS = [610_000 + i for i in range(6)]
+
+
+def test_shares_of_one_bucket_made_at_once_all_land(claim_dir, openbao_server):
+    """Six owners' worth of shares read the same version of the document. The
+    old write replaced the ACL with whatever it had read plus its own grant, so
+    all but one were lost — stored nowhere, and reported as success."""
+    _bucket(claim_dir, "b-burst", "burst", owner_uid=OWNER)
+    with ThreadPoolExecutor(max_workers=len(RECIPIENTS)) as pool:
+        list(pool.map(lambda uid: claim_dir.share("b-burst", uid), RECIPIENTS))
+
+    assert set(RECIPIENTS) <= _acl_uids(openbao_server, claim_dir, "b-burst")
+    for uid in RECIPIENTS:
+        assert _uid_grants(openbao_server, claim_dir, uid) == ["b-burst"], uid
+
+
+def test_shares_to_one_person_made_at_once_are_all_indexed(claim_dir, openbao_server):
+    """Different buckets, one recipient: the documents do not collide, the
+    recipient's grant index does. An entry lost there is a share that is stored
+    and that the read path never finds."""
+    buckets = [f"b-to-one-{i}" for i in range(6)]
+    for i, bid in enumerate(buckets):
+        _bucket(claim_dir, bid, f"to-one-{i}", owner_uid=OWNER)
+    with ThreadPoolExecutor(max_workers=len(buckets)) as pool:
+        list(pool.map(lambda bid: claim_dir.share(bid, OTHER_OWNER), buckets))
+
+    assert _uid_grants(openbao_server, claim_dir, OTHER_OWNER) == sorted(buckets)
+
+
+def test_a_share_racing_a_removal_never_writes_the_bucket_back(claim_dir, openbao_server):
+    """The removal deletes the document; a share that read it before must not
+    land afterwards, or an unregistered directory is exported again — with a
+    fresh index entry and name claim to match. Each round starts the two at a
+    different offset, since the window is a few round trips wide."""
+    for offset_ms in range(30):
+        bid = f"b-race-{offset_ms}"
+        _bucket(claim_dir, bid, f"race-{offset_ms}", owner_uid=OWNER)
+
+        def share(delay=offset_ms / 1000, bid=bid):
+            time.sleep(delay)
+            try:
+                claim_dir.share(bid, OTHER_OWNER)
+            except CtlError as e:
+                # Too late: the bucket was already gone.
+                assert "bucket not found" in e.stderr, e.stderr
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            shared = pool.submit(share)
+            removed = pool.submit(claim_dir.rm_bucket, bid)
+            removed.result()
+            shared.result()
+
+        assert _kv_get(openbao_server, claim_dir, f"buckets/{bid}") is None, (
+            f"offset {offset_ms} ms: the removed bucket was written back"
+        )
+        assert _kv_get(openbao_server, claim_dir, f"index/name/{OWNER}/race-{offset_ms}") is None
+
+
+def test_a_share_and_an_unshare_at_once_keep_each_others_effect(claim_dir, openbao_server):
+    """Adding one grant and withdrawing another on the same bucket: each writer
+    must keep what the other did. The withdrawal also takes an index entry out
+    after its write, which must not take out one the share needs."""
+    for round_ in range(10):
+        bid = f"b-mix-{round_}"
+        _bucket(claim_dir, bid, f"mix-{round_}", owner_uid=OWNER)
+        claim_dir.share(bid, RECIPIENTS[0])
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            added = pool.submit(claim_dir.share, bid, RECIPIENTS[1])
+            gone = pool.submit(claim_dir.unshare, bid, RECIPIENTS[0])
+            added.result()
+            gone.result()
+
+        uids = _acl_uids(openbao_server, claim_dir, bid)
+        assert RECIPIENTS[1] in uids and RECIPIENTS[0] not in uids, (round_, uids)
+        assert bid in _uid_grants(openbao_server, claim_dir, RECIPIENTS[1]), round_
+
+
+def test_an_emptied_grant_index_is_kept_rather_than_deleted(claim_dir, openbao_server):
+    """A delete cannot be conditional on a version, so the last withdrawal
+    writes the index empty — and the read path takes an empty index as no
+    grants."""
+    _bucket(claim_dir, "b-empty", "empty", owner_uid=OWNER)
+    claim_dir.share("b-empty", OTHER_OWNER)
+    claim_dir.unshare("b-empty", OTHER_OWNER)
+    assert _kv_get(openbao_server, claim_dir, f"index/uid_grant/{OTHER_OWNER}") == {
+        "bucket_ids": []
+    }

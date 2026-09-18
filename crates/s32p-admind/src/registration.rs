@@ -309,8 +309,12 @@ async fn unregister(
         Ok(_) => return event.refuse(ErrorCode::NotFound, "no such bucket of the caller's"),
         Err(e) => return failed(&event, "reading the bucket failed", &e),
     };
-    if let Err(e) = state.buckets.delete(&bucket.id).await {
-        return failed(&event, "removing the bucket failed", &e);
+    // Owned again at the removal itself: a bucket handed to somebody else
+    // since the read above is theirs now, and answered like any other.
+    match state.buckets.delete_owned(&bucket.id, person.uid).await {
+        Ok(true) => {}
+        Ok(false) => return event.refuse(ErrorCode::NotFound, "no such bucket of the caller's"),
+        Err(e) => return failed(&event, "removing the bucket failed", &e),
     }
     event.succeed(StatusCode::NO_CONTENT);
     tracing::info!(
@@ -589,9 +593,13 @@ mod tests {
             Ok(self.owned_by(owner_uid).into_iter().map(|b| b.name).collect())
         }
 
-        async fn delete(&self, bucket_id: &str) -> anyhow::Result<()> {
-            self.docs.lock().unwrap().remove(bucket_id);
-            Ok(())
+        async fn delete_owned(&self, bucket_id: &str, owner_uid: u32) -> anyhow::Result<bool> {
+            let mut docs = self.docs.lock().unwrap();
+            if docs.get(bucket_id).is_some_and(|b| b.owner_uid == Some(owner_uid)) {
+                docs.remove(bucket_id);
+                return Ok(true);
+            }
+            Ok(false)
         }
     }
 

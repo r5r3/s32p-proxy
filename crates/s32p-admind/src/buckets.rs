@@ -29,9 +29,11 @@ pub trait BucketStore: Send + Sync {
     /// counts.
     async fn owned_names(&self, owner_uid: u32) -> Result<Vec<String>>;
 
-    /// Remove the bucket, its ACL index entries and its name claim. **The
-    /// filesystem is never touched** (companion §7.4).
-    async fn delete(&self, bucket_id: &str) -> Result<()>;
+    /// Remove the bucket, its ACL index entries and its name claim, if
+    /// `owner_uid` owns it **when it is removed** — not only when it was read
+    /// before. `false` if it is not there or not theirs. **The filesystem is
+    /// never touched** (companion §7.4).
+    async fn delete_owned(&self, bucket_id: &str, owner_uid: u32) -> Result<bool>;
 }
 
 #[async_trait]
@@ -54,7 +56,7 @@ impl BucketStore for OpenBaoAdmin {
         OpenBaoAdmin::owned_names(self, owner_uid).await
     }
 
-    async fn delete(&self, bucket_id: &str) -> Result<()> {
-        self.delete_bucket(bucket_id).await
+    async fn delete_owned(&self, bucket_id: &str, owner_uid: u32) -> Result<bool> {
+        self.delete_bucket_where(bucket_id, |b| b.owner_uid == Some(owner_uid)).await
     }
 }

@@ -2301,18 +2301,7 @@ async fn async_main() -> Result<()> {
                 match backend {
                     Backend::Openbao => {
                         let admin = openbao_admin(&openbao).await?;
-                        let bid = args.bucket_id.trim();
-                        let Some(mut b) = admin.get_bucket(bid).await? else {
-                            return Err(anyhow!("bucket not found: {bid}"));
-                        };
-                        b.owner_uid = owner;
-                        // Goes through upsert_bucket, which moves the name claim
-                        // into the new namespace and refuses if that owner
-                        // already uses the name. Moving *to* `_operator` cannot
-                        // be refused — that namespace warns on a duplicate
-                        // rather than rejecting, since operator-created buckets
-                        // have always been allowed to share a name.
-                        admin.upsert_bucket(b).await?;
+                        admin.set_bucket_owner(args.bucket_id.trim(), owner).await?;
                         println!("ok");
                     }
                     Backend::Yaml => {
@@ -2729,24 +2718,32 @@ async fn async_main() -> Result<()> {
                     let converted = if args.write {
                         let mut written = Vec::new();
                         for (listed, _, _) in &planned {
-                            // Converted again from a fresh read just before the
-                            // write, not from the listing: listing a large
-                            // directory takes a while, and a grant made since would
-                            // be replaced by the listed ACL. The ACL write has no
-                            // compare-and-set, so this narrows that window; it does
-                            // not close it.
-                            let Some(current) = admin.get_bucket(&listed.id).await? else {
-                                continue; // deleted since the listing
-                            };
-                            let Some((acl, changes)) = convert_bucket_key_grants(&uid_of, &current)
-                            else {
-                                continue; // converted since the listing
-                            };
-                            // Through the ordinary ACL write, which moves the bucket
-                            // from the access-key index to the uid index: a
+                            // Converted again from the stored document, not from
+                            // the listing: listing a large directory takes a while,
+                            // and a grant made since would be replaced by the
+                            // listed ACL. The write is conditional on the version
+                            // converted, and converted again if it lost a race.
+                            //
+                            // Through the ordinary bucket write, which moves the
+                            // bucket from the access-key index to the uid index: a
                             // converted grant left out of the index is stored and
                             // never found.
-                            admin.set_bucket_acl(&current.id, acl.clone()).await?;
+                            let mut done = None;
+                            admin
+                                .modify_bucket(&listed.id, |current| {
+                                    done = convert_bucket_key_grants(&uid_of, current)
+                                        .map(|(acl, changes)| (current.clone(), acl, changes));
+                                    let Some((_, acl, _)) = &done else {
+                                        return Ok(false); // converted since the listing
+                                    };
+                                    current.acl = acl.clone();
+                                    Ok(true)
+                                })
+                                .await?;
+                            // `None` too if it was deleted since the listing.
+                            let Some((current, acl, changes)) = done else {
+                                continue;
+                            };
                             // After the write, so a failure part-way leaves no line
                             // claiming a conversion that did not happen.
                             print_key_grant_changes(&current, &acl, &changes, &keys_of, true);
