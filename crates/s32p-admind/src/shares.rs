@@ -595,7 +595,11 @@ mod tests {
             unreachable!("sharing registers nothing")
         }
 
-        async fn delete_owned(&self, _: &str, _: u32) -> anyhow::Result<bool> {
+        async fn delete_owned(
+            &self,
+            _: &str,
+            _: u32,
+        ) -> anyhow::Result<Option<s32p_directory::BucketDoc>> {
             unreachable!("sharing registers nothing")
         }
 

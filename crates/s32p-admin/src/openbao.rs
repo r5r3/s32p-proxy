@@ -1237,8 +1237,9 @@ path "{kv_mount}/metadata/{prefix}/*" {{
     }
 
     /// Remove a bucket only if `keep_going` accepts the stored document, as it
-    /// is when it is removed: `false` if there was no such bucket, or it was
-    /// not accepted.
+    /// is when it is removed. The document that was removed, grants and all —
+    /// who has just lost access is whoever it granted — or `None` if there was
+    /// no such bucket, or it was not accepted.
     ///
     /// A KV v2 delete cannot be conditional on a version, so the condition is
     /// made by a write that can: every grant is withdrawn with check-and-set on
@@ -1249,7 +1250,11 @@ path "{kv_mount}/metadata/{prefix}/*" {{
     /// where it lands on a document with no other grant, and is removed with
     /// it. The one residue is that last case's index entry, naming a bucket
     /// that no longer exists, which the read path skips.
-    pub async fn delete_bucket_where<F>(&self, bucket_id: &str, keep_going: F) -> Result<bool>
+    pub async fn delete_bucket_where<F>(
+        &self,
+        bucket_id: &str,
+        keep_going: F,
+    ) -> Result<Option<BucketDoc>>
     where
         F: Fn(&BucketDoc) -> bool + Send,
     {
@@ -1262,10 +1267,10 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             let Some((bucket, meta)) =
                 self.client.kv2_read_with_meta::<BucketDoc>(&self.kv_mount, &path).await?
             else {
-                return Ok(false);
+                return Ok(None);
             };
             if !keep_going(&bucket) {
-                return Ok(false);
+                return Ok(None);
             }
             let withdrawn = BucketDoc { acl: Vec::new(), ..bucket.clone() };
             if self
@@ -1283,7 +1288,7 @@ path "{kv_mount}/metadata/{prefix}/*" {{
                 self.index_remove_bucket(&e.principal, bid).await?;
             }
             self.release_name(bucket.owner_uid, &bucket.name, bid).await?;
-            return Ok(true);
+            return Ok(Some(bucket));
         }
         Err(anyhow!("bucket {bid} kept changing while it was being deleted; try again"))
     }

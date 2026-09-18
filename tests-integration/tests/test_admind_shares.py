@@ -52,6 +52,8 @@ RECIPIENT_KEY = ("SHARERECIPIENT", "share-recipient-secret")  # a test fixture
 BUCKET_ID = "bkt-owners"
 BUCKET = "owners-data"
 ALREADY = "already-mine"
+GOING_ID = "bkt-going"
+GOING = "going-away"
 GROUP_DELAY = 77
 
 
@@ -132,6 +134,16 @@ def world(openbao_server, tmp_path_factory, tls_material, io_uring_required):
             data_path=session_dir / "buckets" / BUCKET,
             grants=(Grant("uid", str(OWNER_UID), "read_write"),),
             bucket_id=BUCKET_ID,
+            owner_uid=OWNER_UID,
+        )
+    )
+    # One the owner will unregister while it is shared.
+    directory.add_bucket(
+        Bucket(
+            name=GOING,
+            data_path=session_dir / "buckets" / GOING,
+            grants=(Grant("uid", str(OWNER_UID), "read_write"),),
+            bucket_id=GOING_ID,
             owner_uid=OWNER_UID,
         )
     )
@@ -341,3 +353,22 @@ def test_the_login_group_and_the_owner_themselves_are_no_recipients(world):
             to,
             r.text,
         )
+
+
+def test_unregistering_a_shared_bucket_ends_the_recipients_access_at_once(world):
+    """Phase 5.3c: an unregistration takes other people's shares with it, so it
+    is a revocation, and tells the proxy about each of them as a withdrawal
+    does."""
+    me = f"user:{ME.pw_name}"
+    r = _send(
+        world,
+        "POST",
+        f"/v1/buckets/{GOING_ID}/shares",
+        {"to": me, "access": "read_only", "password": PASSWORD},
+    )
+    assert r.status_code == 201, r.text
+    assert GOING in _recipient_sees(world)
+
+    r = _send(world, "DELETE", f"/v1/buckets/{GOING_ID}", {"password": PASSWORD})
+    assert r.status_code == 204, r.text
+    assert GOING not in _recipient_sees(world), "a ten-minute cache, and gone at once"

@@ -53,9 +53,10 @@ pub trait BucketStore: Send + Sync {
 
     /// Remove the bucket, its ACL index entries and its name claim, if
     /// `owner_uid` owns it **when it is removed** — not only when it was read
-    /// before. `false` if it is not there or not theirs. **The filesystem is
+    /// before. The document as it was removed, so the caller knows whom it
+    /// granted; `None` if it is not there or not theirs. **The filesystem is
     /// never touched** (companion §7.4).
-    async fn delete_owned(&self, bucket_id: &str, owner_uid: u32) -> Result<bool>;
+    async fn delete_owned(&self, bucket_id: &str, owner_uid: u32) -> Result<Option<BucketDoc>>;
 
     /// Grant `principal` on the bucket if `owner_uid` owns it when the grant is
     /// written, and if a new grant keeps it within `max_grants` (companion
@@ -104,7 +105,7 @@ impl BucketStore for OpenBaoAdmin {
         OpenBaoAdmin::owned_names(self, owner_uid).await
     }
 
-    async fn delete_owned(&self, bucket_id: &str, owner_uid: u32) -> Result<bool> {
+    async fn delete_owned(&self, bucket_id: &str, owner_uid: u32) -> Result<Option<BucketDoc>> {
         self.delete_bucket_where(bucket_id, |b| b.owner_uid == Some(owner_uid)).await
     }
 

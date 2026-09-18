@@ -35,23 +35,22 @@
 //! is the only rule that subtracts from what the grants allow — so which
 //! spelling an operator happened to write must not decide whether it applies.
 //!
-//! # What this does not do
+//! # What reaches the proxy, and when
 //!
-//! Nothing tells the proxy about a new or removed bucket. A registration is
-//! served over S3 once the proxy's bucket cache has expired
-//! (`auth.cache.buckets_ttl_secs`, 30 s). An unregistration stops being served
-//! when that cache has expired **and** the reconciler has recycled the workers
-//! already running with the bucket in their ruleset
-//! (`workers.lifecycle.reconcile_interval_secs` 60, then
-//! `reconcile_grace_secs` 30) — up to about two minutes, not the half minute the
-//! cache alone suggests.
+//! Nothing tells the proxy about a new bucket. A registration is served over S3
+//! once the proxy's bucket cache has expired (`auth.cache.buckets_ttl_secs`,
+//! 30 s): a registration arriving late costs nothing.
 //!
-//! The direction matters. A registration arriving late costs nothing, but an
-//! unregistration is a **revocation**: the grants it removes are other people's
-//! shares, and they keep being served for that window. Closing it needs an
-//! invalidation per bucket on the channel; the one that exists is per access
-//! key, and a person may hold several, so reusing it here would mean listing
-//! their keys on every registration.
+//! An unregistration is a **revocation** — the grants it removes are other
+//! people's shares — so it tells the proxy about every person the removed
+//! bucket granted, the owner included, over the channel (phase 5.3c): each of
+//! their keys resolves again and their workers are retired, and the bucket is
+//! gone for them at once. A group's grant is not told — its members are not
+//! this service's to know — and ends when the proxy's cache has expired **and**
+//! the reconciler has recycled the workers already running with the bucket in
+//! their ruleset (`workers.lifecycle.reconcile_interval_secs` 60, then
+//! `reconcile_grace_secs` 30): up to about two minutes, which is what
+//! `sharing.group_propagation_secs` defaults to.
 //!
 //! Unregistering removes the directory entry and **never touches the
 //! filesystem** (§7.4). It does remove the grants the bucket carried, so the
@@ -71,7 +70,7 @@ use axum::{
 use http::StatusCode;
 use s32p_api::{ErrorCode, PasswordRequest, RegisterRequest, RegisteredBucket, paths};
 use s32p_directory::{
-    AccessLevel, AclEntry, BrowseGrant, BrowseRootDirectory, BrowseRootView, Principal,
+    AccessLevel, AclEntry, BrowseGrant, BrowseRootDirectory, BrowseRootView, BucketDoc, Principal,
     validate_bucket_name,
 };
 use s32p_support::{
@@ -86,31 +85,35 @@ use crate::{
     buckets::BucketStore,
     config::RegistrationConfig,
     login::LoginState,
-    proxy_channel::Stat,
+    proxy_channel::{InvalidatePerson, Stat},
     ratelimit::Place,
     server::PeerAddr,
 };
 
 #[derive(Clone)]
 pub struct RegistrationState {
-    pub buckets: Arc<dyn BucketStore>,
+    pub buckets:    Arc<dyn BucketStore>,
     /// Where the caller may register, by uid: the browse roots and their grants
     /// (§9.4). Uncached, like every other read this service makes.
-    pub roots:   Arc<dyn BrowseRootDirectory>,
+    pub roots:      Arc<dyn BrowseRootDirectory>,
     /// The ownership proof, through the person's own browse worker. `None` when
     /// no channel is configured — and then nothing can be registered, because
     /// only a process running as the person may answer whether they own a
     /// directory (§7.1).
-    pub stat:    Option<Arc<dyn Stat>>,
+    pub stat:       Option<Arc<dyn Stat>>,
     /// Login's password check. `None` when no login provider is configured:
     /// then there is nothing to authorise a registration with, and the routes
     /// answer as routes that do not exist.
-    pub login:   Option<LoginState>,
-    pub cfg:     RegistrationConfig,
+    pub login:      Option<LoginState>,
+    pub cfg:        RegistrationConfig,
+    /// The proxy's channel, told about everyone an unregistered bucket granted,
+    /// so their access ends at once. `None`: it ends when the proxy's cache
+    /// expires and its reconciler recycles the workers.
+    pub invalidate: Option<Arc<dyn InvalidatePerson>>,
     /// Held from counting the caller's buckets to storing the new one, so the
     /// quota is exact within this process. Two registrations at once are rare;
     /// one waiting for the other costs nothing.
-    pub writing: Arc<tokio::sync::Mutex<()>>,
+    pub writing:    Arc<tokio::sync::Mutex<()>>,
 }
 
 impl RegistrationState {
@@ -120,7 +123,14 @@ impl RegistrationState {
         login: Option<LoginState>,
         cfg: RegistrationConfig,
     ) -> Self {
-        Self { buckets, roots, stat: None, login, cfg, writing: Arc::default() }
+        Self { buckets, roots, stat: None, login, cfg, invalidate: None, writing: Arc::default() }
+    }
+
+    /// With the proxy's channel for the people an unregistration withdraws a
+    /// bucket from.
+    pub fn with_invalidate(mut self, invalidate: Arc<dyn InvalidatePerson>) -> Self {
+        self.invalidate = Some(invalidate);
+        self
     }
 
     /// With the proxy's channel, without which a registration cannot be
@@ -311,19 +321,50 @@ async fn unregister(
     };
     // Owned again at the removal itself: a bucket handed to somebody else
     // since the read above is theirs now, and answered like any other.
-    match state.buckets.delete_owned(&bucket.id, person.uid).await {
-        Ok(true) => {}
-        Ok(false) => return event.refuse(ErrorCode::NotFound, "no such bucket of the caller's"),
+    let removed = match state.buckets.delete_owned(&bucket.id, person.uid).await {
+        Ok(Some(removed)) => removed,
+        Ok(None) => return event.refuse(ErrorCode::NotFound, "no such bucket of the caller's"),
         Err(e) => return failed(&event, "removing the bucket failed", &e),
-    }
+    };
+    let told = withdraw_from_people(&state, &removed).await;
     event.succeed(StatusCode::NO_CONTENT);
     tracing::info!(
         uid = person.uid,
         bucket_id = %bucket.id,
         name = %bucket.name,
+        people_told = told,
         "a bucket was unregistered; the filesystem was not touched"
     );
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// Tell the proxy about every person `removed` granted — the owner's own grant
+/// included, since their workers stage the bucket too — so an unregistration
+/// ends access at once rather than when the cache expires (phase 5.3c). From
+/// the document as it was removed, not as it was read before: a share made in
+/// between is on it. How many were confirmed.
+///
+/// A group's members are not this service's to know, and a retired access-key
+/// grant not worth a path of its own; theirs end with the proxy's cache.
+async fn withdraw_from_people(state: &RegistrationState, removed: &BucketDoc) -> usize {
+    let Some(channel) = &state.invalidate else {
+        return 0;
+    };
+    let mut uids: Vec<u32> = removed
+        .acl
+        .iter()
+        .filter_map(|e| match e.principal {
+            Principal::Uid { uid } => Some(uid),
+            Principal::GroupName { .. } | Principal::AccessKey { .. } => None,
+        })
+        .collect();
+    uids.sort_unstable();
+    uids.dedup();
+    let mut told = 0;
+    for uid in uids {
+        told += usize::from(channel.invalidate_uid(uid).await);
+    }
+    told
 }
 
 /// The root a registration of `data_path` is made under, and the path beneath
@@ -618,13 +659,16 @@ mod tests {
             unreachable!("registration does not share")
         }
 
-        async fn delete_owned(&self, bucket_id: &str, owner_uid: u32) -> anyhow::Result<bool> {
+        async fn delete_owned(
+            &self,
+            bucket_id: &str,
+            owner_uid: u32,
+        ) -> anyhow::Result<Option<BucketDoc>> {
             let mut docs = self.docs.lock().unwrap();
             if docs.get(bucket_id).is_some_and(|b| b.owner_uid == Some(owner_uid)) {
-                docs.remove(bucket_id);
-                return Ok(true);
+                return Ok(docs.remove(bucket_id));
             }
-            Ok(false)
+            Ok(None)
         }
     }
 
@@ -677,6 +721,19 @@ mod tests {
     struct Service {
         router: Router,
         tokens: Arc<PortalTokens>,
+        told:   Arc<Told>,
+    }
+
+    /// Whom the proxy was told about.
+    #[derive(Default)]
+    struct Told(Mutex<Vec<u32>>);
+
+    #[async_trait::async_trait]
+    impl InvalidatePerson for Told {
+        async fn invalidate_uid(&self, uid: u32) -> bool {
+            self.0.lock().unwrap().push(uid);
+            true
+        }
     }
 
     fn service_with(
@@ -704,7 +761,9 @@ mod tests {
             never_login:    Arc::from(Vec::new()),
             accounts:       crate::login::account_of,
         };
-        let mut state = RegistrationState::new(buckets, Arc::new(Roots), Some(login.clone()), cfg);
+        let told = Arc::new(Told::default());
+        let mut state = RegistrationState::new(buckets, Arc::new(Roots), Some(login.clone()), cfg)
+            .with_invalidate(told.clone());
         if let Some(proxy) = proxy {
             state = state.with_stat(proxy);
         }
@@ -718,7 +777,7 @@ mod tests {
             Some(state),
             None,
         );
-        Service { router, tokens }
+        Service { router, tokens, told }
     }
 
     fn token(service: &Service) -> (String, String) {
@@ -1043,6 +1102,42 @@ mod tests {
             (StatusCode::SERVICE_UNAVAILABLE, ErrorCode::BrowseUnavailable)
         );
         assert!(buckets.owned_by(ALICE).is_empty());
+    }
+
+    #[tokio::test]
+    async fn unregistering_tells_the_proxy_about_everyone_the_bucket_granted() {
+        let grant = |principal| AclEntry {
+            principal,
+            access: AccessLevel::ReadOnly,
+            share_as: None,
+            created_at: None,
+        };
+        let shared = BucketDoc {
+            id:         "b-shared".into(),
+            name:       "shared".into(),
+            data_path:  "/scratch/users/alice/shared".into(),
+            acl:        vec![
+                grant(Principal::Uid { uid: ALICE }),
+                grant(Principal::Uid { uid: BOB }),
+                grant(Principal::GroupName { name: "physics".into() }),
+            ],
+            owner_uid:  Some(ALICE),
+            created_at: Some(1),
+        };
+        let buckets = Memory::with(vec![shared]);
+        let service = service_with(buckets.clone(), None, RegistrationConfig::default());
+        let password = format!(r#"{{"password":"{PASSWORD}"}}"#);
+        let (status, _) = answer(
+            &service,
+            signed("DELETE", &paths::bucket("b-shared"), &password, &token(&service)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        // Bob's share ends at once, and so does the owner's own view; the group's
+        // members are nobody this service could name.
+        let mut told = service.told.0.lock().unwrap().clone();
+        told.sort_unstable();
+        assert_eq!(told, [ALICE, BOB]);
     }
 
     #[tokio::test]

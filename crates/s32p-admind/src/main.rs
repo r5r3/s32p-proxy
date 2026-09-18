@@ -205,6 +205,7 @@ fn main() -> Result<()> {
                 proxy.clone().map(|p| p as Arc<dyn proxy_channel::Stat>);
             let invalidate_person: Option<Arc<dyn proxy_channel::InvalidatePerson>> =
                 proxy.clone().map(|p| p as Arc<dyn proxy_channel::InvalidatePerson>);
+            let registration_invalidate = invalidate_person.clone();
             let credentials = match invalidate {
                 Some(invalidate) => credentials.with_channel(invalidate),
                 None => {
@@ -251,8 +252,12 @@ fn main() -> Result<()> {
                     Some(login),
                     cfg.registration.clone(),
                 );
-                match stat {
+                let state = match stat {
                     Some(stat) => state.with_stat(stat),
+                    None => state,
+                };
+                match registration_invalidate {
+                    Some(channel) => state.with_invalidate(channel),
                     None => state,
                 }
             });

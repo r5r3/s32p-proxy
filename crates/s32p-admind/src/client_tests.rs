@@ -298,7 +298,11 @@ impl crate::buckets::BucketStore for OneBucket {
         unreachable!()
     }
 
-    async fn delete_owned(&self, _: &str, _: u32) -> anyhow::Result<bool> {
+    async fn delete_owned(
+        &self,
+        _: &str,
+        _: u32,
+    ) -> anyhow::Result<Option<s32p_directory::BucketDoc>> {
         unreachable!()
     }
 
