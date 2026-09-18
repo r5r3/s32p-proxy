@@ -13,6 +13,7 @@ use s32p_directory::{
         layout::{
             DirectoryLayout, IndexDoc, KeyIndexDoc, NameClaimDoc, OPERATOR_NAMESPACE,
             check_owned_names_unique, normalize_acl, principal_key, validate_bucket_name,
+            validate_group_name,
         },
     },
     now_unix,
@@ -1329,36 +1330,44 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         self.kv_get_opt::<BucketDoc>(&self.layout.bucket(bid)).await
     }
 
-    /// Grant one person access to one bucket, by uid.
+    /// Grant a person (`Principal::Uid`) or a group (`Principal::GroupName`)
+    /// access to one bucket.
     ///
     /// Add-or-replace on that one principal; every other grant is left alone,
     /// which is what makes this safe to run against a live bucket where
     /// `set_bucket_acl` would replace the whole list. A re-share keeps the
     /// original `created_at`, so re-stating a grant does not cost the recipient
-    /// their incumbency on a contested name (`resolve`).
+    /// their incumbency on a contested name (`resolve`). An access-key grant is
+    /// refused: they are retired (companion §15 Q9), and nothing that shares
+    /// writes one.
     pub async fn share_bucket(
         &self,
         bucket_id: &str,
-        uid: u32,
+        principal: Principal,
         access: AccessLevel,
         share_as: Option<String>,
     ) -> Result<()> {
+        if let Principal::AccessKey { access_key } = &principal {
+            return Err(anyhow!(
+                "access-key grants are retired; share with the key's person instead of \
+                 {access_key}"
+            ));
+        }
         if let Some(name) = &share_as {
             validate_bucket_name(name).context("share_as")?;
         }
 
         let found = self
             .modify_bucket(bucket_id, |bucket| {
-                let previous = bucket
+                let created_at = bucket
                     .acl
                     .iter()
-                    .find(|e| matches!(&e.principal, Principal::Uid { uid: u } if *u == uid));
-                let created_at = previous.and_then(|e| e.created_at).or_else(|| Some(now_unix()));
-                bucket
-                    .acl
-                    .retain(|e| !matches!(&e.principal, Principal::Uid { uid: u } if *u == uid));
+                    .find(|e| e.principal == principal)
+                    .and_then(|e| e.created_at)
+                    .or_else(|| Some(now_unix()));
+                bucket.acl.retain(|e| e.principal != principal);
                 bucket.acl.push(AclEntry {
-                    principal: Principal::Uid { uid },
+                    principal: principal.clone(),
                     access,
                     share_as: share_as.clone(),
                     created_at,
@@ -1372,15 +1381,13 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         Ok(())
     }
 
-    /// Withdraw one person's grant. `false` if they had none.
-    pub async fn unshare_bucket(&self, bucket_id: &str, uid: u32) -> Result<bool> {
+    /// Withdraw one principal's grant. `false` if it had none.
+    pub async fn unshare_bucket(&self, bucket_id: &str, principal: &Principal) -> Result<bool> {
         let mut removed = false;
         let found = self
             .modify_bucket(bucket_id, |bucket| {
                 let before = bucket.acl.len();
-                bucket
-                    .acl
-                    .retain(|e| !matches!(&e.principal, Principal::Uid { uid: u } if *u == uid));
+                bucket.acl.retain(|e| e.principal != *principal);
                 removed = bucket.acl.len() != before;
                 Ok(removed)
             })
@@ -1389,6 +1396,33 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             return Err(anyhow!("bucket not found: {}", bucket_id.trim()));
         }
         Ok(removed)
+    }
+
+    /// The names `group` already sees its shared buckets under, as
+    /// `(bucket_id, name)`: what a new share to the group is checked against
+    /// (companion §4.4).
+    ///
+    /// The group's **own** grants only, from its index, never its members'
+    /// views: enumerating members is a denial-of-service lever and widens the
+    /// availability answer to the union of their namespaces, and late binding
+    /// for a member is shadowing's job (§4.3). An index entry whose bucket no
+    /// longer grants the group is skipped, as the read path skips it.
+    pub async fn group_share_names(&self, group: &str) -> Result<Vec<(String, String)>> {
+        // The name becomes a KV path segment.
+        validate_group_name(group)?;
+        let principal = Principal::GroupName { name: group.to_string() };
+        let idx = self.index_read(&self.idx_for_principal(&principal)).await?;
+        let mut out = Vec::new();
+        for bucket_id in idx.bucket_ids {
+            let Some(bucket) = self.get_bucket(&bucket_id).await? else {
+                continue;
+            };
+            if let Some(entry) = bucket.acl.iter().find(|e| e.principal == principal) {
+                let name = entry.share_as.clone().unwrap_or_else(|| bucket.name.clone());
+                out.push((bucket.id.clone(), name));
+            }
+        }
+        Ok(out)
     }
 
     /* ----------------------------- Browse roots ----------------------------- */

@@ -170,27 +170,37 @@ class _CtlDirectory:
         args += ["--none"] if owner_uid is None else ["--uid", str(owner_uid)]
         self._run(*args)
 
+    @staticmethod
+    def _recipient(uid: int | None, group: str | None) -> list[str]:
+        if (uid is None) == (group is None):
+            raise ValueError("name exactly one of uid= and group=")
+        return ["--to-uid", str(uid)] if group is None else ["--to-group", group]
+
     def share(
         self,
         bucket_id: str,
-        uid: int,
+        uid: int | None = None,
         access: AccessLevel = "read_only",
         share_as: str | None = None,
+        *,
+        group: str | None = None,
     ) -> None:
-        """Grant one person access by uid, optionally under a name of the
-        sharer's choosing. Add-or-replace on that principal only."""
+        """Grant one person (by uid) or one group access, optionally under a
+        name of the sharer's choosing. Add-or-replace on that principal only."""
         args = [
             "bucket", "share",
             "--bucket-id", bucket_id,
-            "--to-uid", str(uid),
+            *self._recipient(uid, group),
             "--access", access,
         ]
         if share_as is not None:
             args += ["--share-as", share_as]
         self._run(*args)
 
-    def unshare(self, bucket_id: str, uid: int) -> None:
-        self._run("bucket", "unshare", "--bucket-id", bucket_id, "--to-uid", str(uid))
+    def unshare(self, bucket_id: str, uid: int | None = None, *, group: str | None = None) -> None:
+        self._run(
+            "bucket", "unshare", "--bucket-id", bucket_id, *self._recipient(uid, group)
+        )
 
     def alias_set(self, uid: int, bucket_id: str, name: str) -> None:
         """A recipient's own name for a bucket. Outranks anything the sharer

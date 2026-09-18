@@ -1107,3 +1107,34 @@ def test_an_emptied_grant_index_is_kept_rather_than_deleted(claim_dir, openbao_s
     assert _kv_get(openbao_server, claim_dir, f"index/uid_grant/{OTHER_OWNER}") == {
         "bucket_ids": []
     }
+
+
+def test_a_group_share_is_indexed_under_the_group_and_withdrawn_with_it(
+    claim_dir, openbao_server
+):
+    """Phase 5.1: sharing takes a group as well as a person, through the same
+    check-and-set write — so a re-share keeps its date, and the group's index,
+    which the read path and the §4.4 check both start from, follows the ACL."""
+    _bucket(claim_dir, "b-grp", "grp", owner_uid=OWNER)
+    claim_dir.share("b-grp", group="physics", share_as="physics-grp")
+    doc = _kv_get(openbao_server, claim_dir, "buckets/b-grp")
+    [entry] = [e for e in doc["acl"] if e["principal"]["type"] == "group_name"]
+    assert entry["principal"]["name"] == "physics"
+    assert entry["share_as"] == "physics-grp"
+    assert _kv_get(openbao_server, claim_dir, "index/group/physics") == {"bucket_ids": ["b-grp"]}
+
+    claim_dir.share("b-grp", group="physics", access="read_write")
+    [again] = [
+        e
+        for e in _kv_get(openbao_server, claim_dir, "buckets/b-grp")["acl"]
+        if e["principal"]["type"] == "group_name"
+    ]
+    assert again["access"] == "read_write"
+    assert again["created_at"] == entry["created_at"], "a re-share must keep the grant's age"
+
+    claim_dir.unshare("b-grp", group="physics")
+    assert _kv_get(openbao_server, claim_dir, "index/group/physics") == {"bucket_ids": []}
+    assert not any(
+        e["principal"]["type"] == "group_name"
+        for e in _kv_get(openbao_server, claim_dir, "buckets/b-grp")["acl"]
+    )

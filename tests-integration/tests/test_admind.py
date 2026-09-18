@@ -486,11 +486,13 @@ def test_an_unknown_config_key_is_refused(tmp_path_factory, tls_material):
         session_dir=tmp_path_factory.mktemp("admind-badkeyname"),
         cert=cert,
         key=key,
-        # A restriction from a later phase, which this build does not know yet.
-        # (`registration` was this key until phase 4.5 implemented it — which is
-        # the point: a build that knows a key accepts it, and one that does not
-        # must refuse it rather than ignore it.)
-        extra_config={"sharing": {"max_shares_per_bucket": 100}},
+        # A restriction this build does not implement: the group-size bound the
+        # design dropped (§4.4). An operator who sets it believes group shares
+        # are bounded by it. (`registration` and then `sharing` were this key
+        # until phases 4.5 and 5.1 implemented them — which is the point: a
+        # build that knows a key accepts it, and one that does not must refuse
+        # it rather than ignore it.)
+        extra_config={"sharing": {"max_group_size": 500}},
     )
     rc, log = h.run_until_exit()
     assert rc != 0, f"admind must refuse an unknown config key; it exited 0:\n{log}"

@@ -887,14 +887,30 @@ struct OwnerRef {
     user: Option<String>,
 }
 
-/// The same, for the recipient of a share. Spelled `--to-*` so a command that
-/// names two people cannot confuse them.
+/// The same, for the recipient of a share: a person or a group. Spelled
+/// `--to-*` so a command that names two parties cannot confuse them.
 #[derive(Args, Debug)]
 struct RecipientRef {
-    #[arg(long = "to-uid", conflicts_with = "to_user", required_unless_present = "to_user")]
-    to_uid:  Option<u32>,
-    #[arg(long = "to-user", conflicts_with = "to_uid", required_unless_present = "to_uid")]
-    to_user: Option<String>,
+    #[arg(
+        long = "to-uid",
+        conflicts_with_all = ["to_user", "to_group"],
+        required_unless_present_any = ["to_user", "to_group"],
+    )]
+    to_uid:   Option<u32>,
+    #[arg(
+        long = "to-user",
+        conflicts_with_all = ["to_uid", "to_group"],
+        required_unless_present_any = ["to_uid", "to_group"],
+    )]
+    to_user:  Option<String>,
+    /// Every member sees the bucket. `admind` refuses the groups in
+    /// `sharing.deny_groups`; this operator path does not read that file.
+    #[arg(
+        long = "to-group",
+        conflicts_with_all = ["to_uid", "to_user"],
+        required_unless_present_any = ["to_uid", "to_user"],
+    )]
+    to_group: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -1287,8 +1303,13 @@ impl OwnerRef {
 }
 
 impl RecipientRef {
-    fn resolve(&self) -> Result<u32> {
-        resolve_uid(self.to_uid, self.to_user.as_deref())
+    fn resolve(&self) -> Result<Principal> {
+        let principal = match &self.to_group {
+            Some(name) => Principal::GroupName { name: name.trim().to_string() },
+            None => Principal::Uid { uid: resolve_uid(self.to_uid, self.to_user.as_deref())? },
+        };
+        s32p_directory::validate_principal(&principal)?;
+        Ok(principal)
     }
 }
 
@@ -1306,13 +1327,13 @@ fn yaml_bucket_set_owner(
     Ok(())
 }
 
-/// Add or replace one uid grant, leaving every other grant alone. Re-sharing an
-/// existing grant keeps its original `created_at`, so it does not lose its
-/// incumbency on a contested name.
+/// Add or replace one person's or group's grant, leaving every other grant
+/// alone. Re-sharing an existing grant keeps its original `created_at`, so it
+/// does not lose its incumbency on a contested name.
 fn yaml_bucket_share(
     doc: &mut DirectoryFileV1,
     bucket_id: &str,
-    uid: u32,
+    principal: Principal,
     access: AccessLevel,
     share_as: Option<String>,
 ) -> Result<()> {
@@ -1322,39 +1343,30 @@ fn yaml_bucket_share(
         .find(|b| b.id == bucket_id)
         .ok_or_else(|| anyhow!("bucket not found: {bucket_id}"))?;
 
-    let entry = AclEntry {
-        principal: Principal::Uid { uid },
-        access,
-        share_as,
-        created_at: Some(s32p_directory::now_unix()),
-    };
-    let mut acl: Vec<AclEntry> = b
+    let created_at = b
         .acl
         .iter()
-        .filter(|e| !matches!(&e.principal, Principal::Uid { uid: u } if *u == uid))
-        .cloned()
-        .collect();
-    let previous = b
-        .acl
-        .iter()
-        .find(|e| matches!(&e.principal, Principal::Uid { uid: u } if *u == uid));
-    acl.push(match previous {
-        Some(prev) => AclEntry { created_at: prev.created_at, ..entry },
-        None => entry,
-    });
-    b.acl = normalize_acl(acl);
+        .find(|e| e.principal == principal)
+        .and_then(|e| e.created_at)
+        .or_else(|| Some(s32p_directory::now_unix()));
+    b.acl.retain(|e| e.principal != principal);
+    b.acl.push(AclEntry { principal, access, share_as, created_at });
+    b.acl = normalize_acl(std::mem::take(&mut b.acl));
     Ok(())
 }
 
-fn yaml_bucket_unshare(doc: &mut DirectoryFileV1, bucket_id: &str, uid: u32) -> Result<bool> {
+fn yaml_bucket_unshare(
+    doc: &mut DirectoryFileV1,
+    bucket_id: &str,
+    principal: &Principal,
+) -> Result<bool> {
     let b = doc
         .buckets
         .iter_mut()
         .find(|b| b.id == bucket_id)
         .ok_or_else(|| anyhow!("bucket not found: {bucket_id}"))?;
     let before = b.acl.len();
-    b.acl
-        .retain(|e| !matches!(&e.principal, Principal::Uid { uid: u } if *u == uid));
+    b.acl.retain(|e| e.principal != *principal);
     Ok(b.acl.len() != before)
 }
 
@@ -2315,7 +2327,7 @@ async fn async_main() -> Result<()> {
             }
 
             BucketCmd::Share(args) => {
-                let uid = args.to.resolve()?;
+                let to = args.to.resolve()?;
                 let access = parse_access_level(&args.access)?;
                 if let Some(name) = &args.share_as {
                     s32p_directory::validate_bucket_name(name).context("--share-as")?;
@@ -2324,7 +2336,7 @@ async fn async_main() -> Result<()> {
                     Backend::Openbao => {
                         let admin = openbao_admin(&openbao).await?;
                         admin
-                            .share_bucket(args.bucket_id.trim(), uid, access, args.share_as.clone())
+                            .share_bucket(args.bucket_id.trim(), to, access, args.share_as.clone())
                             .await?;
                         println!("ok");
                     }
@@ -2334,7 +2346,7 @@ async fn async_main() -> Result<()> {
                         yaml_bucket_share(
                             &mut doc,
                             args.bucket_id.trim(),
-                            uid,
+                            to,
                             access,
                             args.share_as.clone(),
                         )?;
@@ -2345,17 +2357,17 @@ async fn async_main() -> Result<()> {
             }
 
             BucketCmd::Unshare(args) => {
-                let uid = args.to.resolve()?;
+                let to = args.to.resolve()?;
                 match backend {
                     Backend::Openbao => {
                         let admin = openbao_admin(&openbao).await?;
-                        let removed = admin.unshare_bucket(args.bucket_id.trim(), uid).await?;
+                        let removed = admin.unshare_bucket(args.bucket_id.trim(), &to).await?;
                         println!("{}", if removed { "ok" } else { "no such grant" });
                     }
                     Backend::Yaml => {
                         let path = require_yaml_path(&yaml_path)?;
                         let mut doc = load_yaml_or_default(&path)?;
-                        let removed = yaml_bucket_unshare(&mut doc, args.bucket_id.trim(), uid)?;
+                        let removed = yaml_bucket_unshare(&mut doc, args.bucket_id.trim(), &to)?;
                         save_directory_yaml_file(path.to_str().unwrap(), &doc)?;
                         println!("{}", if removed { "ok" } else { "no such grant" });
                     }

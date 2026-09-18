@@ -73,6 +73,10 @@ pub struct AdmindConfig {
     /// `crate::registration`).
     #[serde(default)]
     pub registration: RegistrationConfig,
+
+    /// Sharing a bucket with other people (companion §4.4; phase 5).
+    #[serde(default)]
+    pub sharing: SharingConfig,
 }
 
 /// The ceiling on `registration.max_buckets_per_user`: high enough for any
@@ -143,6 +147,64 @@ impl RegistrationConfig {
             if !path.is_absolute() {
                 bail!("registration.deny_paths {} is not absolute", path.display());
             }
+        }
+        Ok(())
+    }
+}
+
+/// The ceiling on `sharing.max_shares_per_bucket`. A bucket shared with more
+/// people than this one-by-one wants a group grant instead.
+const MAX_SHARES_PER_BUCKET: u32 = 10_000;
+
+/// What a share must satisfy (companion §4.4).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SharingConfig {
+    /// How many grants one bucket may carry, every principal kind counted.
+    pub max_shares_per_bucket: u32,
+
+    /// Groups no bucket may be shared with — the site-wide ones.
+    ///
+    /// **The only bound on a group share** (decided for phase 5). A share to a
+    /// group makes the bucket visible to every member, and a site has groups
+    /// that contain everybody. A size limit was considered and dropped:
+    /// `getgrnam` leaves out the members whose primary group it is, so exactly
+    /// the site-wide groups are undercounted, and a correct count needs passwd
+    /// enumeration, which sssd commonly disables. So this list has to name every
+    /// such group, including ones created later.
+    ///
+    /// `auth.required_group` is refused whether or not it is listed: every
+    /// person who can log in is in it (§15 Q5), which makes it the one
+    /// everybody-group this service always knows about. Compared
+    /// case-insensitively, since an NSS backend may be.
+    pub deny_groups: Vec<String>,
+}
+
+impl Default for SharingConfig {
+    fn default() -> Self {
+        Self { max_shares_per_bucket: 100, deny_groups: Vec::new() }
+    }
+}
+
+impl SharingConfig {
+    /// Whether a share to `group` is refused: listed, or the login group.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the share routes arrive in phase 5.3"))]
+    pub fn denies_group(&self, group: &str, required_group: Option<&str>) -> bool {
+        self.deny_groups
+            .iter()
+            .map(String::as_str)
+            .chain(required_group)
+            .any(|denied| denied.eq_ignore_ascii_case(group))
+    }
+
+    fn check(&self) -> Result<()> {
+        if !(1..=MAX_SHARES_PER_BUCKET).contains(&self.max_shares_per_bucket) {
+            bail!("sharing.max_shares_per_bucket must be between 1 and {MAX_SHARES_PER_BUCKET}");
+        }
+        for group in &self.deny_groups {
+            // A name no grant could carry would deny nothing, silently.
+            validate_group_name(group)
+                .with_context(|| format!("sharing.deny_groups entry {group:?}"))?;
         }
         Ok(())
     }
@@ -703,6 +765,7 @@ impl AdmindConfig {
             deprovision.check()?;
         }
         self.registration.check()?;
+        self.sharing.check()?;
 
         if let Some(ldap) = &self.ldap {
             ldap.validate()?;
@@ -819,7 +882,9 @@ openbao:
             // it* that is not stands in for the same mistake.
             "credentials:\n  deprovision:\n    grace_hours: 30\n",
             "auth:\n  rate_limit:\n    per_source: { per_hour: 60 }\n",
-            "sharing:\n  deny_groups: [users]\n",
+            // Dropped from the design (§4.4): a site that sets it believes it
+            // bounds group shares, so it must not start.
+            "sharing:\n  max_group_size: 500\n",
             "auth:\n  portal_tokens:\n    idle_sec: 60\n",
         ] {
             let err = AdmindConfig::from_yaml_str(&format!("{MINIMAL}{extra}"))
@@ -828,6 +893,42 @@ openbao:
                 format!("{err:#}").contains("unknown field"),
                 "the error should say the key is unknown: {err:#}"
             );
+        }
+    }
+
+    #[test]
+    fn sharing_defaults_and_the_group_it_always_denies() {
+        let cfg = AdmindConfig::from_yaml_str(MINIMAL).expect("parse");
+        assert_eq!(cfg.sharing, SharingConfig::default());
+        assert!(cfg.sharing.deny_groups.is_empty());
+
+        let cfg = AdmindConfig::from_yaml_str(&format!(
+            "{MINIMAL}sharing:\n  max_shares_per_bucket: 20\n  deny_groups: [users, domain-users]\n"
+        ))
+        .expect("parse");
+        let sharing = &cfg.sharing;
+        assert_eq!(sharing.max_shares_per_bucket, 20);
+        assert!(sharing.denies_group("users", None));
+        // An NSS backend may compare case-insensitively; refusing more is the
+        // safe side of that difference.
+        assert!(sharing.denies_group("Domain-Users", None));
+        assert!(!sharing.denies_group("physics", None));
+        // The login group contains every person who can log in, listed or not.
+        assert!(sharing.denies_group("s3-users", Some("s3-users")));
+        assert!(!sharing.denies_group("physics", Some("s3-users")));
+    }
+
+    #[test]
+    fn a_sharing_setting_that_would_bound_nothing_is_refused() {
+        for (extra, named) in [
+            ("sharing:\n  max_shares_per_bucket: 0\n", "max_shares_per_bucket"),
+            ("sharing:\n  max_shares_per_bucket: 10001\n", "max_shares_per_bucket"),
+            // Not a group name any grant could carry, so it would deny nothing.
+            ("sharing:\n  deny_groups: [\"all users\"]\n", "deny_groups"),
+        ] {
+            let err = AdmindConfig::from_yaml_str(&format!("{MINIMAL}{extra}"))
+                .expect_err(&format!("must refuse {extra:?}"));
+            assert!(format!("{err:#}").contains(named), "{extra:?}: {err:#}");
         }
     }
 

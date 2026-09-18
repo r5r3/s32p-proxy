@@ -23,6 +23,7 @@ mod proxy_channel;
 mod ratelimit;
 mod registration;
 mod server;
+mod sharing;
 mod source_filter;
 #[cfg(any(test, feature = "static-auth"))]
 mod static_users;
