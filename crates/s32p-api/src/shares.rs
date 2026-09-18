@@ -165,10 +165,25 @@ pub struct ShareCheckResponse {
     pub suggestion: Option<String>,
 }
 
-/// `DELETE /v1/buckets/{id}/shares/{recipient}`: the grant that was withdrawn.
+/// `POST /v1/buckets/{id}/shares`: the grant as it now stands, and when the
+/// recipient will see it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareResult {
+    pub share:               ShareEntry,
+    /// Seconds until the recipient's requests see the share: `0` when the
+    /// proxy confirmed it had dropped what it held for them, which it does for
+    /// a person; the site's `sharing.group_propagation_secs` for a group, whose
+    /// members this service does not know, and for a person when the proxy
+    /// could not be told (companion §6.3). An upper bound, not a schedule.
+    pub visible_within_secs: u32,
+}
+
+/// `DELETE /v1/buckets/{id}/shares/{recipient}`: the grant that was withdrawn,
+/// and when it stops being served — as [`ShareResult::visible_within_secs`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevokedShare {
-    pub to: Recipient,
+    pub to:                  Recipient,
+    pub visible_within_secs: u32,
 }
 
 #[cfg(test)]

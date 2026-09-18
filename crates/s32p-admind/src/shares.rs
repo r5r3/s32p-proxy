@@ -36,7 +36,9 @@
 //! A share to or from a person reaches the proxy at once: it is told the uid
 //! (phase 5.2), drops what each of their keys was resolved to see and retires
 //! their workers. A group's members are not known to this service, so a group
-//! share takes effect when the proxy's bucket cache expires.
+//! share takes effect when the proxy's bucket cache expires. Every change
+//! answers with `visible_within_secs`: `0` only when the proxy confirmed it,
+//! `sharing.group_propagation_secs` otherwise (phase 5.3b).
 //!
 //! **Not closed:** two shares made at once to one person under one name can
 //! both pass the check, and then one of them is shadowed for the recipient
@@ -54,7 +56,7 @@ use axum::{
 use http::StatusCode;
 use s32p_api::{
     ErrorCode, Recipient, RevokedShare, ShareCheckQuery, ShareCheckResponse, ShareEntry,
-    ShareRequest, SharesResponse, paths,
+    ShareRequest, ShareResult, SharesResponse, paths,
 };
 use s32p_directory::{
     AclEntry, BucketDoc, PersonDirectory, Principal, directory::layout::validate_group_name,
@@ -320,9 +322,7 @@ async fn share(
         }
         Err(e) => return failed(&event, "storing the share failed", &e),
     };
-    if let (Some(uid), Some(channel)) = (target.uid, &state.invalidate) {
-        channel.invalidate_uid(uid).await;
-    }
+    let visible_within_secs = propagation(&state, target.uid).await;
     event.succeed(StatusCode::CREATED);
     tracing::info!(
         uid = who.uid,
@@ -332,13 +332,13 @@ async fn share(
         share_as = entry.share_as.as_deref(),
         "a bucket was shared"
     );
-    let shared = ShareEntry {
+    let share = ShareEntry {
         to:         target.shown,
         access:     entry.access,
         share_as:   entry.share_as,
         created_at: entry.created_at,
     };
-    (StatusCode::CREATED, Json(shared)).into_response()
+    (StatusCode::CREATED, Json(ShareResult { share, visible_within_secs })).into_response()
 }
 
 /// `DELETE /v1/buckets/{id}/shares/{recipient}`.
@@ -385,12 +385,28 @@ async fn revoke(
         }
         Err(e) => return failed(&event, "withdrawing the share failed", &e),
     }
-    if let (Principal::Uid { uid }, Some(channel)) = (&principal, &state.invalidate) {
-        channel.invalidate_uid(*uid).await;
-    }
+    let person = match principal {
+        Principal::Uid { uid } => Some(uid),
+        Principal::GroupName { .. } | Principal::AccessKey { .. } => None,
+    };
+    let visible_within_secs = propagation(&state, person).await;
     event.succeed(StatusCode::OK);
     tracing::info!(uid = who.uid, bucket_id = %bucket_id, to = %to, "a share was withdrawn");
-    Json(RevokedShare { to }).into_response()
+    Json(RevokedShare { to, visible_within_secs }).into_response()
+}
+
+/// Tell the proxy about `person`, when there is one, and say how long the
+/// change takes to reach it: at once only if the proxy confirmed it (phase
+/// 5.2), otherwise `sharing.group_propagation_secs`.
+///
+/// An access-key grant counts as nobody here: invalidating its key would be
+/// possible, but a retired grant is not worth a path of its own.
+async fn propagation(state: &SharesState, person: Option<u32>) -> u32 {
+    let told = match (person, &state.invalidate) {
+        (Some(uid), Some(channel)) => channel.invalidate_uid(uid).await,
+        _ => false,
+    };
+    if told { 0 } else { state.cfg.group_propagation_secs }
 }
 
 /// The bucket, if `uid` owns it. Not theirs and not there are the same answer.
@@ -664,13 +680,16 @@ mod tests {
         }
     }
 
+    /// Records whom it was told about; answers as a proxy that confirmed it,
+    /// unless `unreachable`.
     #[derive(Default)]
-    struct Told(Mutex<Vec<u32>>);
+    struct Told(Mutex<Vec<u32>>, std::sync::atomic::AtomicBool);
 
     #[async_trait::async_trait]
     impl InvalidatePerson for Told {
-        async fn invalidate_uid(&self, uid: u32) {
+        async fn invalidate_uid(&self, uid: u32) -> bool {
             self.0.lock().unwrap().push(uid);
+            !self.1.load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 
@@ -754,8 +773,8 @@ mod tests {
 
     fn service() -> Service {
         service_with(SharingConfig {
-            max_shares_per_bucket: 100,
-            deny_groups:           vec!["users".into()],
+            deny_groups: vec!["users".into()],
+            ..SharingConfig::default()
         })
     }
 
@@ -847,7 +866,9 @@ mod tests {
         let service = service();
         let (status, body) = share_as(&service, "b-mine", "user:Bob", None, PASSWORD).await;
         assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&body));
-        let shared: ShareEntry = serde_json::from_slice(&body).unwrap();
+        let result: ShareResult = serde_json::from_slice(&body).unwrap();
+        assert_eq!(result.visible_within_secs, 0, "the proxy confirmed it: in effect now");
+        let shared = result.share;
         // Named as the system spells them, whatever was typed.
         assert_eq!(shared.to, Recipient::User("bob".into()));
         assert_eq!(shared.access, AccessLevel::ReadOnly);
@@ -868,6 +889,22 @@ mod tests {
             listed.shares.iter().map(|s| s.to.to_string()).collect::<Vec<_>>(),
             ["user:bob"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_proxy_that_did_not_confirm_is_not_claimed_to_have_the_change() {
+        let service = service_with(SharingConfig {
+            max_shares_per_bucket:  100,
+            deny_groups:            vec![],
+            group_propagation_secs: 45,
+        });
+        service.told.1.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (status, body) = share_as(&service, "b-mine", "user:bob", None, PASSWORD).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let result: ShareResult = serde_json::from_slice(&body).unwrap();
+        // Tried, not confirmed: the configured bound, not "at once".
+        assert_eq!(service.told.seen(), [BOB]);
+        assert_eq!(result.visible_within_secs, 45);
     }
 
     #[tokio::test]
@@ -909,6 +946,8 @@ mod tests {
         let service = service();
         let (status, body) = share_as(&service, "b-mine", "group:physics", None, PASSWORD).await;
         assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&body));
+        let result: ShareResult = serde_json::from_slice(&body).unwrap();
+        assert_eq!(result.visible_within_secs, 120, "a group waits for the proxy's cache");
         let stored = service
             .buckets
             .grant("b-mine", &Principal::GroupName { name: "physics".into() })
@@ -1019,7 +1058,7 @@ mod tests {
     async fn a_bucket_at_its_limit_takes_no_new_recipient_but_a_changed_one() {
         // The owner's grant plus one.
         let service =
-            service_with(SharingConfig { max_shares_per_bucket: 2, deny_groups: vec![] });
+            service_with(SharingConfig { max_shares_per_bucket: 2, ..SharingConfig::default() });
         assert_eq!(
             share_as(&service, "b-mine", "user:bob", None, PASSWORD).await.0,
             StatusCode::CREATED
@@ -1059,11 +1098,14 @@ mod tests {
         let (status, body) = answer(&service, revoke("user:bob")).await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         let revoked: RevokedShare = serde_json::from_slice(&body).unwrap();
-        assert_eq!(revoked.to, Recipient::User("bob".into()));
+        assert_eq!((revoked.to, revoked.visible_within_secs), (Recipient::User("bob".into()), 0));
         assert_eq!(service.told.seen(), [BOB], "a withdrawal ends at once");
 
-        for to in ["uid:9999", "group:physics"] {
-            assert_eq!(answer(&service, revoke(to)).await.0, StatusCode::OK, "{to}");
+        for (to, within) in [("uid:9999", 0), ("group:physics", 120)] {
+            let (status, body) = answer(&service, revoke(to)).await;
+            assert_eq!(status, StatusCode::OK, "{to}");
+            let revoked: RevokedShare = serde_json::from_slice(&body).unwrap();
+            assert_eq!(revoked.visible_within_secs, within, "{to}");
         }
         assert_eq!(
             service.buckets.doc("b-mine").acl.len(),

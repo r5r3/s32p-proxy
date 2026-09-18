@@ -178,11 +178,28 @@ pub struct SharingConfig {
     /// everybody-group this service always knows about. Compared
     /// case-insensitively, since an NSS backend may be.
     pub deny_groups: Vec<String>,
+
+    /// How long a change the proxy is not told about takes to reach it: what a
+    /// group share or withdrawal answers with, and a person's when the proxy
+    /// could not be told (companion §6.3). Set it to the proxy's
+    /// `auth.cache.buckets_ttl_secs` plus `workers.lifecycle.
+    /// reconcile_interval_secs` and `reconcile_grace_secs` — this service cannot
+    /// read the proxy's config. The default is the proxy's defaults, 30 + 60 +
+    /// 30.
+    pub group_propagation_secs: u32,
 }
+
+/// The ceiling on `sharing.group_propagation_secs`: a day. A cache held longer
+/// than that is not one a person should be told to wait out.
+const MAX_PROPAGATION_SECS: u32 = 86_400;
 
 impl Default for SharingConfig {
     fn default() -> Self {
-        Self { max_shares_per_bucket: 100, deny_groups: Vec::new() }
+        Self {
+            max_shares_per_bucket:  100,
+            deny_groups:            Vec::new(),
+            group_propagation_secs: 120,
+        }
     }
 }
 
@@ -199,6 +216,9 @@ impl SharingConfig {
     fn check(&self) -> Result<()> {
         if !(1..=MAX_SHARES_PER_BUCKET).contains(&self.max_shares_per_bucket) {
             bail!("sharing.max_shares_per_bucket must be between 1 and {MAX_SHARES_PER_BUCKET}");
+        }
+        if self.group_propagation_secs > MAX_PROPAGATION_SECS {
+            bail!("sharing.group_propagation_secs must be at most {MAX_PROPAGATION_SECS}");
         }
         for group in &self.deny_groups {
             // A name no grant could carry would deny nothing, silently.
@@ -907,6 +927,7 @@ openbao:
         .expect("parse");
         let sharing = &cfg.sharing;
         assert_eq!(sharing.max_shares_per_bucket, 20);
+        assert_eq!(sharing.group_propagation_secs, 120, "the proxy's defaults, 30 + 60 + 30");
         assert!(sharing.denies_group("users", None));
         // An NSS backend may compare case-insensitively; refusing more is the
         // safe side of that difference.
@@ -924,6 +945,7 @@ openbao:
             ("sharing:\n  max_shares_per_bucket: 10001\n", "max_shares_per_bucket"),
             // Not a group name any grant could carry, so it would deny nothing.
             ("sharing:\n  deny_groups: [\"all users\"]\n", "deny_groups"),
+            ("sharing:\n  group_propagation_secs: 86401\n", "group_propagation_secs"),
         ] {
             let err = AdmindConfig::from_yaml_str(&format!("{MINIMAL}{extra}"))
                 .expect_err(&format!("must refuse {extra:?}"));

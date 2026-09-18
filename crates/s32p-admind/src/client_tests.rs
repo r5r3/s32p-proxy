@@ -379,7 +379,10 @@ async fn the_client_shares_checks_lists_and_withdraws_through_the_service() {
         share_as: None,
         password: PASSWORD.into(),
     };
-    let shared = client.share(&token, "mine", &request).await.expect("POST …/shares");
+    let result = client.share(&token, "mine", &request).await.expect("POST …/shares");
+    // No proxy channel here: a group waits for the proxy's cache either way.
+    assert_eq!(result.visible_within_secs, 120);
+    let shared = result.share;
     assert_eq!((shared.to.clone(), shared.share_as.clone()), (to.clone(), Some(checked.name)));
 
     let listed = client.shares(&token, "mine").await.expect("GET …/shares");

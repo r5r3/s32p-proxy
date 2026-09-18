@@ -71,5 +71,5 @@ pub use error::{ApiError, ErrorCode};
 pub use s32p_directory::{AccessLevel, BrowseGrant, NameSource, Principal};
 pub use shares::{
     NotARecipient, Recipient, RevokedShare, ShareCheckQuery, ShareCheckResponse, ShareEntry,
-    ShareRequest, SharesResponse,
+    ShareRequest, ShareResult, SharesResponse,
 };

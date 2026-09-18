@@ -49,32 +49,46 @@ pub fn groups_for_user(username: &str, primary_gid: u32) -> Result<Vec<String>> 
     Ok(names)
 }
 
+/// The first buffer a group lookup is made with. A group's member list is
+/// returned in the same buffer as its name, so a site-wide group needs far
+/// more: on a real host, a 1 600-member group takes 20 KiB.
+const GROUP_BUFFER: usize = 4096;
+
+/// The largest buffer a group lookup grows to before it gives up.
+const GROUP_BUFFER_MAX: usize = 1 << 24;
+
+/// The name of the group `gid`, or `None` if NSS knows no such group.
+///
+/// **Retries with a larger buffer on `ERANGE`.** It used to treat every error
+/// as "no such group" with a 4 KiB buffer, so a group with a long member list
+/// — the site-wide groups most of all — vanished from every user's group set:
+/// no grant to it applied, and a `required_group` of that size refused every
+/// member at login. Any other error is an error now, not a missing group: a
+/// group that silently drops out of an ACL evaluation is not an answer.
 fn group_name_from_gid(gid: gid_t) -> Result<Option<String>> {
-    // Use getgrgid_r
-    unsafe {
-        let mut grp: libc::group = std::mem::zeroed();
+    group_name_from_gid_from(gid, GROUP_BUFFER)
+}
+
+fn group_name_from_gid_from(gid: gid_t, first: usize) -> Result<Option<String>> {
+    let mut size = first;
+    loop {
+        let mut buf = vec![0u8; size];
+        let mut grp: libc::group = unsafe { std::mem::zeroed() };
         let mut result: *mut libc::group = ptr::null_mut();
-
-        // buffer for strings
-        let mut buf = vec![0u8; 4096];
-        let rc = libc::getgrgid_r(
-            gid,
-            &mut grp,
-            buf.as_mut_ptr() as *mut c_char,
-            buf.len(),
-            &mut result,
-        );
-
-        if rc != 0 {
-            // If buffer too small, you could retry with larger buffer; 4k is usually enough.
-            return Ok(None);
+        let rc = unsafe {
+            libc::getgrgid_r(gid, &mut grp, buf.as_mut_ptr() as *mut c_char, buf.len(), &mut result)
+        };
+        match rc {
+            0 if result.is_null() || grp.gr_name.is_null() => return Ok(None),
+            0 => {
+                let name = unsafe { CStr::from_ptr(grp.gr_name) };
+                return Ok(Some(name.to_string_lossy().to_string()));
+            }
+            libc::ERANGE if size < GROUP_BUFFER_MAX => size *= 4,
+            // "Not found" as some NSS modules report it.
+            libc::ENOENT | libc::ESRCH | libc::EBADF | libc::EPERM => return Ok(None),
+            _ => return Err(anyhow!("getgrgid_r({gid}) failed: errno {rc}")),
         }
-        if result.is_null() || grp.gr_name.is_null() {
-            return Ok(None);
-        }
-
-        let cstr = CStr::from_ptr(grp.gr_name);
-        Ok(Some(cstr.to_string_lossy().to_string()))
     }
 }
 
@@ -83,7 +97,7 @@ fn group_name_from_gid(gid: gid_t) -> Result<Option<String>> {
 /// list is in the same buffer as its name.
 pub fn group_exists(name: &str) -> Result<bool> {
     let c_name = CString::new(name).context("group name contains NUL")?;
-    let mut size = 4096usize;
+    let mut size = GROUP_BUFFER;
     loop {
         let mut buf = vec![0u8; size];
         let mut grp: libc::group = unsafe { std::mem::zeroed() };
@@ -99,7 +113,7 @@ pub fn group_exists(name: &str) -> Result<bool> {
         };
         match rc {
             0 => return Ok(!result.is_null()),
-            libc::ERANGE if size < 1 << 24 => size *= 4,
+            libc::ERANGE if size < GROUP_BUFFER_MAX => size *= 4,
             // "Not found" as some NSS modules report it.
             libc::ENOENT | libc::ESRCH | libc::EBADF | libc::EPERM => return Ok(false),
             _ => return Err(anyhow!("getgrnam_r({name}) failed: errno {rc}")),
@@ -117,5 +131,44 @@ mod tests {
         let root = group_name_from_gid(0).unwrap().expect("gid 0 has a name");
         assert!(group_exists(&root).unwrap());
         assert!(!group_exists("s32p-no-such-group-7f3a").unwrap());
+    }
+
+    #[test]
+    fn a_group_too_big_for_the_first_buffer_is_still_named() {
+        // Sixteen bytes holds no group entry at all, so this is the `ERANGE`
+        // path a site-wide group takes with the real first buffer. It used to
+        // answer "no such group".
+        let root = group_name_from_gid(0).unwrap().expect("gid 0 has a name");
+        assert_eq!(group_name_from_gid_from(0, 16).unwrap(), Some(root));
+    }
+
+    #[test]
+    fn every_group_of_the_running_user_is_named() {
+        // What the resolver asks, against glibc's own `getgrgid`, which sizes
+        // its buffer itself: on a host with a large group this is the lookup
+        // that dropped it.
+        let uid = unsafe { libc::getuid() };
+        let account = crate::directory::posix_users::account_for_uid(uid).unwrap().unwrap();
+        let named = groups_for_user(&account.username, account.gid).unwrap();
+
+        let mut gids: Vec<gid_t> = vec![0; 4096];
+        let mut n = gids.len() as i32;
+        let c_user = CString::new(account.username).unwrap();
+        let rc =
+            unsafe { libc::getgrouplist(c_user.as_ptr(), account.gid, gids.as_mut_ptr(), &mut n) };
+        assert!(rc >= 0, "more than 4096 groups");
+        gids.truncate(n as usize);
+        let mut expected: Vec<String> = gids
+            .iter()
+            .filter_map(|gid| {
+                let grp = unsafe { libc::getgrgid(*gid) };
+                (!grp.is_null()).then(|| {
+                    unsafe { CStr::from_ptr((*grp).gr_name) }.to_string_lossy().to_string()
+                })
+            })
+            .collect();
+        expected.sort();
+        expected.dedup();
+        assert_eq!(named, expected);
     }
 }

@@ -27,7 +27,7 @@ use crate::{
     },
     paths,
     shares::{
-        Recipient, RevokedShare, ShareCheckQuery, ShareCheckResponse, ShareEntry, ShareRequest,
+        Recipient, RevokedShare, ShareCheckQuery, ShareCheckResponse, ShareRequest, ShareResult,
         SharesResponse,
     },
 };
@@ -221,7 +221,7 @@ impl Client {
         token: &Credentials,
         bucket_id: &str,
         share: &ShareRequest,
-    ) -> Result<ShareEntry, ClientError> {
+    ) -> Result<ShareResult, ClientError> {
         let path = paths::bucket_shares(bucket_id);
         let request = self.with_password(token, Method::POST, &path, share)?;
         let (status, body) = self.send(request).await?;
