@@ -25,7 +25,6 @@ import subprocess
 import botocore.auth
 import botocore.awsrequest
 import botocore.credentials
-import pytest
 
 
 def _sigv4_headers(endpoint, method: str, url: str) -> dict[str, str]:
