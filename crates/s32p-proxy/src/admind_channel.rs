@@ -11,6 +11,8 @@
 //! - *Invalidation.* After `admind` has written a key, the proxy drops what it
 //!   holds for it — the cached documents, and a worker still running with the
 //!   old credential — instead of serving it until the cache's TTL runs out.
+//!   After a share to a person, the same by uid: what each of their keys was
+//!   resolved to see, and every worker running as them.
 //! - *Usage.* `admind` polls what the proxy counted per key ([`crate::usage`])
 //!   and writes it as `last_used_at`.
 //!
@@ -42,7 +44,10 @@ use pingora::{server::ShutdownWatch, services::background::BackgroundService};
 use s32p_directory::Directory;
 use s32p_support::{
     browse_ctl::{CtlError, ErrorCode},
-    channel::{self, InvalidateRequest, InvalidateResponse, UidListRequest, UidStatRequest},
+    channel::{
+        self, InvalidateRequest, InvalidateResponse, InvalidateTarget, UidListRequest,
+        UidStatRequest,
+    },
 };
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::net::UnixListener;
@@ -249,22 +254,40 @@ async fn handle(req: Request<Incoming>, channel: &Channel) -> Response<Full<Byte
     browse_call(channel, &endpoint, req).await
 }
 
-/// Drop what the proxy holds for one key: its cached documents, and any worker
-/// still running with the credential `admind` has just changed.
+/// Drop what the proxy holds for one key — its cached documents, and any worker
+/// still running with the credential `admind` has just changed — or for one
+/// person, whose grants a share has just changed: what each of their keys was
+/// resolved to see, and every worker running as them.
 async fn invalidate(channel: &Channel, request: InvalidateRequest) -> Response<Full<Bytes>> {
-    let access_key = request.access_key;
-    if access_key.is_empty() {
-        return refused(CtlError::new(ErrorCode::BadRequest, "access_key must not be empty"));
-    }
+    let target = match request.target() {
+        Ok(target) => target,
+        Err(why) => return refused(CtlError::new(ErrorCode::BadRequest, why)),
+    };
     let started = Instant::now();
-    channel.directory.invalidate_access_key(&access_key).await;
-    let workers_retired = channel.workers.retire_access_key(&access_key).await;
-    tracing::info!(
-        access_key = %access_key,
-        workers_retired,
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "admind invalidated a key"
-    );
+    let workers_retired = match target {
+        InvalidateTarget::AccessKey(access_key) => {
+            channel.directory.invalidate_access_key(access_key).await;
+            let retired = channel.workers.retire_access_key(access_key).await;
+            tracing::info!(
+                access_key,
+                workers_retired = retired,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "admind invalidated a key"
+            );
+            retired
+        }
+        InvalidateTarget::Uid(uid) => {
+            channel.directory.invalidate_uid(uid).await;
+            let retired = channel.workers.retire_uid(uid).await;
+            tracing::info!(
+                uid,
+                workers_retired = retired,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "admind invalidated a person's grants"
+            );
+            retired
+        }
+    };
     answer(StatusCode::OK, &InvalidateResponse { workers_retired })
 }
 
@@ -370,6 +393,10 @@ mod tests {
         async fn invalidate_access_key(&self, access_key: &str) {
             self.0.lock().unwrap().push(access_key.to_string());
         }
+
+        async fn invalidate_uid(&self, uid: u32) {
+            self.0.lock().unwrap().push(format!("uid:{uid}"));
+        }
     }
 
     fn channel_for(directory: Arc<dyn Directory>) -> Channel {
@@ -400,16 +427,37 @@ mod tests {
         let directory = Arc::new(Invalidated::default());
         let channel = channel_for(directory.clone());
 
-        let request = InvalidateRequest { access_key: "AKIA1".to_string() };
+        let request = InvalidateRequest::for_access_key("AKIA1");
         let (status, answer): (_, InvalidateResponse) =
             answered(invalidate(&channel, request).await).await;
         assert_eq!((status, answer.workers_retired), (StatusCode::OK, 0));
         assert_eq!(directory.0.lock().unwrap().as_slice(), ["AKIA1"]);
 
-        let empty = InvalidateRequest { access_key: String::new() };
+        let empty = InvalidateRequest::for_access_key("");
         let (status, error): (_, CtlError) = answered(invalidate(&channel, empty).await).await;
         assert_eq!((status, error.code), (StatusCode::BAD_REQUEST, ErrorCode::BadRequest));
         assert_eq!(directory.0.lock().unwrap().len(), 1, "an empty key drops nothing");
+    }
+
+    #[tokio::test]
+    async fn invalidating_a_person_reaches_the_directory_by_uid_and_nothing_else() {
+        let directory = Arc::new(Invalidated::default());
+        let channel = channel_for(directory.clone());
+
+        let (status, answer): (_, InvalidateResponse) =
+            answered(invalidate(&channel, InvalidateRequest::for_uid(1000)).await).await;
+        assert_eq!((status, answer.workers_retired), (StatusCode::OK, 0));
+        assert_eq!(directory.0.lock().unwrap().as_slice(), ["uid:1000"]);
+
+        // Both, or neither: refused before anything is dropped.
+        for bad in [
+            InvalidateRequest { access_key: Some("AKIA1".into()), uid: Some(1000) },
+            InvalidateRequest { access_key: None, uid: None },
+        ] {
+            let (status, error): (_, CtlError) = answered(invalidate(&channel, bad).await).await;
+            assert_eq!((status, error.code), (StatusCode::BAD_REQUEST, ErrorCode::BadRequest));
+        }
+        assert_eq!(directory.0.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

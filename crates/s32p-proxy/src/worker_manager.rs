@@ -122,6 +122,9 @@ impl fmt::Display for WorkerEndpoint {
 pub struct WorkerHandle {
     pub key:           WorkerKey,
     pub username:      String,
+    /// The uid it runs as, from the key's document: what a share to that
+    /// person retires it by (`retire_uid`).
+    pub uid:           u32,
     pub endpoint:      WorkerEndpoint,
     pub posix_root:    PathBuf,
     /// Random per-spawn secret. Echoed back by the proxy's
@@ -513,6 +516,21 @@ impl WorkerManager {
         retired
     }
 
+    /// Retire every worker running as `uid`, whatever its key or profile: a
+    /// share to that person was made or withdrawn, and each holds the bucket
+    /// set it was spawned with. Returns how many; they drain as above.
+    pub async fn retire_uid(self: &Arc<Self>, uid: u32) -> usize {
+        let grace = self.cfg.lifecycle.reconcile_grace_secs;
+        let mut retired = 0;
+        for (key, handle) in self.slots.all_running().await {
+            if handle.uid == uid {
+                self.retire_worker(&key, handle, grace).await;
+                retired += 1;
+            }
+        }
+        retired
+    }
+
     /// Returns Some(handle) if the worker is running and alive; otherwise None.
     ///
     /// Only a `Running` slot is inspected: a start in progress is left to
@@ -830,6 +848,7 @@ impl WorkerManager {
         let handle = Arc::new(WorkerHandle {
             key: WorkerKey::new(user.access_key.as_str(), profile_name),
             username: user.username.clone(),
+            uid: user.uid,
             endpoint: endpoint.clone(),
             posix_root: staged_root.clone(),
             worker_token,

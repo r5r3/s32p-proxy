@@ -271,6 +271,44 @@ impl<D: Directory + ?Sized> Directory for CachingDirectory<D> {
         );
         self.inner.invalidate_access_key(access_key).await;
     }
+
+    /// Drop the resolved buckets of every key this cache knows to be `uid`'s,
+    /// and the uid's browse roots. The user documents stay: a share changes
+    /// what a key sees, not the key.
+    ///
+    /// The keys are found from the user entries, which is where this cache
+    /// learns a key's uid — the proxy reads a key's document before its
+    /// buckets, so every key with buckets here has one. Expired entries count
+    /// too: they stay in the map until the cap prunes them. What that misses —
+    /// a key whose user entry the cap evicted while its buckets stayed — keeps
+    /// its answer until `buckets_ttl`, as it did before this call existed.
+    async fn invalidate_uid(&self, uid: u32) {
+        let keys: Vec<String> = self
+            .users
+            .read()
+            .await
+            .iter()
+            .filter(|(_, e)| e.value.as_ref().is_some_and(|doc| doc.uid == uid))
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut buckets = 0;
+        {
+            let mut map = self.buckets.write().await;
+            for key in &keys {
+                buckets += usize::from(map.remove(key).is_some());
+            }
+        }
+        let browse_roots = self.browse_roots.write().await.remove(&uid.to_string()).is_some();
+        tracing::debug!(
+            target: "s32p_directory::cache",
+            uid,
+            keys = keys.len(),
+            buckets,
+            browse_roots,
+            "invalidated a person on request",
+        );
+        self.inner.invalidate_uid(uid).await;
+    }
 }
 
 #[async_trait]
@@ -598,6 +636,57 @@ mod tests {
             (mock.user_calls.load(Ordering::SeqCst), mock.buckets_calls.load(Ordering::SeqCst)),
             (3, 2)
         );
+    }
+
+    #[tokio::test]
+    async fn invalidating_a_uid_drops_what_its_keys_see_and_nothing_else() {
+        let bob = UserDoc { uid: 2000, ..sample_user("k-bob") };
+        let photos = || vec![sample_bucket("photos", AccessLevel::ReadWrite)];
+        let mock = Arc::new(
+            MockDirectory::new()
+                .with_user("k1", sample_user("k1"))
+                .with_user("k2", sample_user("k2"))
+                .with_user("k-bob", bob)
+                .with_buckets("k1", photos())
+                .with_buckets("k2", photos())
+                .with_buckets("k-bob", photos())
+                .with_browse_roots(1000, Some(vec![sample_root("scratch")]))
+                .with_browse_roots(2000, Some(vec![sample_root("scratch")])),
+        );
+        let cache = CachingDirectory::new(
+            mock.clone(),
+            CacheConfig {
+                user_ttl:     Duration::from_secs(60),
+                buckets_ttl:  Duration::from_secs(60),
+                negative_ttl: Duration::from_secs(60),
+                max_entries:  4096,
+            },
+        );
+        let read_all = || async {
+            for key in ["k1", "k2", "k-bob"] {
+                cache.user_by_access_key(key).await.unwrap();
+                cache.buckets_for_access_key(key).await.unwrap();
+            }
+            for uid in [1000, 2000] {
+                cache.browse_roots_for_uid(uid).await.unwrap();
+            }
+        };
+        let calls = || {
+            (
+                mock.user_calls.load(Ordering::SeqCst),
+                mock.buckets_calls.load(Ordering::SeqCst),
+                mock.browse_calls.load(Ordering::SeqCst),
+            )
+        };
+
+        read_all().await;
+        assert_eq!(calls(), (3, 3, 2));
+
+        // A share to uid 1000 changed: both of its keys resolve again, and its
+        // browse roots; its key documents do not, and nothing of bob's does.
+        cache.invalidate_uid(1000).await;
+        read_all().await;
+        assert_eq!(calls(), (3, 5, 3));
     }
 
     #[tokio::test]

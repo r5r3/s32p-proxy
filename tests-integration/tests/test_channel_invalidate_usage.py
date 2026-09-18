@@ -289,8 +289,11 @@ def test_a_malformed_or_unknown_channel_call_is_refused(harness):
     h, _ = harness
     status, error = _invalidate(h.channel_socket, "")
     assert (status, error["code"]) == (400, "bad_request"), error
-    status, error = _call(h.channel_socket, "/v1/invalidate", {"uid": 7})
-    assert (status, error["code"]) == (400, "bad_request"), error
+    # A key or a person, never both (`{"uid": …}` alone is the person form, 5.2),
+    # and nothing the channel does not know.
+    for request in [{"access_key": "K", "uid": 7}, {"group": "physics"}]:
+        status, error = _call(h.channel_socket, "/v1/invalidate", request)
+        assert (status, error["code"]) == (400, "bad_request"), (request, error)
     status, error = _call(h.channel_socket, "/v1/nope", {})
     assert (status, error["code"]) == (404, "not_found"), error
     # Browsing is not configured on this proxy.

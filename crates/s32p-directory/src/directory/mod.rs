@@ -48,6 +48,12 @@ pub trait Directory: Send + Sync {
     /// out a TTL. A backend holds nothing, so this does nothing by default;
     /// `CachingDirectory` overrides it.
     async fn invalidate_access_key(&self, _access_key: &str) {}
+
+    /// Forget what is held for every key of `uid` that decides what it sees —
+    /// its resolved buckets and its browse roots — after a share to that person
+    /// was made or withdrawn. The keys themselves are not touched: a share
+    /// changes no credential. Nothing by default, as above.
+    async fn invalidate_uid(&self, _uid: u32) {}
 }
 
 /// A **person's** view: every bucket a uid can see, whichever of their

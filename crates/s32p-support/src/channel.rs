@@ -158,11 +158,48 @@ pub struct UidStatResponse {
     pub stat:      StatResponse,
 }
 
-/// The key `admind` has just written, or deleted.
+/// What `admind` has just changed: one key it wrote or deleted, or the grants
+/// of one person — a share made to them or withdrawn from them, which changes
+/// what every key of theirs sees. Exactly one of the two.
+///
+/// Two optional fields rather than an enum, so that the form every earlier
+/// `admind` sends, `{"access_key": …}`, is still this type's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InvalidateRequest {
-    pub access_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid:        Option<u32>,
+}
+
+/// What an [`InvalidateRequest`] names, once it is known to name one thing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidateTarget<'a> {
+    AccessKey(&'a str),
+    Uid(u32),
+}
+
+impl InvalidateRequest {
+    pub fn for_access_key(access_key: &str) -> Self {
+        Self { access_key: Some(access_key.to_string()), uid: None }
+    }
+
+    pub fn for_uid(uid: u32) -> Self {
+        Self { access_key: None, uid: Some(uid) }
+    }
+
+    /// The one thing this names, or why it names none. An empty key names
+    /// nothing: invalidating it would do nothing, and silently.
+    pub fn target(&self) -> Result<InvalidateTarget<'_>, &'static str> {
+        match (self.access_key.as_deref(), self.uid) {
+            (Some(""), None) => Err("access_key must not be empty"),
+            (Some(key), None) => Ok(InvalidateTarget::AccessKey(key)),
+            (None, Some(uid)) => Ok(InvalidateTarget::Uid(uid)),
+            (Some(_), Some(_)) => Err("name an access_key or a uid, not both"),
+            (None, None) => Err("name an access_key or a uid"),
+        }
+    }
 }
 
 /// What the call cost: the cached documents are gone either way, and a worker
@@ -278,9 +315,24 @@ mod tests {
 
     #[test]
     fn invalidation_names_one_key_and_usage_reports_what_was_counted() {
+        // The form every earlier `admind` sends is still understood, and is
+        // still what a key's invalidation is written as.
         let r: InvalidateRequest = serde_json::from_str(r#"{"access_key":"AKIA1"}"#).unwrap();
-        assert_eq!(r.access_key, "AKIA1");
-        assert!(serde_json::from_str::<InvalidateRequest>(r#"{"uid":7}"#).is_err());
+        assert_eq!(r.target(), Ok(InvalidateTarget::AccessKey("AKIA1")));
+        assert_eq!(
+            serde_json::to_string(&InvalidateRequest::for_access_key("AKIA1")).unwrap(),
+            r#"{"access_key":"AKIA1"}"#
+        );
+
+        let r: InvalidateRequest = serde_json::from_str(r#"{"uid":7}"#).unwrap();
+        assert_eq!(r.target(), Ok(InvalidateTarget::Uid(7)));
+        assert_eq!(serde_json::to_string(&InvalidateRequest::for_uid(7)).unwrap(), r#"{"uid":7}"#);
+
+        for nothing in [r#"{}"#, r#"{"access_key":"AKIA1","uid":7}"#, r#"{"access_key":""}"#] {
+            let r: InvalidateRequest = serde_json::from_str(nothing).unwrap();
+            assert!(r.target().is_err(), "{nothing}");
+        }
+        assert!(serde_json::from_str::<InvalidateRequest>(r#"{"group":"physics"}"#).is_err());
 
         let report = UsageReport {
             keys:    vec![KeyUsage {

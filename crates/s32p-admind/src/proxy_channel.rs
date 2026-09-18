@@ -82,6 +82,17 @@ pub trait Invalidate: Send + Sync {
     async fn invalidate(&self, access_key: &str);
 }
 
+/// Told about a person whose grants a share has just changed, so the proxy
+/// drops what each of their keys was resolved to see and retires the workers
+/// holding the old bucket set — a withdrawn share ends at once rather than at
+/// the end of the cache's TTL. A trait so the share routes can be tested
+/// without a proxy.
+#[async_trait]
+#[expect(dead_code, reason = "the share routes arrive in phase 5.3")]
+pub trait InvalidatePerson: Send + Sync {
+    async fn invalidate_uid(&self, uid: u32);
+}
+
 /// Why a browse call carries no listing.
 #[derive(Debug)]
 pub enum BrowseFailure {
@@ -248,8 +259,28 @@ impl Stat for ProxyChannel {
 #[async_trait]
 impl Invalidate for ProxyChannel {
     async fn invalidate(&self, access_key: &str) {
-        let request = InvalidateRequest { access_key: access_key.to_string() };
-        let body = match serde_json::to_vec(&request) {
+        self.send_invalidation(
+            &InvalidateRequest::for_access_key(access_key),
+            "a credential change",
+        )
+        .await;
+    }
+}
+
+#[async_trait]
+impl InvalidatePerson for ProxyChannel {
+    async fn invalidate_uid(&self, uid: u32) {
+        self.send_invalidation(&InvalidateRequest::for_uid(uid), "a change to a person's grants")
+            .await;
+    }
+}
+
+impl ProxyChannel {
+    /// Best effort, by design: the write has happened, and a proxy that cannot
+    /// be told notices when its cache expires. So a failure is logged, never
+    /// returned to the caller whose change it was.
+    async fn send_invalidation(&self, request: &InvalidateRequest, what: &str) {
+        let body = match serde_json::to_vec(request) {
             Ok(body) => body,
             Err(e) => {
                 tracing::error!(error = %e, "the invalidation request is not serializable");
@@ -258,16 +289,18 @@ impl Invalidate for ProxyChannel {
         };
         match self.post::<InvalidateResponse>(channel::CHANNEL_INVALIDATE_PATH, body).await {
             Ok(answer) => tracing::debug!(
-                access_key,
+                access_key = request.access_key.as_deref(),
+                uid = request.uid,
                 workers_retired = answer.workers_retired,
-                "the proxy forgot the key"
+                "the proxy was told about {what}"
             ),
             Err(e) => tracing::warn!(
-                access_key,
+                access_key = request.access_key.as_deref(),
+                uid = request.uid,
                 socket = %self.socket.display(),
                 error = %format!("{e:#}"),
-                "the proxy could not be told about a credential change; it will notice when its \
-                 cache expires"
+                "the proxy could not be told about {what}; it will notice when its cache \
+                 expires"
             ),
         }
     }
