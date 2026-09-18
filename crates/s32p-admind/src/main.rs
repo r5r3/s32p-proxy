@@ -5,6 +5,7 @@
 //! on its own TLS socket (§8.1); it has no plaintext listener and no option to
 //! ask for one.
 
+mod aliases;
 mod api;
 mod audit;
 mod auth;
@@ -171,6 +172,7 @@ fn main() -> Result<()> {
             let sweep_keys: Arc<dyn keys::KeyStore> = key_store.clone();
             // The same client again, as the writer of buckets (companion §7.2).
             let bucket_store: Arc<dyn buckets::BucketStore> = key_store.clone();
+            let alias_store: Arc<dyn buckets::AliasStore> = key_store.clone();
             let credentials = credentials::CredentialState::new(
                 key_store,
                 directory.clone(),
@@ -224,6 +226,7 @@ fn main() -> Result<()> {
             let shares = login.clone().map(|login| {
                 let state = shares::SharesState::new(
                     bucket_store.clone(),
+                    alias_store.clone(),
                     directory.clone(),
                     Some(login),
                     cfg.sharing.clone(),

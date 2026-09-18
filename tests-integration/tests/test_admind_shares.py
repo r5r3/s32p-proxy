@@ -191,7 +191,14 @@ def world(openbao_server, tmp_path_factory, tls_material, io_uring_required):
                         "password": PASSWORD,
                         "uid": OWNER_UID,
                         "groups": [LOGIN_GROUP],
-                    }
+                    },
+                    # The recipient logs in too, to name what is shared with them.
+                    {
+                        "username": ME.pw_name,
+                        "password": PASSWORD,
+                        "uid": ME.pw_uid,
+                        "groups": [LOGIN_GROUP],
+                    },
                 ]
             }
         )
@@ -372,3 +379,62 @@ def test_unregistering_a_shared_bucket_ends_the_recipients_access_at_once(world)
     r = _send(world, "DELETE", f"/v1/buckets/{GOING_ID}", {"password": PASSWORD})
     assert r.status_code == 204, r.text
     assert GOING not in _recipient_sees(world), "a ten-minute cache, and gone at once"
+
+
+def test_the_recipient_names_a_shared_bucket_their_own_way_at_once(world):
+    """Phase 5.4: `PUT /v1/aliases/{id}` with the recipient's own portal token,
+    through the check-and-set alias document in OpenBao; their key lists the
+    bucket under the alias at once, and under the offered name again once it is
+    removed."""
+    admind, cert, _, _ = world
+    me = f"user:{ME.pw_name}"
+    r = _send(
+        world,
+        "POST",
+        f"/v1/buckets/{BUCKET_ID}/shares",
+        {"to": me, "access": "read_only", "password": PASSWORD},
+    )
+    assert r.status_code == 201, r.text
+    assert BUCKET in _recipient_sees(world)
+
+    r = requests.post(
+        f"{admind.base_url}/v1/auth/login",
+        json={"username": ME.pw_name, "password": PASSWORD},
+        verify=str(cert),
+        timeout=30,
+    )
+    assert r.status_code == 200, r.text
+    recipient = (r.json()["access_key"], r.json()["secret_key"])
+
+    def as_recipient(method: str, body: dict | None = None) -> requests.Response:
+        raw = b"" if body is None else json.dumps(body).encode()
+        return send_signed(
+            admind,
+            cert,
+            method,
+            f"/v1/aliases/{BUCKET_ID}",
+            access_key=recipient[0],
+            secret_key=recipient[1],
+            body=raw,
+        )
+
+    # A name another of theirs has is refused; their own choice lands.
+    r = as_recipient("PUT", {"name": ALREADY})
+    assert (r.status_code, r.json()) == (409, {"error": "bucket_name_taken"}), r.text
+    r = as_recipient("PUT", {"name": "from-the-sharer"})
+    assert r.status_code == 200, r.text
+    assert r.json() == {
+        "bucket_id": BUCKET_ID,
+        "name": "from-the-sharer",
+        "visible_within_secs": 0,
+    }
+    seen = _recipient_sees(world)
+    assert "from-the-sharer" in seen and BUCKET not in seen, seen
+
+    r = as_recipient("DELETE")
+    assert r.status_code == 200, r.text
+    seen = _recipient_sees(world)
+    assert BUCKET in seen and "from-the-sharer" not in seen, seen
+
+    r = _send(world, "DELETE", f"/v1/buckets/{BUCKET_ID}/shares/{me}")
+    assert r.status_code == 200, r.text

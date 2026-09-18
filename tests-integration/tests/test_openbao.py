@@ -96,19 +96,23 @@ def openbao_harness(openbao_server, tmp_path_factory) -> ProxyHarness:
         role_id_file=admin_role_id,
         secret_id_file=admin_secret_id,
     )
-    directory.add_user(User(
-        access_key=OB_ACCESS_KEY,
-        secret_key=OB_SECRET_KEY,
-        username=me.pw_name,
-        uid=me.pw_uid,
-        gid=me.pw_gid,
-    ))
-    directory.add_bucket(Bucket(
-        name=OB_BUCKET,
-        data_path=session_dir / "buckets" / OB_BUCKET,
-        grants=(Grant("ak", OB_ACCESS_KEY, "read_write"),),
-        bucket_id="bkt-openbao",
-    ))
+    directory.add_user(
+        User(
+            access_key=OB_ACCESS_KEY,
+            secret_key=OB_SECRET_KEY,
+            username=me.pw_name,
+            uid=me.pw_uid,
+            gid=me.pw_gid,
+        )
+    )
+    directory.add_bucket(
+        Bucket(
+            name=OB_BUCKET,
+            data_path=session_dir / "buckets" / OB_BUCKET,
+            grants=(Grant("ak", OB_ACCESS_KEY, "read_write"),),
+            bucket_id="bkt-openbao",
+        )
+    )
 
     # The phase-1 name model, seeded before the proxy starts so no cache TTL is
     # involved. The rank *rules* are covered against the YAML backend
@@ -121,32 +125,49 @@ def openbao_harness(openbao_server, tmp_path_factory) -> ProxyHarness:
     scenarios = (
         # A uid grant and no access-key grant at all: only the uid index leads
         # here. The name falls back to the canonical one.
-        ("uid-grant", "ob-uid-grant", None,
-         (Grant("uid", str(me.pw_uid), "read_write"),)),
+        (
+            "uid-grant",
+            "ob-uid-grant",
+            None,
+            (Grant("uid", str(me.pw_uid), "read_write"),),
+        ),
         # Somebody else's bucket, shared to us under a name of their choosing.
-        ("shared", "ob-share-canonical", OB_OTHER_UID,
-         (Grant("uid", str(me.pw_uid), "read_write", share_as="ob-renamed"),)),
+        (
+            "shared",
+            "ob-share-canonical",
+            OB_OTHER_UID,
+            (Grant("uid", str(me.pw_uid), "read_write", share_as="ob-renamed"),),
+        ),
         # A bucket that is not ours, renamed by us below. Unowned rather than
         # another uid's, because the alias test writes and reads an object:
         # rank 1 applies either way (an alias outranks a share and there is no
         # rank 0 for anyone here), while an owner the directory does not have
         # would lose the bucket its Landlock rule at spawn (§7.3).
-        ("aliased", "ob-alias-canonical", None,
-         (Grant("uid", str(me.pw_uid), "read_write"),)),
+        (
+            "aliased",
+            "ob-alias-canonical",
+            None,
+            (Grant("uid", str(me.pw_uid), "read_write"),),
+        ),
         # Ours, and a rival pushing our own name at us from rank 2.
-        ("owned", "ob-owned", me.pw_uid,
-         (Grant("uid", str(me.pw_uid), "read_write"),)),
-        ("owned-rival", "ob-owned-rival", OB_OTHER_UID,
-         (Grant("uid", str(me.pw_uid), "read_only", share_as="ob-owned"),)),
+        ("owned", "ob-owned", me.pw_uid, (Grant("uid", str(me.pw_uid), "read_write"),)),
+        (
+            "owned-rival",
+            "ob-owned-rival",
+            OB_OTHER_UID,
+            (Grant("uid", str(me.pw_uid), "read_only", share_as="ob-owned"),),
+        ),
     )
     for suffix, name, owner_uid, grants in scenarios:
-        directory.add_bucket(Bucket(
-            name=name,
-            data_path=session_dir / "buckets" / f"ob-{suffix}",
-            grants=grants,
-            bucket_id=f"bkt-ob-{suffix}",
-            owner_uid=owner_uid,
-        ))
+        directory.add_bucket(
+            Bucket(
+                name=name,
+                data_path=session_dir / "buckets" / f"ob-{suffix}",
+                grants=grants,
+                bucket_id=f"bkt-ob-{suffix}",
+                owner_uid=owner_uid,
+            )
+        )
 
     # A marker in each of the two directories that compete for the name
     # `ob-owned`, so a test can say *which* bucket the name reached and not
@@ -302,10 +323,16 @@ def test_a_scoped_key_sees_only_its_scope(openbao_harness, openbao_server):
     r = requests.post(
         f"{openbao_server.address}/v1/secret/data/s32p/users/{access_key}",
         headers={"X-Vault-Token": openbao_server.root_token},
-        json={"data": {
-            "access_key": access_key, "secret_key": secret_key, "username": me.pw_name,
-            "uid": me.pw_uid, "gid": me.pw_gid, "scope": ["bkt-ob-uid-grant", "bkt-ob-owned"],
-        }},
+        json={
+            "data": {
+                "access_key": access_key,
+                "secret_key": secret_key,
+                "username": me.pw_name,
+                "uid": me.pw_uid,
+                "gid": me.pw_gid,
+                "scope": ["bkt-ob-uid-grant", "bkt-ob-owned"],
+            }
+        },
         timeout=5,
     )
     r.raise_for_status()
@@ -378,13 +405,15 @@ def claim_dir(openbao_server, tmp_path_factory, request):
 
 
 def _bucket(d, bucket_id: str, name: str, *, owner_uid=None, grants=()) -> Bucket:
-    return d.add_bucket(Bucket(
-        name=name,
-        data_path=d.test_root / "buckets" / bucket_id,
-        grants=grants or (Grant("uid", "424242", "read_only"),),
-        bucket_id=bucket_id,
-        owner_uid=owner_uid,
-    ))
+    return d.add_bucket(
+        Bucket(
+            name=name,
+            data_path=d.test_root / "buckets" / bucket_id,
+            grants=grants or (Grant("uid", "424242", "read_only"),),
+            bucket_id=bucket_id,
+            owner_uid=owner_uid,
+        )
+    )
 
 
 OWNER = 424242
@@ -648,7 +677,9 @@ def test_a_claim_left_behind_by_a_rename_is_removed(claim_dir, openbao_server):
     assert "already used by bucket c-moved" in exc.value.stderr
 
 
-def test_a_leak_and_the_claim_it_displaced_are_fixed_in_one_run(claim_dir, openbao_server):
+def test_a_leak_and_the_claim_it_displaced_are_fixed_in_one_run(
+    claim_dir, openbao_server
+):
     """Stale claims are dropped before missing ones are written, so a bucket
     whose own name a leaked claim was holding gets it back in the same run
     instead of needing a second one."""
@@ -707,7 +738,9 @@ def _kv(server, d, kind: str, rel: str) -> str:
 
 def _kv_get(server, d, rel: str) -> dict | None:
     r = requests.get(
-        _kv(server, d, "data", rel), headers={"X-Vault-Token": server.root_token}, timeout=5
+        _kv(server, d, "data", rel),
+        headers={"X-Vault-Token": server.root_token},
+        timeout=5,
     )
     if r.status_code == 404:
         return None
@@ -728,7 +761,9 @@ def _kv_put(server, d, rel: str, data: dict) -> None:
 
 def _kv_drop(server, d, rel: str) -> None:
     r = requests.delete(
-        _kv(server, d, "metadata", rel), headers={"X-Vault-Token": server.root_token}, timeout=5
+        _kv(server, d, "metadata", rel),
+        headers={"X-Vault-Token": server.root_token},
+        timeout=5,
     )
     r.raise_for_status()
 
@@ -740,9 +775,15 @@ def _key_index(server, d, uid: int) -> list[str] | None:
 
 def _key(d, access_key: str, uid: int, secret: str = "first-secret") -> User:
     # uid and gid given, so no passwd entry is needed.
-    return d.add_user(User(
-        access_key=access_key, secret_key=secret, username="keyholder", uid=uid, gid=uid
-    ))
+    return d.add_user(
+        User(
+            access_key=access_key,
+            secret_key=secret,
+            username="keyholder",
+            uid=uid,
+            gid=uid,
+        )
+    )
 
 
 def test_a_key_is_indexed_under_its_uid_until_it_is_removed(claim_dir, openbao_server):
@@ -811,7 +852,9 @@ def test_a_key_removed_and_added_at_once_is_indexed_whenever_it_exists(
 
 def _kv_version(server, d, rel: str) -> int:
     r = requests.get(
-        _kv(server, d, "metadata", rel), headers={"X-Vault-Token": server.root_token}, timeout=5
+        _kv(server, d, "metadata", rel),
+        headers={"X-Vault-Token": server.root_token},
+        timeout=5,
     )
     r.raise_for_status()
     return r.json()["data"]["current_version"]
@@ -844,7 +887,10 @@ def test_a_deleted_key_never_hands_its_versions_on(claim_dir, openbao_server):
     _key(claim_dir, "k-again", OWNER, secret="second-secret")
     stale = _kv_put_at(openbao_server, claim_dir, "users/k-again", read, read_at)
     assert stale.status_code == 400 and "check-and-set" in stale.text, stale.text
-    assert _kv_get(openbao_server, claim_dir, "users/k-again")["secret_key"] == "second-secret"
+    assert (
+        _kv_get(openbao_server, claim_dir, "users/k-again")["secret_key"]
+        == "second-secret"
+    )
 
 
 def test_a_key_deleted_outside_s32p_ctl_can_be_added_again(claim_dir, openbao_server):
@@ -859,14 +905,19 @@ def test_a_key_deleted_outside_s32p_ctl_can_be_added_again(claim_dir, openbao_se
     r.raise_for_status()
 
     _key(claim_dir, "k-soft", OWNER, secret="second-secret")
-    assert _kv_get(openbao_server, claim_dir, "users/k-soft")["secret_key"] == "second-secret"
+    assert (
+        _kv_get(openbao_server, claim_dir, "users/k-soft")["secret_key"]
+        == "second-secret"
+    )
 
 
 def test_a_key_given_another_uid_moves_to_that_uids_index(claim_dir, openbao_server):
     _key(claim_dir, "k-mover", OWNER)
     # `--force`: the test's username has no passwd entry, which `user edit`
     # otherwise refuses as a recycled account would be.
-    claim_dir._run("user", "edit", "--access-key", "k-mover", "--uid", str(OTHER_OWNER), "--force")
+    claim_dir._run(
+        "user", "edit", "--access-key", "k-mover", "--uid", str(OTHER_OWNER), "--force"
+    )
     assert _key_index(openbao_server, claim_dir, OWNER) == []
     assert _key_index(openbao_server, claim_dir, OTHER_OWNER) == ["k-mover"]
 
@@ -882,7 +933,9 @@ def test_a_key_records_when_it_was_created_and_when_its_secret_changed(
     # Backdated, so a re-add that stamped the date again could not match it by
     # landing in the same second.
     created = 1_600_000_000
-    _kv_put(openbao_server, claim_dir, "users/k-dated", {**first, "created_at": created})
+    _kv_put(
+        openbao_server, claim_dir, "users/k-dated", {**first, "created_at": created}
+    )
 
     _key(claim_dir, "k-dated", OWNER)  # the same secret again: nothing rotated
     again = _kv_get(openbao_server, claim_dir, "users/k-dated")
@@ -894,22 +947,36 @@ def test_a_key_records_when_it_was_created_and_when_its_secret_changed(
     assert rotated["rotated_at"] >= first["created_at"], rotated
 
     claim_dir._run(
-        "user", "add", "--service",
-        "--access-key", "k-service", "--secret-key", "service-secret",
-        "--username", "webui", "--uid", str(OWNER), "--gid", str(OWNER),
+        "user",
+        "add",
+        "--service",
+        "--access-key",
+        "k-service",
+        "--secret-key",
+        "service-secret",
+        "--username",
+        "webui",
+        "--uid",
+        str(OWNER),
+        "--gid",
+        str(OWNER),
     )
     assert _kv_get(openbao_server, claim_dir, "users/k-service")["kind"] == "service"
     assert "k-service" in _key_index(openbao_server, claim_dir, OWNER)
 
 
-def test_reindex_keys_indexes_a_directory_written_before_the_index(claim_dir, openbao_server):
+def test_reindex_keys_indexes_a_directory_written_before_the_index(
+    claim_dir, openbao_server
+):
     _key(claim_dir, "k-old", OWNER)
     _kv_drop(openbao_server, claim_dir, f"index/uid/{OWNER}")
 
     rc, out = claim_dir.reindex_keys()
     assert rc == 2, out
     assert f"missing from the key index: k-old (uid {OWNER})" in out
-    assert _key_index(openbao_server, claim_dir, OWNER) is None, "a report writes nothing"
+    assert _key_index(openbao_server, claim_dir, OWNER) is None, (
+        "a report writes nothing"
+    )
 
     rc, out = claim_dir.reindex_keys(write=True)
     assert rc == 0, out
@@ -923,14 +990,22 @@ def test_a_leaked_index_entry_is_reported_and_then_removed(claim_dir, openbao_se
     _key(claim_dir, "k-elsewhere", OTHER_OWNER)
     # What an interrupted creation leaves, and an entry naming another uid's key.
     _kv_put(
-        openbao_server, claim_dir, f"index/uid/{OWNER}",
+        openbao_server,
+        claim_dir,
+        f"index/uid/{OWNER}",
         {"access_keys": ["k-elsewhere", "k-ghost", "k-real"]},
     )
 
     rc, out = claim_dir.reindex_keys(min_age_secs=0)
     assert rc == 2, out
-    assert f"stale entry k-ghost in the key index of uid {OWNER}: no key by that name" in out
-    assert f"k-elsewhere in the key index of uid {OWNER}: the key belongs to uid {OTHER_OWNER}" in out
+    assert (
+        f"stale entry k-ghost in the key index of uid {OWNER}: no key by that name"
+        in out
+    )
+    assert (
+        f"k-elsewhere in the key index of uid {OWNER}: the key belongs to uid {OTHER_OWNER}"
+        in out
+    )
 
     rc, out = claim_dir.reindex_keys(write=True, min_age_secs=0)
     assert rc == 0, out
@@ -939,10 +1014,17 @@ def test_a_leaked_index_entry_is_reported_and_then_removed(claim_dir, openbao_se
     assert _key_index(openbao_server, claim_dir, OTHER_OWNER) == ["k-elsewhere"]
 
 
-def test_a_fresh_index_entry_is_never_mistaken_for_a_leaked_one(claim_dir, openbao_server):
+def test_a_fresh_index_entry_is_never_mistaken_for_a_leaked_one(
+    claim_dir, openbao_server
+):
     """A key being created has its entry before its document: removing that
     entry would hide the key from its owner's listing and count."""
-    _kv_put(openbao_server, claim_dir, f"index/uid/{OWNER}", {"access_keys": ["k-in-flight"]})
+    _kv_put(
+        openbao_server,
+        claim_dir,
+        f"index/uid/{OWNER}",
+        {"access_keys": ["k-in-flight"]},
+    )
 
     rc, out = claim_dir.reindex_keys(write=True)  # default grace period
     assert rc == 0, out
@@ -958,9 +1040,10 @@ def test_an_import_rebuilds_the_key_index(claim_dir, openbao_server, tmp_path):
     claim_dir.import_yaml(path, replace=True)
     assert _key_index(openbao_server, claim_dir, OWNER) == ["k-exported"]
     exported = yaml.safe_load(path.read_text())["users"]
-    assert exported[0]["created_at"] == _kv_get(
-        openbao_server, claim_dir, "users/k-exported"
-    )["created_at"], "an export carries the date, and an import keeps it"
+    assert (
+        exported[0]["created_at"]
+        == _kv_get(openbao_server, claim_dir, "users/k-exported")["created_at"]
+    ), "an export carries the date, and an import keeps it"
 
 
 def test_re_adding_a_scoped_key_keeps_its_scope(claim_dir, openbao_server):
@@ -976,16 +1059,28 @@ def test_re_adding_a_scoped_key_keeps_its_scope(claim_dir, openbao_server):
     assert again["scope"] == ["bkt-one"]
 
 
-def test_re_adding_a_service_credential_keeps_it_one_unless_told(claim_dir, openbao_server):
+def test_re_adding_a_service_credential_keeps_it_one_unless_told(
+    claim_dir, openbao_server
+):
     """Added again to replace its secret, a service credential must not become a
     person's key, which the person under its uid could then list, rotate and
     delete."""
 
     def add(*flags: str, secret: str) -> None:
         claim_dir._run(
-            "user", "add", *flags,
-            "--access-key", "k-svc", "--secret-key", secret,
-            "--username", "webui", "--uid", str(OWNER), "--gid", str(OWNER),
+            "user",
+            "add",
+            *flags,
+            "--access-key",
+            "k-svc",
+            "--secret-key",
+            secret,
+            "--username",
+            "webui",
+            "--uid",
+            str(OWNER),
+            "--gid",
+            str(OWNER),
         )
 
     add("--service", secret="one")
@@ -1016,7 +1111,9 @@ def _uid_grants(server, d, uid: int) -> list[str]:
 def _acl_uids(server, d, bucket_id: str) -> set[int]:
     doc = _kv_get(server, d, f"buckets/{bucket_id}")
     assert doc is not None, bucket_id
-    return {e["principal"]["uid"] for e in doc["acl"] if e["principal"]["type"] == "uid"}
+    return {
+        e["principal"]["uid"] for e in doc["acl"] if e["principal"]["type"] == "uid"
+    }
 
 
 RECIPIENTS = [610_000 + i for i in range(6)]
@@ -1048,7 +1145,9 @@ def test_shares_to_one_person_made_at_once_are_all_indexed(claim_dir, openbao_se
     assert _uid_grants(openbao_server, claim_dir, OTHER_OWNER) == sorted(buckets)
 
 
-def test_a_share_racing_a_removal_never_writes_the_bucket_back(claim_dir, openbao_server):
+def test_a_share_racing_a_removal_never_writes_the_bucket_back(
+    claim_dir, openbao_server
+):
     """The removal deletes the document; a share that read it before must not
     land afterwards, or an unregistered directory is exported again — with a
     fresh index entry and name claim to match. Each round starts the two at a
@@ -1074,10 +1173,15 @@ def test_a_share_racing_a_removal_never_writes_the_bucket_back(claim_dir, openba
         assert _kv_get(openbao_server, claim_dir, f"buckets/{bid}") is None, (
             f"offset {offset_ms} ms: the removed bucket was written back"
         )
-        assert _kv_get(openbao_server, claim_dir, f"index/name/{OWNER}/race-{offset_ms}") is None
+        assert (
+            _kv_get(openbao_server, claim_dir, f"index/name/{OWNER}/race-{offset_ms}")
+            is None
+        )
 
 
-def test_a_share_and_an_unshare_at_once_keep_each_others_effect(claim_dir, openbao_server):
+def test_a_share_and_an_unshare_at_once_keep_each_others_effect(
+    claim_dir, openbao_server
+):
     """Adding one grant and withdrawing another on the same bucket: each writer
     must keep what the other did. The withdrawal also takes an index entry out
     after its write, which must not take out one the share needs."""
@@ -1121,7 +1225,9 @@ def test_a_group_share_is_indexed_under_the_group_and_withdrawn_with_it(
     [entry] = [e for e in doc["acl"] if e["principal"]["type"] == "group_name"]
     assert entry["principal"]["name"] == "physics"
     assert entry["share_as"] == "physics-grp"
-    assert _kv_get(openbao_server, claim_dir, "index/group/physics") == {"bucket_ids": ["b-grp"]}
+    assert _kv_get(openbao_server, claim_dir, "index/group/physics") == {
+        "bucket_ids": ["b-grp"]
+    }
 
     claim_dir.share("b-grp", group="physics", access="read_write")
     [again] = [
@@ -1130,11 +1236,39 @@ def test_a_group_share_is_indexed_under_the_group_and_withdrawn_with_it(
         if e["principal"]["type"] == "group_name"
     ]
     assert again["access"] == "read_write"
-    assert again["created_at"] == entry["created_at"], "a re-share must keep the grant's age"
+    assert again["created_at"] == entry["created_at"], (
+        "a re-share must keep the grant's age"
+    )
 
     claim_dir.unshare("b-grp", group="physics")
-    assert _kv_get(openbao_server, claim_dir, "index/group/physics") == {"bucket_ids": []}
+    assert _kv_get(openbao_server, claim_dir, "index/group/physics") == {
+        "bucket_ids": []
+    }
     assert not any(
         e["principal"]["type"] == "group_name"
         for e in _kv_get(openbao_server, claim_dir, "buckets/b-grp")["acl"]
     )
+
+
+def test_aliases_set_at_once_by_one_person_all_land(claim_dir, openbao_server):
+    """Phase 5.4: a person's aliases are one document, written with
+    check-and-set — two tabs of the portal naming two buckets at once must not
+    lose one of the names."""
+    buckets = [f"b-alias-{i}" for i in range(6)]
+    for i, bid in enumerate(buckets):
+        _bucket(claim_dir, bid, f"alias-src-{i}", owner_uid=OWNER)
+    with ThreadPoolExecutor(max_workers=len(buckets)) as pool:
+        list(
+            pool.map(
+                lambda bid: claim_dir.alias_set(OTHER_OWNER, bid, f"mine-{bid}"),
+                buckets,
+            )
+        )
+    names = _kv_get(openbao_server, claim_dir, f"aliases/{OTHER_OWNER}")["names"]
+    assert names == {bid: f"mine-{bid}" for bid in buckets}
+
+    # The last one removed leaves an empty document, never a deleted one: a
+    # delete cannot be conditional on the version.
+    for bid in buckets:
+        claim_dir.alias_rm(OTHER_OWNER, bid)
+    assert _kv_get(openbao_server, claim_dir, f"aliases/{OTHER_OWNER}") == {"names": {}}

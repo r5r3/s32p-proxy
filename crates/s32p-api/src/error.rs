@@ -209,6 +209,10 @@ pub enum ErrorCode {
     /// The bucket carries `sharing.max_shares_per_bucket` grants already. A
     /// share to many people one by one is a group share waiting to happen.
     TooManyShares,
+    /// An alias on a bucket the caller owns. Their own name always outranks an
+    /// alias (companion §4.2), so it could never apply; they rename the bucket
+    /// instead.
+    OwnBucket,
 }
 
 impl ErrorCode {
@@ -248,6 +252,7 @@ impl ErrorCode {
         ErrorCode::ShareNameTaken,
         ErrorCode::InvalidRecipient,
         ErrorCode::TooManyShares,
+        ErrorCode::OwnBucket,
     ];
 
     /// The wire form — the same string serde produces, and the key the SPA's
@@ -285,6 +290,7 @@ impl ErrorCode {
             ErrorCode::ShareNameTaken => "share_name_taken",
             ErrorCode::InvalidRecipient => "invalid_recipient",
             ErrorCode::TooManyShares => "too_many_shares",
+            ErrorCode::OwnBucket => "own_bucket",
         }
     }
 
@@ -321,7 +327,7 @@ impl ErrorCode {
             }
             ErrorCode::InvalidKeyName | ErrorCode::InvalidScope => StatusCode::BAD_REQUEST,
             ErrorCode::ShareNameTaken | ErrorCode::TooManyShares => StatusCode::CONFLICT,
-            ErrorCode::InvalidRecipient => StatusCode::UNPROCESSABLE_ENTITY,
+            ErrorCode::InvalidRecipient | ErrorCode::OwnBucket => StatusCode::UNPROCESSABLE_ENTITY,
         }
     }
 }
@@ -459,10 +465,11 @@ mod tests {
                 | ErrorCode::TooManyRequests
                 | ErrorCode::ShareNameTaken
                 | ErrorCode::InvalidRecipient
-                | ErrorCode::TooManyShares => {}
+                | ErrorCode::TooManyShares
+                | ErrorCode::OwnBucket => {}
             }
         }
-        assert_eq!(ErrorCode::ALL.len(), 31, "a new variant belongs in ALL too");
+        assert_eq!(ErrorCode::ALL.len(), 32, "a new variant belongs in ALL too");
 
         // No duplicates, and no two variants sharing a wire form.
         let mut seen: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();

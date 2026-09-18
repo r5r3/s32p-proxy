@@ -1915,30 +1915,54 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             ));
         }
 
-        let mut doc = self.get_alias(uid).await?;
-        doc.names.insert(bid.to_string(), name.to_string());
-        self.kv_put(&self.layout.aliases(uid), &doc).await?;
+        self.modify_alias(uid, |names| {
+            let changed = names.get(bid).map(String::as_str) != Some(name);
+            names.insert(bid.to_string(), name.to_string());
+            changed
+        })
+        .await?;
         Ok(())
     }
 
-    /// Drop one user's local name for one bucket. Removing the last alias
-    /// deletes the document rather than leaving an empty one behind.
+    /// Drop one user's local name for one bucket. `false` if they had none.
     pub async fn remove_alias(&self, uid: u32, bucket_id: &str) -> Result<bool> {
         let bid = bucket_id.trim();
         if bid.is_empty() {
             return Err(anyhow!("bucket_id must not be empty"));
         }
+        self.modify_alias(uid, |names| names.remove(bid).is_some()).await
+    }
 
-        let mut doc = self.get_alias(uid).await?;
-        if doc.names.remove(bid).is_none() {
-            return Ok(false);
+    /// Change one user's alias document with check-and-set, as every bucket
+    /// write is (phase 5.0): `change` edits the names as stored and says whether
+    /// it changed anything, and a lost race reads and runs it again. Two
+    /// changes of one person's at once — two tabs of the portal — both land.
+    ///
+    /// An emptied document is written empty rather than deleted: a delete cannot
+    /// be conditional on the version, and the read path and `list_aliases` take
+    /// an empty document as no aliases.
+    async fn modify_alias<F>(&self, uid: u32, mut change: F) -> Result<bool>
+    where
+        F: FnMut(&mut BTreeMap<String, String>) -> bool + Send,
+    {
+        let path = self.layout.aliases(uid);
+        for _ in 0..INDEX_ATTEMPTS {
+            let (mut doc, version) =
+                match self.client.kv2_read_with_meta::<AliasDoc>(&self.kv_mount, &path).await? {
+                    Some((doc, meta)) => (doc, meta.version),
+                    None => (AliasDoc::default(), 0),
+                };
+            if !change(&mut doc.names) {
+                return Ok(false);
+            }
+            match self.client.kv2_write_cas(&self.kv_mount, &path, &doc, version).await? {
+                CasOutcome::Written => return Ok(true),
+                CasOutcome::Conflict => continue,
+            }
         }
-        if doc.names.is_empty() {
-            self.kv_delete_metadata(&self.layout.aliases(uid)).await?;
-        } else {
-            self.kv_put(&self.layout.aliases(uid), &doc).await?;
-        }
-        Ok(true)
+        Err(anyhow!(
+            "the aliases of uid {uid} kept changing while they were being written; try again"
+        ))
     }
 
     /// Every user's alias document, keyed by uid. Used by the YAML export so

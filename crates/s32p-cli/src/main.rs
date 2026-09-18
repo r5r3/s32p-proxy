@@ -588,6 +588,10 @@ fn explain(error: ClientError, call: Call) -> anyhow::Error {
             "that is not someone this bucket can be shared with: a person who can log in to \
              this service, or a group your site allows sharing with"
         }
+        (ErrorCode::OwnBucket, _) => {
+            "that bucket is yours, and your own name for it always wins; rename the bucket \
+             instead"
+        }
         (ErrorCode::TooManyShares, _) => {
             "that bucket is shared with as many recipients as your site allows; share it with a \
              group instead, or withdraw a share"

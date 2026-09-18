@@ -166,3 +166,27 @@ impl BucketStore for OpenBaoAdmin {
         OpenBaoAdmin::group_share_names(self, group).await
     }
 }
+
+/// Where a person's local names for shared buckets are written (companion §4.2
+/// rank 1): one document per uid. A trait so the alias routes can be tested
+/// without an OpenBao.
+#[async_trait]
+pub trait AliasStore: Send + Sync {
+    /// Name the bucket `name` for `uid`. The caller has checked that it is a
+    /// bucket they see and do not own.
+    async fn set(&self, uid: u32, bucket_id: &str, name: &str) -> Result<()>;
+
+    /// Drop it. `false` if there was none.
+    async fn remove(&self, uid: u32, bucket_id: &str) -> Result<bool>;
+}
+
+#[async_trait]
+impl AliasStore for OpenBaoAdmin {
+    async fn set(&self, uid: u32, bucket_id: &str, name: &str) -> Result<()> {
+        self.set_alias(uid, bucket_id, name).await
+    }
+
+    async fn remove(&self, uid: u32, bucket_id: &str) -> Result<bool> {
+        self.remove_alias(uid, bucket_id).await
+    }
+}

@@ -186,6 +186,27 @@ pub struct RevokedShare {
     pub visible_within_secs: u32,
 }
 
+/// `PUT /v1/aliases/{bucket_id}`: the caller's own name for a bucket shared
+/// with them (companion §4.2 rank 1). It outranks every name a share offers,
+/// and yields only to the caller's own buckets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AliasRequest {
+    pub name: String,
+}
+
+/// The answer to `PUT` and `DELETE /v1/aliases/{bucket_id}`: the bucket, the
+/// name it is now seen under by the caller — the alias, or after a `DELETE`
+/// whatever name it falls back to is resolved on the next listing, so `None` —
+/// and when their keys see it, as [`ShareResult::visible_within_secs`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AliasResult {
+    pub bucket_id:           String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name:                Option<String>,
+    pub visible_within_secs: u32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

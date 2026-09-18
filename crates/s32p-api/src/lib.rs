@@ -70,6 +70,6 @@ pub use error::{ApiError, ErrorCode};
 /// version of them than the contract's.
 pub use s32p_directory::{AccessLevel, BrowseGrant, NameSource, Principal};
 pub use shares::{
-    NotARecipient, Recipient, RevokedShare, ShareCheckQuery, ShareCheckResponse, ShareEntry,
-    ShareRequest, ShareResult, SharesResponse,
+    AliasRequest, AliasResult, NotARecipient, Recipient, RevokedShare, ShareCheckQuery,
+    ShareCheckResponse, ShareEntry, ShareRequest, ShareResult, SharesResponse,
 };

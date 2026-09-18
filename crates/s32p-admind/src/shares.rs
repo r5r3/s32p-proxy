@@ -51,7 +51,7 @@ use axum::{
     body::Bytes,
     extract::{Path as UrlPath, Query, State, rejection::QueryRejection},
     response::{IntoResponse, Response},
-    routing::{delete, get},
+    routing::{delete, get, put},
 };
 use http::StatusCode;
 use s32p_api::{
@@ -67,7 +67,7 @@ use crate::{
     audit::Event,
     auth::{self, Authenticated},
     authorize,
-    buckets::{BucketStore, ShareWrite, Unshare},
+    buckets::{AliasStore, BucketStore, ShareWrite, Unshare},
     config::SharingConfig,
     login::LoginState,
     proxy_channel::InvalidatePerson,
@@ -79,6 +79,8 @@ use crate::{
 #[derive(Clone)]
 pub struct SharesState {
     pub buckets:    Arc<dyn BucketStore>,
+    /// A person's own names for buckets shared with them (`crate::aliases`).
+    pub aliases:    Arc<dyn AliasStore>,
     /// A recipient's view, for the name check: uncached, as every read here.
     pub people:     Arc<dyn PersonDirectory>,
     /// Login's rules, which a recipient is held to, and its password check.
@@ -101,12 +103,14 @@ pub struct SharesState {
 impl SharesState {
     pub fn new(
         buckets: Arc<dyn BucketStore>,
+        aliases: Arc<dyn AliasStore>,
         people: Arc<dyn PersonDirectory>,
         login: Option<LoginState>,
         cfg: SharingConfig,
     ) -> Self {
         Self {
             buckets,
+            aliases,
             people,
             login,
             invalidate: None,
@@ -123,13 +127,19 @@ impl SharesState {
     }
 }
 
-/// The routes, for behind authentication. Method fallbacks only: the paths are
-/// this module's alone, and a router-wide one could not be merged.
+/// The routes, for behind authentication, the alias routes with them — a local
+/// name is the recipient's side of a share, and needs what a share does. Method
+/// fallbacks only: the paths are this module's alone, and a router-wide one
+/// could not be merged.
 pub fn routes(state: SharesState) -> Router {
     Router::new()
         .route(paths::BUCKET_SHARES, get(list).post(share).fallback(not_found))
         .route(paths::BUCKET_SHARES_CHECK, get(check).fallback(not_found))
         .route(paths::BUCKET_SHARE, delete(revoke).fallback(not_found))
+        .route(
+            paths::ALIAS,
+            put(crate::aliases::set).delete(crate::aliases::remove).fallback(not_found),
+        )
         .with_state(state)
 }
 
@@ -401,7 +411,7 @@ async fn revoke(
 ///
 /// An access-key grant counts as nobody here: invalidating its key would be
 /// possible, but a retired grant is not worth a path of its own.
-async fn propagation(state: &SharesState, person: Option<u32>) -> u32 {
+pub(crate) async fn propagation(state: &SharesState, person: Option<u32>) -> u32 {
     let told = match (person, &state.invalidate) {
         (Some(uid), Some(channel)) => channel.invalidate_uid(uid).await,
         _ => false,
@@ -488,7 +498,7 @@ async fn name_check(
     }
 }
 
-fn failed(event: &Event, what: &'static str, error: &anyhow::Error) -> Response {
+pub(crate) fn failed(event: &Event, what: &'static str, error: &anyhow::Error) -> Response {
     tracing::warn!(action = event.action, error = %format!("{error:#}"), "{what}");
     event.refuse(ErrorCode::Internal, what)
 }
@@ -659,7 +669,10 @@ mod tests {
         }
     }
 
-    /// Bob already has a bucket of his own called `data`, and `data-2`.
+    /// Bob already has a bucket of his own called `data`, and `data-2`. Alice
+    /// owns `runs`; sees Bob's `results` and an operator's `archive` through
+    /// shares; and has one more share, `b-hidden`, hidden because it wanted
+    /// `runs`.
     struct People;
 
     #[async_trait::async_trait]
@@ -673,13 +686,31 @@ mod tests {
                 owner_uid:   Some(uid),
                 name_source: NameSource::Owner,
             };
-            Ok(Some(Resolved {
-                views:    if uid == BOB {
-                    vec![view("b-bobs", "data"), view("b-bobs-2", "data-2")]
-                } else {
-                    vec![]
+            let shared = |id: &str, name: &str| BucketView {
+                name_source: NameSource::Grant { principal: Principal::Uid { uid } },
+                owner_uid: None,
+                ..view(id, name)
+            };
+            Ok(Some(match uid {
+                BOB => Resolved {
+                    views:    vec![view("b-bobs", "data"), view("b-bobs-2", "data-2")],
+                    shadowed: vec![],
                 },
-                shadowed: vec![],
+                ALICE => Resolved {
+                    views:    vec![
+                        view("b-mine", "runs"),
+                        shared("b-from-bob", "results"),
+                        shared("b-archive", "archive"),
+                    ],
+                    shadowed: vec![s32p_directory::Shadowed {
+                        bucket_id:   "b-hidden".into(),
+                        name:        "runs".into(),
+                        shadowed_by: "b-mine".into(),
+                        owner_uid:   Some(BOB),
+                        name_source: NameSource::Grant { principal: Principal::Uid { uid } },
+                    }],
+                },
+                _ => Resolved::default(),
             }))
         }
     }
@@ -707,7 +738,35 @@ mod tests {
         router:  Router,
         tokens:  Arc<PortalTokens>,
         buckets: Arc<Memory>,
+        aliases: Arc<Aliases>,
         told:    Arc<Told>,
+    }
+
+    /// Alias documents in memory, by uid.
+    #[derive(Default)]
+    struct Aliases(Mutex<HashMap<u32, HashMap<String, String>>>);
+
+    #[async_trait::async_trait]
+    impl AliasStore for Aliases {
+        async fn set(&self, uid: u32, bucket_id: &str, name: &str) -> anyhow::Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .entry(uid)
+                .or_default()
+                .insert(bucket_id.into(), name.into());
+            Ok(())
+        }
+
+        async fn remove(&self, uid: u32, bucket_id: &str) -> anyhow::Result<bool> {
+            Ok(self.0.lock().unwrap().entry(uid).or_default().remove(bucket_id).is_some())
+        }
+    }
+
+    impl Aliases {
+        fn of(&self, uid: u32) -> HashMap<String, String> {
+            self.0.lock().unwrap().get(&uid).cloned().unwrap_or_default()
+        }
     }
 
     fn own_bucket(id: &str, name: &str, owner: u32) -> BucketDoc {
@@ -756,9 +815,15 @@ mod tests {
             buckets.0.lock().unwrap().insert(bucket.id.clone(), bucket);
         }
         let told = Arc::new(Told::default());
-        let mut state =
-            SharesState::new(buckets.clone(), Arc::new(People), Some(login.clone()), cfg)
-                .with_invalidate(told.clone());
+        let aliases = Arc::new(Aliases::default());
+        let mut state = SharesState::new(
+            buckets.clone(),
+            aliases.clone(),
+            Arc::new(People),
+            Some(login.clone()),
+            cfg,
+        )
+        .with_invalidate(told.clone());
         state.groups = groups;
         state.uids = uids;
         state.usernames = usernames;
@@ -772,7 +837,7 @@ mod tests {
             None,
             Some(state),
         );
-        Service { router, tokens, buckets, told }
+        Service { router, tokens, buckets, aliases, told }
     }
 
     fn service() -> Service {
@@ -1172,6 +1237,94 @@ mod tests {
         let (_, body) = answer(
             &service,
             signed("GET", "/v1/buckets/b-mine/shares/check?name=x", "", &token(&service)),
+        )
+        .await;
+        assert_eq!(code(&body), ErrorCode::MalformedRequest);
+    }
+
+    // The alias routes (`crate::aliases`), over the same fixtures.
+
+    async fn alias(service: &Service, bucket: &str, name: &str) -> (StatusCode, Vec<u8>) {
+        let body = format!(r#"{{"name":"{name}"}}"#);
+        answer(service, signed("PUT", &paths::alias(bucket), &body, &token(service))).await
+    }
+
+    #[tokio::test]
+    async fn a_person_names_a_shared_bucket_their_own_way_and_takes_it_back() {
+        let service = service();
+        let (status, body) = alias(&service, "b-from-bob", "bobs-results").await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let set: s32p_api::AliasResult = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            (set.bucket_id.as_str(), set.name.as_deref(), set.visible_within_secs),
+            ("b-from-bob", Some("bobs-results"), 0)
+        );
+        assert_eq!(service.aliases.of(ALICE)["b-from-bob"], "bobs-results");
+        assert_eq!(service.told.seen(), [ALICE], "their own keys see it at once");
+
+        // The bucket a conflict hides is exactly what an alias is for (§4.3).
+        assert_eq!(alias(&service, "b-hidden", "bobs-runs").await.0, StatusCode::OK);
+
+        let remove = || signed("DELETE", &paths::alias("b-from-bob"), "", &token(&service));
+        let (status, body) = answer(&service, remove()).await;
+        assert_eq!(status, StatusCode::OK);
+        let removed: s32p_api::AliasResult = serde_json::from_slice(&body).unwrap();
+        assert_eq!(removed.name, None);
+        assert!(!service.aliases.of(ALICE).contains_key("b-from-bob"));
+        let (status, body) = answer(&service, remove()).await;
+        assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, ErrorCode::NotFound));
+    }
+
+    #[tokio::test]
+    async fn an_alias_is_only_for_a_bucket_in_view_that_is_not_ones_own() {
+        let service = service();
+        // Bob's own bucket exists, and is not in Alice's view; one that does not
+        // exist at all: one answer, so the route tells nobody which ids exist.
+        for bucket in ["b-theirs", "b-nothing"] {
+            let (status, body) = alias(&service, bucket, "mine-now").await;
+            assert_eq!(
+                (status, code(&body)),
+                (StatusCode::NOT_FOUND, ErrorCode::NotFound),
+                "{bucket}"
+            );
+        }
+        let (status, body) = alias(&service, "b-mine", "renamed").await;
+        assert_eq!((status, code(&body)), (StatusCode::UNPROCESSABLE_ENTITY, ErrorCode::OwnBucket));
+        assert!(service.aliases.of(ALICE).is_empty());
+        assert!(service.told.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_alias_may_not_take_a_name_another_of_ones_buckets_has() {
+        let service = service();
+        // `archive` is another share's name, `runs` her own bucket's: taking
+        // either would re-point it.
+        for name in ["archive", "runs"] {
+            let (status, body) = alias(&service, "b-from-bob", name).await;
+            assert_eq!(
+                (status, code(&body)),
+                (StatusCode::CONFLICT, ErrorCode::BucketNameTaken),
+                "{name}"
+            );
+        }
+        // Its own current name is no conflict with itself.
+        assert_eq!(alias(&service, "b-from-bob", "results").await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn an_alias_needs_a_portal_token_a_bucket_name_and_a_body() {
+        let service = service();
+        let (_, body) = answer(
+            &service,
+            signed("PUT", &paths::alias("b-from-bob"), r#"{"name":"x-y"}"#, &long_term()),
+        )
+        .await;
+        assert_eq!(code(&body), ErrorCode::PortalTokenRequired);
+        let (_, body) = alias(&service, "b-from-bob", "Not_A_Name").await;
+        assert_eq!(code(&body), ErrorCode::InvalidBucketName);
+        let (_, body) = answer(
+            &service,
+            signed("PUT", &paths::alias("b-from-bob"), r#"{"alias":"x"}"#, &token(&service)),
         )
         .await;
         assert_eq!(code(&body), ErrorCode::MalformedRequest);

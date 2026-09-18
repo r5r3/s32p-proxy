@@ -27,8 +27,8 @@ use crate::{
     },
     paths,
     shares::{
-        Recipient, RevokedShare, ShareCheckQuery, ShareCheckResponse, ShareRequest, ShareResult,
-        SharesResponse,
+        AliasRequest, AliasResult, Recipient, RevokedShare, ShareCheckQuery, ShareCheckResponse,
+        ShareRequest, ShareResult, SharesResponse,
     },
 };
 
@@ -238,6 +238,30 @@ impl Client {
     ) -> Result<RevokedShare, ClientError> {
         let path = paths::bucket_share(bucket_id, to);
         let request = self.signed(token, Method::DELETE, &path, Vec::new())?;
+        let (status, body) = self.send(request).await?;
+        decode(status, &body)
+    }
+
+    /// `PUT /v1/aliases/{bucket_id}`: the caller's own name for a bucket shared
+    /// with them. Signed with a portal token; no password.
+    pub async fn set_alias(
+        &self,
+        token: &Credentials,
+        bucket_id: &str,
+        alias: &AliasRequest,
+    ) -> Result<AliasResult, ClientError> {
+        let request = self.signed_json(token, Method::PUT, &paths::alias(bucket_id), alias)?;
+        let (status, body) = self.send(request).await?;
+        decode(status, &body)
+    }
+
+    /// `DELETE /v1/aliases/{bucket_id}`: drop it.
+    pub async fn remove_alias(
+        &self,
+        token: &Credentials,
+        bucket_id: &str,
+    ) -> Result<AliasResult, ClientError> {
+        let request = self.signed(token, Method::DELETE, &paths::alias(bucket_id), Vec::new())?;
         let (status, body) = self.send(request).await?;
         decode(status, &body)
     }

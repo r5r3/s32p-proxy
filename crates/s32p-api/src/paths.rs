@@ -38,6 +38,11 @@ pub const BUCKET_SHARES_CHECK: &str = "/v1/buckets/{bucket_id}/shares/check";
 /// which [`bucket_share`] fills in; the recipient is a [`crate::Recipient`].
 pub const BUCKET_SHARE: &str = "/v1/buckets/{bucket_id}/shares/{recipient}";
 
+/// `PUT`, signed with a portal token — the caller's own name for a bucket they
+/// see through a share (companion §4.2 rank 1); `DELETE` — drop it. A route
+/// pattern, which [`alias`] fills in.
+pub const ALIAS: &str = "/v1/aliases/{bucket_id}";
+
 /// `GET` — the conflicts alone, for the CLI and for monitoring.
 ///
 /// A projection of the same resolution [`BUCKETS`] returns, not a second view of
@@ -87,6 +92,7 @@ pub const ALL: &[&str] = &[
     BUCKET_SHARES,
     BUCKET_SHARES_CHECK,
     BUCKET_SHARE,
+    ALIAS,
     CONFLICTS,
     BROWSE,
     LOGIN,
@@ -104,6 +110,11 @@ const ACCESS_KEY: &str = "{access_key}";
 /// id, which the directory validates.
 pub fn bucket(bucket_id: &str) -> String {
     BUCKET.replace("{bucket_id}", bucket_id)
+}
+
+/// [`ALIAS`] for one bucket.
+pub fn alias(bucket_id: &str) -> String {
+    ALIAS.replace("{bucket_id}", bucket_id)
 }
 
 /// [`BUCKET_SHARES`] for one bucket.

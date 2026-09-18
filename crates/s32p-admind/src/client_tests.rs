@@ -173,6 +173,7 @@ async fn serve_all(pki: &Pki, login: bool, shares: bool) -> String {
     let shares = shares.then(|| {
         crate::shares::SharesState::new(
             Arc::new(OneBucket::default()),
+            Arc::new(NoAliases),
             directory.clone(),
             login.clone(),
             crate::config::SharingConfig::default(),
@@ -395,4 +396,18 @@ async fn the_client_shares_checks_lists_and_withdraws_through_the_service() {
     let revoked = client.revoke_share(&token, "mine", &to).await.expect("DELETE …/shares/{to}");
     assert_eq!(revoked.to, to);
     assert!(client.shares(&token, "mine").await.unwrap().shares.is_empty());
+}
+
+/// The alias routes are not what the client round trips here test.
+struct NoAliases;
+
+#[async_trait::async_trait]
+impl crate::buckets::AliasStore for NoAliases {
+    async fn set(&self, _: u32, _: &str, _: &str) -> anyhow::Result<()> {
+        unreachable!()
+    }
+
+    async fn remove(&self, _: u32, _: &str) -> anyhow::Result<bool> {
+        unreachable!()
+    }
 }
