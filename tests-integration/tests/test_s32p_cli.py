@@ -15,6 +15,7 @@ the service shows:
 
 from __future__ import annotations
 
+import grp
 import json
 import os
 import pwd
@@ -53,6 +54,8 @@ class World:
     buckets: Path
     # The site file a login node would have: the service's URL and the site CA.
     site: Path
+    # For a test that needs a bucket of its own.
+    directory: OpenBaoDirectory
 
 
 @pytest.fixture(scope="module")
@@ -145,7 +148,7 @@ def world(openbao_server, tmp_path_factory, tls_material, tls_ca):
     site.write_text(yaml.safe_dump({"admin_url": h.base_url, "ca_file": str(tls_ca)}))
     h.start()
     try:
-        yield World(harness=h, me=me, buckets=buckets, site=site)
+        yield World(harness=h, me=me, buckets=buckets, site=site, directory=directory)
     finally:
         h.stop()
 
@@ -513,7 +516,7 @@ def test_a_change_to_a_key_is_refused_before_the_password_is_read(world, tmp_pat
         "--config", str(world.site), "--access-key", KEY, "keys", "rm", KEY, stdin=""
     )
     assert with_key.returncode == 1, with_key.stdout
-    assert "changing a key needs your login" in with_key.stderr, with_key.stderr
+    assert "a change needs your login" in with_key.stderr, with_key.stderr
 
     assert _login(world, tmp_path).returncode == 0
     for args, said in [
@@ -545,3 +548,162 @@ def test_a_creation_after_the_service_restarted_asks_for_no_password(world, tmp_
     assert run.stderr.startswith("s32p: your login has ended"), run.stderr
     assert "no secret" not in run.stderr, run.stderr
     assert not _token_file(tmp_path).exists()
+
+
+# ---------------------------------------------------------------------------
+# Buckets, shares and aliases (phase 5.5)
+#
+# This `admind` has no proxy channel, so no change is confirmed as in effect at
+# once, and every answer names the configured bound. Its login group is not one
+# NSS knows, so no real account is a recipient a share could be made to: the
+# shares here go to the running user's primary group, which exists and is not
+# the login group.
+
+MY_GROUP = grp.getgrgid(os.getgid()).gr_name
+
+
+def _change(world, home: Path, *args: str, stdin: str = "") -> subprocess.CompletedProcess[str]:
+    return s32p("--config", str(world.site), *args, stdin=stdin, home=home)
+
+
+def _own_bucket(world, bucket_id: str, name: str) -> None:
+    world.directory.add_bucket(
+        Bucket(
+            name=name,
+            data_path=world.buckets / bucket_id,
+            grants=(Grant("uid", str(world.me.pw_uid), "read_write"),),
+            bucket_id=bucket_id,
+            owner_uid=world.me.pw_uid,
+        )
+    )
+
+
+def test_a_bucket_is_shared_listed_and_withdrawn_with_a_login(world, tmp_path):
+    assert _login(world, tmp_path).returncode == 0
+    group = f"group:{MY_GROUP}"
+    default = f"{MY_GROUP.lower().replace('_', '-')}-data"
+
+    shared = _change(world, tmp_path, "share", "data", group, stdin=PASSWORD + "\n")
+    assert (shared.returncode, shared.stdout) == (
+        0,
+        f"Shared data with {group}, read-only, as {default}. Its members see it within "
+        "2 minutes.\n",
+    ), shared.stderr
+    assert PASSWORD not in shared.stdout + shared.stderr
+
+    listed = _change(world, tmp_path, "shares", "data")
+    assert listed.returncode == 0, listed.stderr
+    rows = _cells(listed.stdout)
+    assert rows[0] == ["TO", "ACCESS", "SHARED AS", "SINCE"]
+    assert rows[1][:3] == [group, "read-only", default]
+    as_json = json.loads(_change(world, tmp_path, "--json", "shares", "data").stdout)
+    assert [s["to"] for s in as_json["shares"]] == [group]
+    # A read: an access key signs it as well as the login.
+    with_key = s32p(
+        "--config", str(world.site), "--access-key", KEY, "shares", "data", stdin=SECRET + "\n"
+    )
+    assert with_key.returncode == 0 and group in with_key.stdout, with_key.stderr
+
+    withdrawn = _change(world, tmp_path, "unshare", "data", group)
+    assert (withdrawn.returncode, withdrawn.stdout) == (
+        0,
+        f"Withdrew the share of data from {group}. It ends for its members within 2 minutes.\n",
+    ), withdrawn.stderr
+    assert _change(world, tmp_path, "shares", "data").stdout == "data is not shared with anyone\n"
+
+
+def test_a_taken_share_name_is_found_out_and_another_offered_before_the_password(
+    world, tmp_path
+):
+    """Nothing on stdin, as for a key: had `s32p` read the password first, it
+    would say none was given."""
+    assert _login(world, tmp_path).returncode == 0
+    group = f"group:{MY_GROUP}"
+    _own_bucket(world, "cli-spare", "spare")
+    try:
+        first = _change(
+            world, tmp_path, "share", "data", group, "--as", "cli-shared", stdin=PASSWORD + "\n"
+        )
+        assert first.returncode == 0, first.stderr
+        taken = _change(world, tmp_path, "share", "spare", group, "--as", "cli-shared")
+        assert taken.returncode == 1, taken.stdout
+        assert taken.stderr == (
+            f's32p: {group} already has a bucket named "cli-shared"; share it with --as '
+            "cli-shared-2\n"
+        ), taken.stderr
+    finally:
+        _change(world, tmp_path, "unshare", "data", group)
+        world.directory.rm_bucket("cli-spare")
+
+
+def test_a_change_to_a_bucket_is_refused_before_the_password_is_read(world, tmp_path):
+    with_key = s32p(
+        "--config", str(world.site), "--access-key", KEY, "share", "data", "bob", stdin=""
+    )
+    assert with_key.returncode == 1, with_key.stdout
+    assert "a change needs your login" in with_key.stderr, with_key.stderr
+
+    assert _login(world, tmp_path).returncode == 0
+    for args, said in [
+        (("share", "from-them", f"group:{MY_GROUP}"), "is shared with you, not yours"),
+        (("share", "nope", f"group:{MY_GROUP}"), 'you own no bucket named "nope"'),
+        (("share", "data", "uid:4242"), "may only be withdrawn"),
+        (("share", "data", "team:x"), "is not a recipient"),
+        (("share", "data", f"group:{MY_GROUP}", "--as", "Bad_Name"), "not a usable bucket name"),
+        (("unregister", "from-them"), "is shared with you, not yours"),
+        (("register", str(world.buckets), "data"), 'you already have a bucket named "data"'),
+        (("register", "/scratch/../etc", "etc-copy"), "without `..`"),
+        (("alias", "data", "mine"), "your own bucket"),
+        (("alias", "nope", "mine"), 'you see no bucket named "nope"'),
+    ]:
+        run = _change(world, tmp_path, *args)
+        assert run.returncode == 1, (args, run.stdout)
+        assert said in run.stderr and "no secret" not in run.stderr, (args, run.stderr)
+
+    # One the service refuses: somebody who could not log in here.
+    refused = _change(world, tmp_path, "share", "data", "nobody-at-all-here", stdin=PASSWORD + "\n")
+    assert refused.returncode == 1, refused.stdout
+    assert refused.stderr.startswith("s32p: that is not someone this bucket can be shared with"), (
+        refused.stderr
+    )
+
+
+def test_a_shared_bucket_is_named_ones_own_way_and_back(world, tmp_path):
+    assert _login(world, tmp_path).returncode == 0
+
+    def names() -> set[str]:
+        run = _change(world, tmp_path, "--json", "buckets")
+        assert run.returncode == 0, run.stderr
+        return {b["name"] for b in json.loads(run.stdout)["buckets"]}
+
+    named = _change(world, tmp_path, "alias", "from-them", "cli-theirs-mine")
+    assert (named.returncode, named.stdout) == (
+        0,
+        "You now see that bucket as cli-theirs-mine. Your keys see it within 2 minutes.\n",
+    ), named.stderr
+    assert "cli-theirs-mine" in names() and "from-them" not in names()
+
+    # The one a conflict hides, by its id: now it has a name of its own.
+    hidden = _change(world, tmp_path, "alias", "cli-clash", "cli-clash-mine")
+    assert hidden.returncode == 0, hidden.stderr
+    assert "cli-clash-mine" in names()
+
+    for bucket in ["cli-theirs-mine", "cli-clash-mine"]:
+        removed = _change(world, tmp_path, "alias", bucket, "--remove")
+        assert removed.returncode == 0, removed.stderr
+        assert removed.stdout.startswith("Removed your own name for it"), removed.stdout
+    assert "from-them" in names() and "cli-clash-mine" not in names()
+
+
+def test_a_bucket_is_unregistered_with_a_login_and_the_directory_stays(world, tmp_path):
+    assert _login(world, tmp_path).returncode == 0
+    _own_bucket(world, "cli-going", "going")
+    (world.buckets / "cli-going").mkdir(parents=True, exist_ok=True)
+
+    run = _change(world, tmp_path, "unregister", "going", stdin=PASSWORD + "\n")
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.startswith("Unregistered going."), run.stdout
+    listed = json.loads(_change(world, tmp_path, "--json", "buckets").stdout)
+    assert "going" not in {b["name"] for b in listed["buckets"]}
+    assert (world.buckets / "cli-going").is_dir(), "the filesystem is not the CLI's to touch"
+

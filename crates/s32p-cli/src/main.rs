@@ -7,8 +7,11 @@
 //! token, kept for the other commands to sign with ([`session`]); an access key
 //! given as a flag signs instead, its secret typed or piped ([`secret`]). A table
 //! or the service's JSON comes out ([`render`]). `s32p keys` lists your keys with
-//! either, and changes them with the login only ([`keys`]).
+//! either, and changes them with the login only ([`keys`]). Your buckets are
+//! registered, shared and named the same way: `s32p shares` reads with either,
+//! every change needs the login ([`buckets`]).
 
+mod buckets;
 mod config;
 mod keys;
 mod render;
@@ -20,8 +23,8 @@ use std::{path::PathBuf, process::ExitCode, time::SystemTime};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use s32p_api::{
-    Client, ClientError, CreateKeyRequest, Credentials, ErrorCode, LoginRequest, PasswordRequest,
-    ScopeRequest,
+    AccessLevel, AliasRequest, Client, ClientError, CreateKeyRequest, Credentials, ErrorCode,
+    LoginRequest, PasswordRequest, RegisterRequest, ScopeRequest, ShareCheckQuery, ShareRequest,
 };
 use session::StoredToken;
 use tokio::runtime::Runtime;
@@ -73,6 +76,62 @@ enum Command {
     Keys {
         #[command(subcommand)]
         change: Option<KeyChange>,
+    },
+    /// Who one of your buckets is shared with
+    Shares {
+        /// Your bucket, by the name `s32p buckets` shows
+        bucket: String,
+    },
+    #[command(flatten)]
+    Bucket(BucketChange),
+}
+
+/// A change to your buckets: made with your login, never with an access key.
+#[derive(Subcommand, Debug)]
+enum BucketChange {
+    /// Make a directory you own a bucket. Asks for your password
+    Register {
+        /// The directory, as `ls` would name it
+        path: PathBuf,
+        /// The bucket's name: 3–63 characters of a–z, 0–9, dots and dashes
+        name: String,
+    },
+    /// Stop serving one of your buckets over S3, and end every share of it; the
+    /// directory and its files are untouched. Asks for your password
+    Unregister {
+        /// Your bucket, by the name `s32p buckets` shows
+        bucket: String,
+    },
+    /// Share one of your buckets with a person or a group. Asks for your password
+    Share {
+        /// Your bucket, by the name `s32p buckets` shows
+        bucket: String,
+        /// user:<name> or group:<name>; a bare name is a user
+        to:     String,
+        /// The name they see it under [default: its name for a person,
+        /// <group>-<name> for a group]
+        #[arg(long = "as", value_name = "NAME")]
+        name:   Option<String>,
+        /// Let them write, not only read
+        #[arg(long)]
+        write:  bool,
+    },
+    /// Withdraw a share of one of your buckets
+    Unshare {
+        /// Your bucket, by the name `s32p buckets` shows
+        bucket: String,
+        /// As `s32p shares` lists it; a bare name is a user
+        to:     String,
+    },
+    /// Your own name for a bucket shared with you, or --remove to drop it
+    Alias {
+        /// The bucket, by the name `s32p buckets` shows; one a name conflict
+        /// hides, by its BUCKET ID
+        bucket: String,
+        #[arg(required_unless_present = "remove", conflicts_with = "remove")]
+        name:   Option<String>,
+        #[arg(long)]
+        remove: bool,
     },
 }
 
@@ -186,7 +245,132 @@ fn run(cli: Cli) -> Result<()> {
             login_only(cli.access_key.as_deref())?;
             change_key(&client, &runtime, admin_url, change, cli.json)
         }
+        Command::Shares { bucket } => {
+            let signer = Signer::choose(cli.access_key, admin_url)?;
+            let credentials = signer.credentials();
+            let seen =
+                runtime.block_on(client.buckets(&credentials)).map_err(|e| signer.refused(e))?;
+            let (bucket_id, name) = buckets::owned(&bucket, &seen)?;
+            let response = runtime
+                .block_on(client.shares(&credentials, bucket_id))
+                .map_err(|e| signer.refused(e))?;
+            let output =
+                if cli.json { render::json(&response)? } else { render::shares(name, &response) };
+            print!("{output}");
+            Ok(())
+        }
+        Command::Bucket(change) => {
+            login_only(cli.access_key.as_deref())?;
+            change_bucket(&client, &runtime, admin_url, change, cli.json)
+        }
     }
+}
+
+/// `s32p register|unregister|share|unshare|alias`: a change to your buckets,
+/// signed with your login.
+///
+/// As for a key, everything that can be refused without the password is refused
+/// before it is asked for: a name that cannot be a bucket's, a bucket that is not
+/// yours to change, one you would alias that is, a recipient no share is made
+/// to — and for a share, a name the recipient already uses, which the service is
+/// asked about first and answers with one that is free.
+fn change_bucket(
+    client: &Client,
+    runtime: &Runtime,
+    admin_url: &str,
+    change: BucketChange,
+    json: bool,
+) -> Result<()> {
+    if json && matches!(change, BucketChange::Unregister { .. }) {
+        bail!("--json has nothing to print for `s32p unregister`");
+    }
+    let path = session::default_path()?;
+    let token = usable_token(session::load(&path)?, admin_url, SystemTime::now())?;
+    let username = token.username.clone();
+    let signer = Signer::Token { token, path };
+    let credentials = signer.credentials();
+    let refused = |e| signer.explained(e, Call::BucketChange);
+    let password_for = |doing: &str| secret::read(&format!("Password for {username} ({doing}): "));
+    // Every change names a bucket as `s32p buckets` shows it; that listing is
+    // also what tells whether the login still works, before any password.
+    let seen = runtime.block_on(client.buckets(&credentials)).map_err(refused)?;
+
+    let output = match change {
+        BucketChange::Register { path, name } => {
+            let data_path = buckets::directory(&path)?;
+            let name = buckets::bucket_name(&name)?.to_string();
+            buckets::name_free(&name, &seen)?;
+            let data_path = data_path
+                .to_str()
+                .ok_or_else(|| anyhow!("{} is not valid UTF-8", data_path.display()))?
+                .to_string();
+            let password = password_for(&format!("to register {name}"))?;
+            let request = RegisterRequest { data_path, name, password };
+            let made =
+                runtime.block_on(client.register(&credentials, &request)).map_err(refused)?;
+            if json { render::json(&made)? } else { render::registered(&made) }
+        }
+        BucketChange::Unregister { bucket } => {
+            let (bucket_id, name) = buckets::owned(&bucket, &seen)?;
+            let password =
+                PasswordRequest { password: password_for(&format!("to unregister {name}"))? };
+            runtime
+                .block_on(client.unregister(&credentials, bucket_id, &password))
+                .map_err(refused)?;
+            render::unregistered(name)
+        }
+        BucketChange::Share { bucket, to, name, write } => {
+            let (bucket_id, bucket_name) = buckets::owned(&bucket, &seen)?;
+            let to = buckets::share_recipient(&to)?;
+            if let Some(name) = &name {
+                buckets::bucket_name(name)?;
+            }
+            // The service's own check, token only: a taken name is found out, and
+            // a free one offered, before anyone types a password.
+            let query = ShareCheckQuery { to: to.clone(), name: name.clone() };
+            let checked = runtime
+                .block_on(client.check_share(&credentials, bucket_id, &query))
+                .map_err(refused)?;
+            if !checked.available {
+                let instead = match &checked.suggestion {
+                    Some(free) => format!("; share it with --as {free}"),
+                    None => "; choose another name with --as".to_string(),
+                };
+                bail!("{to} already has a bucket named {:?}{instead}", checked.name);
+            }
+            let password = password_for(&format!("to share {bucket_name} with {to}"))?;
+            let access = if write { AccessLevel::ReadWrite } else { AccessLevel::ReadOnly };
+            let request = ShareRequest { to, access, share_as: name, password };
+            let result = runtime
+                .block_on(client.share(&credentials, bucket_id, &request))
+                .map_err(refused)?;
+            if json { render::json(&result)? } else { render::shared(bucket_name, &result) }
+        }
+        BucketChange::Unshare { bucket, to } => {
+            let (bucket_id, bucket_name) = buckets::owned(&bucket, &seen)?;
+            let to = buckets::recipient(&to)?;
+            let revoked = runtime
+                .block_on(client.revoke_share(&credentials, bucket_id, &to))
+                .map_err(refused)?;
+            if json { render::json(&revoked)? } else { render::unshared(bucket_name, &revoked) }
+        }
+        BucketChange::Alias { bucket, name, remove } => {
+            let bucket_id = buckets::shared_with_me(&bucket, &seen)?;
+            let result = if remove {
+                runtime
+                    .block_on(client.remove_alias(&credentials, bucket_id))
+                    .map_err(refused)?
+            } else {
+                let name = buckets::bucket_name(name.as_deref().unwrap_or_default())?.to_string();
+                runtime
+                    .block_on(client.set_alias(&credentials, bucket_id, &AliasRequest { name }))
+                    .map_err(refused)?
+            };
+            if json { render::json(&result)? } else { render::aliased(&result) }
+        }
+    };
+    print!("{output}");
+    Ok(())
 }
 
 /// `s32p keys create|rotate|rm|scope`: a change to one of your keys, signed with
@@ -280,7 +464,7 @@ fn own_key<'a>(
 fn login_only(access_key: Option<&str>) -> Result<()> {
     if access_key.is_some() {
         bail!(
-            "changing a key needs your login, not an access key: run `s32p login`, and leave out \
+            "a change needs your login, not an access key: run `s32p login`, and leave out \
              --access-key"
         );
     }
@@ -355,7 +539,8 @@ fn logout(client: &Client, runtime: &Runtime, admin_url: &str) -> Result<()> {
 fn no_signing_flags(access_key: Option<&str>, json: bool, command: &str) -> Result<()> {
     if access_key.is_some() {
         bail!(
-            "--access-key signs `buckets`, `conflicts` and `keys`; `s32p {command}` does not use it"
+            "--access-key signs `buckets`, `conflicts`, `keys` and `shares`; `s32p {command}` does \
+             not use it"
         );
     }
     if json {
@@ -464,6 +649,8 @@ enum Call {
     Token,
     /// A change to a key, which only a login signs.
     KeyChange,
+    /// A change to a bucket, a share or an alias, which only a login signs.
+    BucketChange,
 }
 
 /// What went wrong, as a sentence for the person at the terminal, with the
@@ -482,7 +669,7 @@ fn explain(error: ClientError, call: Call) -> anyhow::Error {
     let sentence = match (api.error, call) {
         (ErrorCode::InvalidCredentials, Call::Login) => "the username or password is wrong",
         (ErrorCode::InvalidCredentials, Call::Key) => "the access key or its secret is wrong",
-        (ErrorCode::InvalidCredentials, Call::Token | Call::KeyChange) => {
+        (ErrorCode::InvalidCredentials, Call::Token | Call::KeyChange | Call::BucketChange) => {
             "your login has ended — it went unused too long, or the service restarted; run \
              `s32p login` again"
         }
@@ -502,11 +689,19 @@ fn explain(error: ClientError, call: Call) -> anyhow::Error {
             "your account may no longer change keys: it no longer exists on the service's host \
              under this name, or no longer has access to the service"
         }
+        (ErrorCode::NotEntitled, Call::BucketChange) => {
+            "your account may no longer change buckets: it no longer exists on the service's \
+             host under this name, or no longer has access to the service"
+        }
+        (ErrorCode::NotFound, Call::BucketChange) => {
+            "no such bucket, share or name of yours — it may have changed since you listed it — \
+             or the service does not offer this; `s32p buckets` lists yours"
+        }
         (ErrorCode::NotFound, Call::KeyChange) => {
             "you have no key by that name, or the service cannot change keys; `s32p keys` lists \
              yours"
         }
-        (ErrorCode::TooManyAttempts, Call::KeyChange) => {
+        (ErrorCode::TooManyAttempts, Call::KeyChange | Call::BucketChange) => {
             "too many password attempts; wait a minute and try again"
         }
         (ErrorCode::TooManyAttempts, Call::Key | Call::Token) => {
@@ -529,7 +724,7 @@ fn explain(error: ClientError, call: Call) -> anyhow::Error {
         (ErrorCode::Internal, _) => "the service failed; its log has the details",
         (ErrorCode::InvalidPassword, _) => "the password is wrong",
         (ErrorCode::PortalTokenRequired, _) => {
-            "changing keys needs a login, not an access key: run `s32p login` and try again"
+            "a change needs a login, not an access key: run `s32p login` and try again"
         }
         (ErrorCode::KeyNameTaken, _) => {
             "a key by that name already exists, or the name is another account's; choose a \
@@ -722,7 +917,7 @@ mod tests {
 
     #[test]
     fn every_code_gets_a_sentence_for_every_kind_of_call() {
-        for call in [Call::Login, Call::Key, Call::Token, Call::KeyChange] {
+        for call in [Call::Login, Call::Key, Call::Token, Call::KeyChange, Call::BucketChange] {
             for code in ErrorCode::ALL {
                 let shown = explain(ClientError::Api(ApiError::new(*code)), call).to_string();
                 assert!(shown.ends_with(&format!("({})", code.as_str())), "{call:?}: {shown}");

@@ -21,7 +21,8 @@ use http::{HeaderValue, Method, Request, StatusCode, Uri};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
-    ApiError, BucketsResponse, ConflictsResponse, LoginRequest, LoginResponse,
+    ApiError, BucketsResponse, ConflictsResponse, LoginRequest, LoginResponse, RegisterRequest,
+    RegisteredBucket,
     credentials::{
         CreateKeyRequest, IssuedKey, KeyView, KeysResponse, PasswordRequest, ScopeRequest,
     },
@@ -46,6 +47,16 @@ const SERVICE: &str = "s3";
 /// check comes after that. A client that gave up sooner would turn a slowed
 /// login into a failed one.
 pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// How long a registration may take: the password's check, as for a login, and
+/// then the caller's own browse worker proving the directory is theirs — which
+/// on a cold start is the proxy's whole allowance for starting and asking one
+/// (`s32p_support::channel::BROWSE_WORKER_WORST_CASE`), plus the margin
+/// `admind` keeps over it. A client that gave up sooner would turn a slow first
+/// registration into a failed one (phase-3.6b note).
+pub const REGISTER_TIMEOUT: Duration = Duration::from_secs(
+    LOGIN_TIMEOUT.as_secs() + s32p_support::channel::BROWSE_WORKER_WORST_CASE.as_secs() + 15,
+);
 
 /// An S3-shaped credential that signs a request (companion §8.1): a long-term
 /// key, or the portal token login returns.
@@ -190,6 +201,35 @@ impl Client {
         credentials: &Credentials,
     ) -> Result<ConflictsResponse, ClientError> {
         self.get(credentials, paths::CONFLICTS).await
+    }
+
+    /// `POST /v1/buckets`: make a directory the caller owns a bucket, if the
+    /// password is right. Like [`Self::create_key`], but allowed
+    /// [`REGISTER_TIMEOUT`]: the service asks the caller's own worker about the
+    /// directory, which on a cold start takes a while.
+    pub async fn register(
+        &self,
+        token: &Credentials,
+        register: &RegisterRequest,
+    ) -> Result<RegisteredBucket, ClientError> {
+        let mut request = self.with_password(token, Method::POST, paths::BUCKETS, register)?;
+        *request.timeout_mut() = Some(REGISTER_TIMEOUT);
+        let (status, body) = self.send(request).await?;
+        decode(status, &body)
+    }
+
+    /// `DELETE /v1/buckets/{id}`: one of the caller's buckets unregistered. The
+    /// directory is untouched. Like [`Self::create_key`].
+    pub async fn unregister(
+        &self,
+        token: &Credentials,
+        bucket_id: &str,
+        password: &PasswordRequest,
+    ) -> Result<(), ClientError> {
+        let path = paths::bucket(bucket_id);
+        let request = self.with_password(token, Method::DELETE, &path, password)?;
+        let (status, body) = self.send(request).await?;
+        decode_no_content(status, &body)
     }
 
     /// `GET /v1/buckets/{id}/shares`: one of the caller's buckets' grants.

@@ -7,8 +7,9 @@ use std::path::Path;
 
 use anyhow::Result;
 use s32p_api::{
-    AccessLevel, BucketsResponse, ConflictEntry, ConflictsResponse, IssuedKey, KeyView,
-    KeysResponse, LoginResponse, NameSource, Principal, UserRef,
+    AccessLevel, AliasResult, BucketsResponse, ConflictEntry, ConflictsResponse, IssuedKey,
+    KeyView, KeysResponse, LoginResponse, NameSource, Principal, RegisteredBucket, RevokedShare,
+    ShareResult, SharesResponse, UserRef,
 };
 use serde::Serialize;
 
@@ -153,6 +154,83 @@ fn reaches(scope: Option<&[String]>, seen: Option<&BucketsResponse>) -> String {
         }
     };
     ids.iter().map(named).collect::<Vec<_>>().join(", ")
+}
+
+/// Who one of your buckets is shared with.
+pub fn shares(bucket: &str, response: &SharesResponse) -> String {
+    if response.shares.is_empty() {
+        return format!("{} is not shared with anyone\n", printable(bucket));
+    }
+    let rows: Vec<Vec<String>> = response
+        .shares
+        .iter()
+        .map(|s| {
+            vec![
+                s.to.to_string(),
+                access(s.access),
+                s.share_as.clone().unwrap_or_else(|| "-".to_string()),
+                date(s.created_at),
+            ]
+        })
+        .collect();
+    table(&["TO", "ACCESS", "SHARED AS", "SINCE"], &rows)
+}
+
+pub fn shared(bucket: &str, result: &ShareResult) -> String {
+    let share = &result.share;
+    let name = share.share_as.as_deref().unwrap_or(bucket);
+    format!(
+        "Shared {} with {}, {}, as {}. {}\n",
+        printable(bucket),
+        printable(&share.to.to_string()),
+        access(share.access),
+        printable(name),
+        when(result.visible_within_secs, "They see it", "Its members see it"),
+    )
+}
+
+pub fn unshared(bucket: &str, revoked: &RevokedShare) -> String {
+    format!(
+        "Withdrew the share of {} from {}. {}\n",
+        printable(bucket),
+        printable(&revoked.to.to_string()),
+        when(revoked.visible_within_secs, "It ends", "It ends for its members"),
+    )
+}
+
+pub fn registered(bucket: &RegisteredBucket) -> String {
+    format!(
+        "Registered {} as bucket {}, under the root {}. S3 serves it within about a minute.\n",
+        printable(&bucket.data_path),
+        printable(&bucket.name),
+        printable(&bucket.root),
+    )
+}
+
+pub fn unregistered(bucket: &str) -> String {
+    format!(
+        "Unregistered {}. People it was shared with lose it now, groups within a few minutes; \
+         the directory itself is untouched.\n",
+        printable(bucket)
+    )
+}
+
+pub fn aliased(result: &AliasResult) -> String {
+    let now = when(result.visible_within_secs, "Your keys see it", "Your keys see it");
+    match &result.name {
+        Some(name) => format!("You now see that bucket as {}. {now}\n", printable(name)),
+        None => format!("Removed your own name for it; it shows as shared again. {now}\n"),
+    }
+}
+
+/// "… now", or "… within about N seconds" when the service could not make it so
+/// at once.
+fn when(secs: u32, now: &str, later: &str) -> String {
+    if secs == 0 {
+        format!("{now} now.")
+    } else {
+        format!("{later} within {}.", duration(u64::from(secs)))
+    }
 }
 
 fn date(epoch_secs: Option<i64>) -> String {
