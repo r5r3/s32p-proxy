@@ -23,6 +23,7 @@ mod proxy_channel;
 mod ratelimit;
 mod registration;
 mod server;
+mod shares;
 mod sharing;
 mod source_filter;
 #[cfg(any(test, feature = "static-auth"))]
@@ -202,6 +203,8 @@ fn main() -> Result<()> {
                 proxy.clone().map(|p| p as Arc<dyn proxy_channel::Browse>);
             let stat: Option<Arc<dyn proxy_channel::Stat>> =
                 proxy.clone().map(|p| p as Arc<dyn proxy_channel::Stat>);
+            let invalidate_person: Option<Arc<dyn proxy_channel::InvalidatePerson>> =
+                proxy.clone().map(|p| p as Arc<dyn proxy_channel::InvalidatePerson>);
             let credentials = match invalidate {
                 Some(invalidate) => credentials.with_channel(invalidate),
                 None => {
@@ -215,6 +218,32 @@ fn main() -> Result<()> {
             };
             // Registering needs a password to authorise it and a worker to
             // prove ownership with, so it is served only with both.
+            // Sharing, like registering, is authorised by a password, so it is
+            // served only with a login provider.
+            let shares = login.clone().map(|login| {
+                let state = shares::SharesState::new(
+                    bucket_store.clone(),
+                    directory.clone(),
+                    Some(login),
+                    cfg.sharing.clone(),
+                );
+                match invalidate_person {
+                    Some(channel) => state.with_invalidate(channel),
+                    None => state,
+                }
+            });
+            match &shares {
+                None => tracing::info!(
+                    "no login provider is configured: the share routes under \
+                     /v1/buckets/{{id}}/shares are not served"
+                ),
+                Some(_) => tracing::info!(
+                    max_shares_per_bucket = cfg.sharing.max_shares_per_bucket,
+                    deny_groups = ?cfg.sharing.deny_groups,
+                    "sharing is served; the login group is refused as a recipient whether or not \
+                     deny_groups lists it"
+                ),
+            }
             let registration = login.clone().map(|login| {
                 let state = registration::RegistrationState::new(
                     bucket_store,
@@ -269,7 +298,7 @@ fn main() -> Result<()> {
                 None => api::ApiState::new(directory),
             };
             let app =
-                server::router(auth_state, api, login, names, Some(credentials), registration);
+                server::router(auth_state, api, login, names, Some(credentials), registration, shares);
             server::serve(listener, tls, sources, app, server::shutdown_signal()).await
         })
 }

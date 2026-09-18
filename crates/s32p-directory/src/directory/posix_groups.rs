@@ -77,3 +77,45 @@ fn group_name_from_gid(gid: gid_t) -> Result<Option<String>> {
         Ok(Some(cstr.to_string_lossy().to_string()))
     }
 }
+
+/// Whether NSS knows a group by this name. Blocking, since NSS may wait on
+/// SSSD. Retries with a larger buffer on `ERANGE`, since a big group's member
+/// list is in the same buffer as its name.
+pub fn group_exists(name: &str) -> Result<bool> {
+    let c_name = CString::new(name).context("group name contains NUL")?;
+    let mut size = 4096usize;
+    loop {
+        let mut buf = vec![0u8; size];
+        let mut grp: libc::group = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::group = ptr::null_mut();
+        let rc = unsafe {
+            libc::getgrnam_r(
+                c_name.as_ptr(),
+                &mut grp,
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len(),
+                &mut result,
+            )
+        };
+        match rc {
+            0 => return Ok(!result.is_null()),
+            libc::ERANGE if size < 1 << 24 => size *= 4,
+            // "Not found" as some NSS modules report it.
+            libc::ENOENT | libc::ESRCH | libc::EBADF | libc::EPERM => return Ok(false),
+            _ => return Err(anyhow!("getgrnam_r({name}) failed: errno {rc}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_group_every_system_has_exists_and_an_invented_one_does_not() {
+        // gid 0 is `root` on Linux, and its name is what the lookup is asked for.
+        let root = group_name_from_gid(0).unwrap().expect("gid 0 has a name");
+        assert!(group_exists(&root).unwrap());
+        assert!(!group_exists("s32p-no-such-group-7f3a").unwrap());
+    }
+}

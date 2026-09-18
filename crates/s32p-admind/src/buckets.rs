@@ -7,8 +7,30 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
-use s32p_admin::OpenBaoAdmin;
-use s32p_directory::{AclEntry, BucketDoc};
+use s32p_admin::{OpenBaoAdmin, put_grant};
+use s32p_directory::{AccessLevel, AclEntry, BucketDoc, Principal};
+
+/// What a share did.
+#[derive(Clone, Debug)]
+pub enum ShareWrite {
+    /// Stored: the grant as it now stands, its date kept if it replaced one.
+    Written(AclEntry),
+    /// No such bucket, or not the caller's — at the write, not only when it
+    /// was read before.
+    NotTheirs,
+    /// A new grant would take the bucket past the limit. A replaced one never
+    /// does.
+    TooMany,
+}
+
+/// What a withdrawal did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unshare {
+    Removed,
+    /// The bucket is theirs and carries no grant to that principal.
+    NoSuchGrant,
+    NotTheirs,
+}
 
 #[async_trait]
 pub trait BucketStore: Send + Sync {
@@ -34,6 +56,32 @@ pub trait BucketStore: Send + Sync {
     /// before. `false` if it is not there or not theirs. **The filesystem is
     /// never touched** (companion §7.4).
     async fn delete_owned(&self, bucket_id: &str, owner_uid: u32) -> Result<bool>;
+
+    /// Grant `principal` on the bucket if `owner_uid` owns it when the grant is
+    /// written, and if a new grant keeps it within `max_grants` (companion
+    /// §4.4). Add-or-replace, as [`put_grant`] does it.
+    async fn share(
+        &self,
+        bucket_id: &str,
+        owner_uid: u32,
+        principal: Principal,
+        access: AccessLevel,
+        share_as: Option<String>,
+        max_grants: usize,
+    ) -> Result<ShareWrite>;
+
+    /// Withdraw `principal`'s grant if `owner_uid` owns the bucket when it is
+    /// withdrawn.
+    async fn unshare(
+        &self,
+        bucket_id: &str,
+        owner_uid: u32,
+        principal: &Principal,
+    ) -> Result<Unshare>;
+
+    /// The names a group already sees its shared buckets under, as
+    /// `(bucket_id, name)`: what a share to it is checked against.
+    async fn group_share_names(&self, group: &str) -> Result<Vec<(String, String)>>;
 }
 
 #[async_trait]
@@ -58,5 +106,62 @@ impl BucketStore for OpenBaoAdmin {
 
     async fn delete_owned(&self, bucket_id: &str, owner_uid: u32) -> Result<bool> {
         self.delete_bucket_where(bucket_id, |b| b.owner_uid == Some(owner_uid)).await
+    }
+
+    async fn share(
+        &self,
+        bucket_id: &str,
+        owner_uid: u32,
+        principal: Principal,
+        access: AccessLevel,
+        share_as: Option<String>,
+        max_grants: usize,
+    ) -> Result<ShareWrite> {
+        // Decided inside the write, so a retried write decides again on what it
+        // replaces.
+        let mut outcome = ShareWrite::NotTheirs;
+        self.modify_bucket(bucket_id, |bucket| {
+            if bucket.owner_uid != Some(owner_uid) {
+                outcome = ShareWrite::NotTheirs;
+                return Ok(false);
+            }
+            let new = !bucket.acl.iter().any(|e| e.principal == principal);
+            if new && bucket.acl.len() >= max_grants {
+                outcome = ShareWrite::TooMany;
+                return Ok(false);
+            }
+            put_grant(bucket, principal.clone(), access, share_as.clone());
+            let entry = bucket.acl.iter().find(|e| e.principal == principal).cloned();
+            outcome = ShareWrite::Written(entry.expect("put_grant leaves the grant in place"));
+            Ok(true)
+        })
+        .await?;
+        Ok(outcome)
+    }
+
+    async fn unshare(
+        &self,
+        bucket_id: &str,
+        owner_uid: u32,
+        principal: &Principal,
+    ) -> Result<Unshare> {
+        let mut outcome = Unshare::NotTheirs;
+        self.modify_bucket(bucket_id, |bucket| {
+            if bucket.owner_uid != Some(owner_uid) {
+                outcome = Unshare::NotTheirs;
+                return Ok(false);
+            }
+            let before = bucket.acl.len();
+            bucket.acl.retain(|e| e.principal != *principal);
+            let removed = bucket.acl.len() != before;
+            outcome = if removed { Unshare::Removed } else { Unshare::NoSuchGrant };
+            Ok(removed)
+        })
+        .await?;
+        Ok(outcome)
+    }
+
+    async fn group_share_names(&self, group: &str) -> Result<Vec<(String, String)>> {
+        OpenBaoAdmin::group_share_names(self, group).await
     }
 }

@@ -93,6 +93,26 @@ impl NameIndexReport {
 
 /// How often a change to a uid's key index is tried when another writer
 /// changed the index between the read and the write.
+/// Give `principal` a grant on `bucket`, replacing one it already holds: the
+/// edit every share makes, whoever makes it. A replaced grant keeps its
+/// `created_at`, so re-stating a share does not cost the recipient their
+/// incumbency on a contested name (`resolve`); a new one is dated now.
+pub fn put_grant(
+    bucket: &mut BucketDoc,
+    principal: Principal,
+    access: AccessLevel,
+    share_as: Option<String>,
+) {
+    let created_at = bucket
+        .acl
+        .iter()
+        .find(|e| e.principal == principal)
+        .and_then(|e| e.created_at)
+        .or_else(|| Some(now_unix()));
+    bucket.acl.retain(|e| e.principal != principal);
+    bucket.acl.push(AclEntry { principal, access, share_as, created_at });
+}
+
 const KEY_INDEX_ATTEMPTS: usize = 8;
 
 /// The same, for a bucket's grant index.
@@ -1359,19 +1379,7 @@ path "{kv_mount}/metadata/{prefix}/*" {{
 
         let found = self
             .modify_bucket(bucket_id, |bucket| {
-                let created_at = bucket
-                    .acl
-                    .iter()
-                    .find(|e| e.principal == principal)
-                    .and_then(|e| e.created_at)
-                    .or_else(|| Some(now_unix()));
-                bucket.acl.retain(|e| e.principal != principal);
-                bucket.acl.push(AclEntry {
-                    principal: principal.clone(),
-                    access,
-                    share_as: share_as.clone(),
-                    created_at,
-                });
+                put_grant(bucket, principal.clone(), access, share_as.clone());
                 Ok(true)
             })
             .await?;

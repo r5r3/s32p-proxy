@@ -580,6 +580,18 @@ fn explain(error: ClientError, call: Call) -> anyhow::Error {
         (ErrorCode::TooManyBuckets, _) => {
             "you have as many buckets as your site allows; unregister one, or ask an operator"
         }
+        // Sharing has no command here yet (phase 5.5).
+        (ErrorCode::ShareNameTaken, _) => {
+            "the recipient already has a bucket of that name; share it under another"
+        }
+        (ErrorCode::InvalidRecipient, _) => {
+            "that is not someone this bucket can be shared with: a person who can log in to \
+             this service, or a group your site allows sharing with"
+        }
+        (ErrorCode::TooManyShares, _) => {
+            "that bucket is shared with as many recipients as your site allows; share it with a \
+             group instead, or withdraw a share"
+        }
     };
     match api.request_id {
         Some(id) => anyhow!("{sentence} ({}, request {id})", api.error),

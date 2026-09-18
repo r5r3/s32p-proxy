@@ -593,6 +593,31 @@ mod tests {
             Ok(self.owned_by(owner_uid).into_iter().map(|b| b.name).collect())
         }
 
+        async fn share(
+            &self,
+            _: &str,
+            _: u32,
+            _: Principal,
+            _: AccessLevel,
+            _: Option<String>,
+            _: usize,
+        ) -> anyhow::Result<crate::buckets::ShareWrite> {
+            unreachable!("registration does not share")
+        }
+
+        async fn unshare(
+            &self,
+            _: &str,
+            _: u32,
+            _: &Principal,
+        ) -> anyhow::Result<crate::buckets::Unshare> {
+            unreachable!("registration does not share")
+        }
+
+        async fn group_share_names(&self, _: &str) -> anyhow::Result<Vec<(String, String)>> {
+            unreachable!("registration does not share")
+        }
+
         async fn delete_owned(&self, bucket_id: &str, owner_uid: u32) -> anyhow::Result<bool> {
             let mut docs = self.docs.lock().unwrap();
             if docs.get(bucket_id).is_some_and(|b| b.owner_uid == Some(owner_uid)) {
@@ -684,8 +709,15 @@ mod tests {
             state = state.with_stat(proxy);
         }
         let names = ServerNames::new(&["admind.example".to_string()]).unwrap();
-        let router =
-            crate::server::router(auth, ApiState::new(dir), Some(login), names, None, Some(state));
+        let router = crate::server::router(
+            auth,
+            ApiState::new(dir),
+            Some(login),
+            names,
+            None,
+            Some(state),
+            None,
+        );
         Service { router, tokens }
     }
 

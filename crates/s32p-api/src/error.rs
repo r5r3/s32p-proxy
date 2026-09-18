@@ -195,6 +195,20 @@ pub enum ErrorCode {
     /// included (companion §8.3). Only the uid's own credentials spend the
     /// allowance, so a refusal is never someone else's doing.
     TooManyRequests,
+    /// The recipient already has another bucket under the name a share would
+    /// give them (companion §4.4). The check route
+    /// (`GET …/shares/check`) says which name would do; this is only what a
+    /// share answers when it is made anyway.
+    ShareNameTaken,
+    /// Not someone a bucket may be shared with: a person who cannot log in, a
+    /// group that does not exist or that the site does not allow sharing with,
+    /// or the caller themselves. **One code for all of them**, so a refusal does
+    /// not say which — whether a username can log in is not the sharer's to
+    /// learn one reason at a time.
+    InvalidRecipient,
+    /// The bucket carries `sharing.max_shares_per_bucket` grants already. A
+    /// share to many people one by one is a group share waiting to happen.
+    TooManyShares,
 }
 
 impl ErrorCode {
@@ -231,6 +245,9 @@ impl ErrorCode {
         ErrorCode::InvalidBucketName,
         ErrorCode::TooManyBuckets,
         ErrorCode::TooManyRequests,
+        ErrorCode::ShareNameTaken,
+        ErrorCode::InvalidRecipient,
+        ErrorCode::TooManyShares,
     ];
 
     /// The wire form — the same string serde produces, and the key the SPA's
@@ -265,6 +282,9 @@ impl ErrorCode {
             ErrorCode::InvalidBucketName => "invalid_bucket_name",
             ErrorCode::TooManyBuckets => "too_many_buckets",
             ErrorCode::TooManyRequests => "too_many_requests",
+            ErrorCode::ShareNameTaken => "share_name_taken",
+            ErrorCode::InvalidRecipient => "invalid_recipient",
+            ErrorCode::TooManyShares => "too_many_shares",
         }
     }
 
@@ -300,6 +320,8 @@ impl ErrorCode {
                 StatusCode::CONFLICT
             }
             ErrorCode::InvalidKeyName | ErrorCode::InvalidScope => StatusCode::BAD_REQUEST,
+            ErrorCode::ShareNameTaken | ErrorCode::TooManyShares => StatusCode::CONFLICT,
+            ErrorCode::InvalidRecipient => StatusCode::UNPROCESSABLE_ENTITY,
         }
     }
 }
@@ -434,10 +456,13 @@ mod tests {
                 | ErrorCode::BucketNameTaken
                 | ErrorCode::InvalidBucketName
                 | ErrorCode::TooManyBuckets
-                | ErrorCode::TooManyRequests => {}
+                | ErrorCode::TooManyRequests
+                | ErrorCode::ShareNameTaken
+                | ErrorCode::InvalidRecipient
+                | ErrorCode::TooManyShares => {}
             }
         }
-        assert_eq!(ErrorCode::ALL.len(), 28, "a new variant belongs in ALL too");
+        assert_eq!(ErrorCode::ALL.len(), 31, "a new variant belongs in ALL too");
 
         // No duplicates, and no two variants sharing a wire form.
         let mut seen: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();

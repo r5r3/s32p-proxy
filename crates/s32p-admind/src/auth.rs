@@ -473,6 +473,7 @@ mod tests {
             names(),
             None,
             None,
+            None,
         );
         (router, state)
     }
@@ -514,6 +515,7 @@ mod tests {
             crate::api::ApiState::new(stalled),
             None,
             names(),
+            None,
             None,
             None,
         )
@@ -758,6 +760,7 @@ mod tests {
             names(),
             None,
             None,
+            None,
         );
         let request = || shaped("ANYKEY", "s3", amz_now(), Some(EMPTY_SHA256), vec![]);
 
@@ -860,6 +863,7 @@ mod tests {
             names(),
             None,
             None,
+            None,
         );
         let lost = format!("ASIA{}", "A".repeat(16));
         for _ in 0..5 {
@@ -890,8 +894,15 @@ mod tests {
         );
         let dir = Arc::new(s32p_directory::yaml::YamlDirectory::from_str(yaml).expect("yaml"));
         let state = AuthState::new(dir.clone(), tokens(), &RateLimitConfig::default());
-        let router =
-            crate::server::router(state, crate::api::ApiState::new(dir), None, names(), None, None);
+        let router = crate::server::router(
+            state,
+            crate::api::ApiState::new(dir),
+            None,
+            names(),
+            None,
+            None,
+            None,
+        );
 
         // Refused as an unknown key is, down to the code: a disabled key and one
         // that never existed take the same path and the same time.
@@ -971,6 +982,7 @@ mod tests {
             crate::api::ApiState::new(stalled),
             None,
             names(),
+            None,
             None,
             None,
         );

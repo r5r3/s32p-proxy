@@ -21,6 +21,23 @@ pub const BUCKETS: &str = "/v1/buckets";
 /// (companion §7.4). `POST` on [`BUCKETS`] is the other half.
 pub const BUCKET: &str = "/v1/buckets/{bucket_id}";
 
+/// `GET` — the bucket's shares, for its owner. `POST`, signed with a portal
+/// token, with the password — share it with a person or a group (companion
+/// §4.4). A route pattern, which [`bucket_shares`] fills in.
+pub const BUCKET_SHARES: &str = "/v1/buckets/{bucket_id}/shares";
+
+/// `GET`, signed with a portal token — whether a share would reach its
+/// recipient under a name, before the password is asked for. A route pattern,
+/// which [`bucket_shares_check`] fills in.
+///
+/// Shares a position with [`BUCKET_SHARE`]'s recipient; the two cannot meet,
+/// since a recipient always holds a colon.
+pub const BUCKET_SHARES_CHECK: &str = "/v1/buckets/{bucket_id}/shares/check";
+
+/// `DELETE`, signed with a portal token — withdraw one grant. A route pattern,
+/// which [`bucket_share`] fills in; the recipient is a [`crate::Recipient`].
+pub const BUCKET_SHARE: &str = "/v1/buckets/{bucket_id}/shares/{recipient}";
+
 /// `GET` — the conflicts alone, for the CLI and for monitoring.
 ///
 /// A projection of the same resolution [`BUCKETS`] returns, not a second view of
@@ -67,6 +84,9 @@ pub const CREDENTIAL_SCOPE: &str = "/v1/credentials/{access_key}/scope";
 pub const ALL: &[&str] = &[
     BUCKETS,
     BUCKET,
+    BUCKET_SHARES,
+    BUCKET_SHARES_CHECK,
+    BUCKET_SHARE,
     CONFLICTS,
     BROWSE,
     LOGIN,
@@ -84,6 +104,49 @@ const ACCESS_KEY: &str = "{access_key}";
 /// id, which the directory validates.
 pub fn bucket(bucket_id: &str) -> String {
     BUCKET.replace("{bucket_id}", bucket_id)
+}
+
+/// [`BUCKET_SHARES`] for one bucket.
+pub fn bucket_shares(bucket_id: &str) -> String {
+    BUCKET_SHARES.replace("{bucket_id}", bucket_id)
+}
+
+/// [`BUCKET_SHARES_CHECK`] for one bucket, with its query: `to` and, when one
+/// is asked about, `name`.
+pub fn bucket_shares_check(bucket_id: &str, to: &crate::Recipient, name: Option<&str>) -> String {
+    let mut path = format!(
+        "{}?to={}",
+        BUCKET_SHARES_CHECK.replace("{bucket_id}", bucket_id),
+        query_value(&to.to_string())
+    );
+    if let Some(name) = name {
+        path.push_str("&name=");
+        path.push_str(&query_value(name));
+    }
+    path
+}
+
+/// [`BUCKET_SHARE`] for one grant. A recipient is one path segment by its
+/// construction; a colon may stand in a segment as it is.
+pub fn bucket_share(bucket_id: &str, to: &crate::Recipient) -> String {
+    BUCKET_SHARE
+        .replace("{bucket_id}", bucket_id)
+        .replace("{recipient}", &to.to_string())
+}
+
+/// Percent-encode everything but RFC 3986's unreserved characters, as SigV4
+/// encodes a query value: whatever the client sends is what both sides
+/// canonicalise, with nothing left to either's discretion.
+fn query_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 /// [`CREDENTIAL`] for one key. Access keys are path-safe by their charset.
@@ -117,6 +180,21 @@ mod tests {
     fn a_key_route_is_filled_in_with_the_key() {
         assert_eq!(credential("alice-ci"), "/v1/credentials/alice-ci");
         assert_eq!(credential_rotate("robert.redl"), "/v1/credentials/robert.redl/rotate");
+    }
+
+    #[test]
+    fn a_share_route_is_filled_in_with_the_bucket_and_the_recipient() {
+        let bob = crate::Recipient::User("bob".into());
+        assert_eq!(bucket_shares("b-1"), "/v1/buckets/b-1/shares");
+        assert_eq!(bucket_share("b-1", &bob), "/v1/buckets/b-1/shares/user:bob");
+        assert_eq!(
+            bucket_shares_check("b-1", &bob, Some("data")),
+            "/v1/buckets/b-1/shares/check?to=user%3Abob&name=data"
+        );
+        assert_eq!(
+            bucket_shares_check("b-1", &crate::Recipient::Group("lab_x".into()), None),
+            "/v1/buckets/b-1/shares/check?to=group%3Alab_x"
+        );
     }
 
     #[test]

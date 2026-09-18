@@ -88,7 +88,6 @@ pub trait Invalidate: Send + Sync {
 /// the end of the cache's TTL. A trait so the share routes can be tested
 /// without a proxy.
 #[async_trait]
-#[expect(dead_code, reason = "the share routes arrive in phase 5.3")]
 pub trait InvalidatePerson: Send + Sync {
     async fn invalidate_uid(&self, uid: u32);
 }

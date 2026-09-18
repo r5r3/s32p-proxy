@@ -18,6 +18,7 @@ use crate::{
     host_pin::{self, ServerNames},
     login::{self, LoginState},
     registration::RegistrationState,
+    shares::SharesState,
     source_filter::SourceFilter,
 };
 
@@ -63,8 +64,8 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 #[derive(Clone, Copy, Debug)]
 pub struct PeerAddr(pub SocketAddr);
 
-/// The service: [`api::routes`], logout, the credential routes and the
-/// registration routes behind authentication and its per-uid limits; login
+/// The service: [`api::routes`], logout, the credential routes, the
+/// registration routes and the share routes behind authentication and its per-uid limits; login
 /// beside it, when a provider is configured; all of it behind the server-name
 /// pin, and that behind the request log.
 pub fn router(
@@ -74,6 +75,7 @@ pub fn router(
     names: ServerNames,
     credentials: Option<CredentialState>,
     registration: Option<RegistrationState>,
+    shares: Option<SharesState>,
 ) -> Router {
     let mut routes = api::routes(api_state).merge(login::logout_routes(auth_state.tokens.clone()));
     if let Some(credentials) = credentials {
@@ -81,6 +83,9 @@ pub fn router(
     }
     if let Some(registration) = registration {
         routes = routes.merge(crate::registration::routes(registration));
+    }
+    if let Some(shares) = shares {
+        routes = routes.merge(crate::shares::routes(shares));
     }
     let uid_limits = auth_state.uid_limits.clone();
     let authenticated = routes

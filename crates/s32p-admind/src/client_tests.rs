@@ -140,6 +140,11 @@ async fn serve(pki: &Pki) -> String {
 
 /// With `login`, the running user can also log in, with [`PASSWORD`].
 async fn serve_with(pki: &Pki, login: bool) -> String {
+    serve_all(pki, login, false).await
+}
+
+/// With `shares`, the share routes too, over a [`OneBucket`] store.
+async fn serve_all(pki: &Pki, login: bool, shares: bool) -> String {
     crate::install_crypto_provider();
     let tls = tls::server_config(&TlsConfig { cert: pki.cert.clone(), key: pki.key.clone() })
         .expect("server TLS");
@@ -165,7 +170,15 @@ async fn serve_with(pki: &Pki, login: bool) -> String {
         }
     });
     let names = crate::host_pin::ServerNames::new(&["127.0.0.1".to_string()]).unwrap();
-    let app = server::router(auth, ApiState::new(directory), login, names, None, None);
+    let shares = shares.then(|| {
+        crate::shares::SharesState::new(
+            Arc::new(OneBucket::default()),
+            directory.clone(),
+            login.clone(),
+            crate::config::SharingConfig::default(),
+        )
+    });
+    let app = server::router(auth, ApiState::new(directory), login, names, None, None, shares);
     tokio::spawn(server::serve(
         listener,
         tls,
@@ -245,4 +258,134 @@ async fn a_server_the_configured_ca_did_not_sign_is_refused() {
     let alice = Credentials::new(ACCESS_KEY, SECRET_KEY);
     let refused = client(&base, &other.ca).buckets(&alice).await;
     assert!(matches!(refused, Err(ClientError::Transport(_))), "{refused:?}");
+}
+
+/// The running user's bucket `mine`, as [`directory`] has it, in memory: enough
+/// of a store for the share routes' round trips.
+#[derive(Default)]
+struct OneBucket(std::sync::Mutex<Vec<s32p_directory::AclEntry>>);
+
+impl OneBucket {
+    fn doc(&self) -> s32p_directory::BucketDoc {
+        s32p_directory::BucketDoc {
+            id:         "mine".into(),
+            name:       "data".into(),
+            data_path:  "/m".into(),
+            acl:        self.0.lock().unwrap().clone(),
+            owner_uid:  Some(unsafe { libc::getuid() }),
+            created_at: None,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::buckets::BucketStore for OneBucket {
+    async fn get(&self, bucket_id: &str) -> anyhow::Result<Option<s32p_directory::BucketDoc>> {
+        Ok((bucket_id == "mine").then(|| self.doc()))
+    }
+
+    async fn create_owned(
+        &self,
+        _: u32,
+        _: &str,
+        _: &str,
+        _: Vec<s32p_directory::AclEntry>,
+    ) -> anyhow::Result<Option<String>> {
+        unreachable!()
+    }
+
+    async fn owned_names(&self, _: u32) -> anyhow::Result<Vec<String>> {
+        unreachable!()
+    }
+
+    async fn delete_owned(&self, _: &str, _: u32) -> anyhow::Result<bool> {
+        unreachable!()
+    }
+
+    async fn share(
+        &self,
+        _: &str,
+        _: u32,
+        principal: s32p_directory::Principal,
+        access: s32p_directory::AccessLevel,
+        share_as: Option<String>,
+        _: usize,
+    ) -> anyhow::Result<crate::buckets::ShareWrite> {
+        let mut doc = self.doc();
+        s32p_admin::put_grant(&mut doc, principal.clone(), access, share_as);
+        let entry = doc.acl.iter().find(|e| e.principal == principal).cloned().unwrap();
+        *self.0.lock().unwrap() = doc.acl;
+        Ok(crate::buckets::ShareWrite::Written(entry))
+    }
+
+    async fn unshare(
+        &self,
+        _: &str,
+        _: u32,
+        principal: &s32p_directory::Principal,
+    ) -> anyhow::Result<crate::buckets::Unshare> {
+        let mut acl = self.0.lock().unwrap();
+        let before = acl.len();
+        acl.retain(|e| e.principal != *principal);
+        Ok(if acl.len() == before {
+            crate::buckets::Unshare::NoSuchGrant
+        } else {
+            crate::buckets::Unshare::Removed
+        })
+    }
+
+    async fn group_share_names(&self, _: &str) -> anyhow::Result<Vec<(String, String)>> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn the_client_shares_checks_lists_and_withdraws_through_the_service() {
+    // What the round trip is for: a recipient is `group:<name>`, so the check's
+    // query carries an encoded colon and the withdrawal's path a bare one, and
+    // the client's signature has to be the one the service computes for both.
+    let Some(pki) = pki() else { return };
+    let base = serve_all(&pki, true, true).await;
+    let client = client(&base, &pki.ca);
+    let name = username_for_uid(unsafe { libc::getuid() }).unwrap().expect("own uid resolves");
+    let token = client
+        .login(&LoginRequest { username: name, password: PASSWORD.into() })
+        .await
+        .expect("POST /v1/auth/login");
+    let token = Credentials::from(&token);
+
+    // The running user's primary group is one NSS knows, and not the login
+    // group of this test service.
+    let gid = unsafe { libc::getgid() };
+    let group = s32p_directory::posix_groups::groups_for_user(
+        &username_for_uid(unsafe { libc::getuid() }).unwrap().unwrap(),
+        gid,
+    )
+    .unwrap()
+    .into_iter()
+    .find(|g| g != "s3-users" && s32p_directory::directory::layout::validate_group_name(g).is_ok())
+    .expect("the running user is in a group");
+    let to = s32p_api::Recipient::Group(group.clone());
+
+    let checked = client
+        .check_share(&token, "mine", &s32p_api::ShareCheckQuery { to: to.clone(), name: None })
+        .await
+        .expect("GET …/shares/check");
+    assert!(checked.available, "{checked:?}");
+
+    let request = s32p_api::ShareRequest {
+        to:       to.clone(),
+        access:   s32p_api::AccessLevel::ReadOnly,
+        share_as: None,
+        password: PASSWORD.into(),
+    };
+    let shared = client.share(&token, "mine", &request).await.expect("POST …/shares");
+    assert_eq!((shared.to.clone(), shared.share_as.clone()), (to.clone(), Some(checked.name)));
+
+    let listed = client.shares(&token, "mine").await.expect("GET …/shares");
+    assert_eq!(listed.shares, [shared]);
+
+    let revoked = client.revoke_share(&token, "mine", &to).await.expect("DELETE …/shares/{to}");
+    assert_eq!(revoked.to, to);
+    assert!(client.shares(&token, "mine").await.unwrap().shares.is_empty());
 }

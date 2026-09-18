@@ -188,7 +188,6 @@ impl Default for SharingConfig {
 
 impl SharingConfig {
     /// Whether a share to `group` is refused: listed, or the login group.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the share routes arrive in phase 5.3"))]
     pub fn denies_group(&self, group: &str, required_group: Option<&str>) -> bool {
         self.deny_groups
             .iter()

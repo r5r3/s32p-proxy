@@ -4,7 +4,7 @@ pub mod yaml;
 
 pub use openbao::{
     AppRoleCredentials, KeyIndexReport, NameIndexReport, OpenBaoAdmin, OpenBaoAuth, SetupResult,
-    StaleClaim, StaleKeyEntry, StaleKeyReason, StaleReason,
+    StaleClaim, StaleKeyEntry, StaleKeyReason, StaleReason, put_grant,
 };
 pub use s32p_directory::types::{AccessLevel, AclEntry, BucketDoc, Principal, UserDoc};
 pub use yaml::{

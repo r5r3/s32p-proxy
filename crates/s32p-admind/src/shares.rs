@@ -1,0 +1,1133 @@
+//! Sharing one's own bucket (companion §4.4, phase 5):
+//!
+//! - `GET /v1/buckets/{id}/shares` — the grants on it, for its owner.
+//! - `GET /v1/buckets/{id}/shares/check` — would a share reach its recipient
+//!   under a name, and if not, which name would. A portal token, no password,
+//!   so a client asks before it asks for one.
+//! - `POST /v1/buckets/{id}/shares` — share it. A portal token **and the
+//!   password**: a share is how a bucket's reach widens, and a web UI holding
+//!   its users' tokens must not be able to widen it for them (§8.6 measure 4,
+//!   and the phase-4.2 note on why registering needs the same).
+//! - `DELETE /v1/buckets/{id}/shares/{recipient}` — withdraw one grant. A portal
+//!   token, no password: it only narrows.
+//!
+//! # Who may be a recipient
+//!
+//! A person **who could log in here** — a passwd account, not root and not in
+//! `never_login`, in `auth.required_group` — named by username, stored by uid;
+//! or **a group that exists**, is not in `sharing.deny_groups` and is not the
+//! login group, which every person is in. The sharer need not be a member of
+//! it (decided for phase 5). Every other answer is one code,
+//! `invalid_recipient`, whichever rule failed. Nobody shares with themselves:
+//! their own grant is what they read their bucket through, and a share to it
+//! would replace it.
+//!
+//! # Order
+//!
+//! As for a registration (`crate::registration`): every refusal that does not
+//! depend on the password comes before it — the body, the name, the bucket
+//! being the caller's, the recipient, the name being free, the limit — so none
+//! of them costs a password attempt or waits out a login delay. The ownership
+//! and the limit are decided again inside the write (`BucketStore::share`),
+//! which is conditional on the version it read (phase 5.0).
+//!
+//! # After
+//!
+//! A share to or from a person reaches the proxy at once: it is told the uid
+//! (phase 5.2), drops what each of their keys was resolved to see and retires
+//! their workers. A group's members are not known to this service, so a group
+//! share takes effect when the proxy's bucket cache expires.
+//!
+//! **Not closed:** two shares made at once to one person under one name can
+//! both pass the check, and then one of them is shadowed for the recipient
+//! (§4.2) — hidden and reported, never re-pointing a name they use.
+
+use std::sync::Arc;
+
+use axum::{
+    Extension, Json, Router,
+    body::Bytes,
+    extract::{Path as UrlPath, Query, State, rejection::QueryRejection},
+    response::{IntoResponse, Response},
+    routing::{delete, get},
+};
+use http::StatusCode;
+use s32p_api::{
+    ErrorCode, Recipient, RevokedShare, ShareCheckQuery, ShareCheckResponse, ShareEntry,
+    ShareRequest, SharesResponse, paths,
+};
+use s32p_directory::{
+    AclEntry, BucketDoc, PersonDirectory, Principal, directory::layout::validate_group_name,
+    validate_bucket_name,
+};
+
+use crate::{
+    audit::Event,
+    auth::{self, Authenticated},
+    authorize,
+    buckets::{BucketStore, ShareWrite, Unshare},
+    config::SharingConfig,
+    login::LoginState,
+    proxy_channel::InvalidatePerson,
+    ratelimit::Place,
+    server::PeerAddr,
+    sharing::{self, NameCheck},
+};
+
+#[derive(Clone)]
+pub struct SharesState {
+    pub buckets:    Arc<dyn BucketStore>,
+    /// A recipient's view, for the name check: uncached, as every read here.
+    pub people:     Arc<dyn PersonDirectory>,
+    /// Login's rules, which a recipient is held to, and its password check.
+    /// `None` when no login provider is configured: then nothing can authorise
+    /// a share, and the routes that need it answer as routes that do not exist.
+    pub login:      Option<LoginState>,
+    /// The proxy's channel, told about a person whose grants changed. `None`:
+    /// the change reaches the proxy when its cache expires.
+    pub invalidate: Option<Arc<dyn InvalidatePerson>>,
+    pub cfg:        SharingConfig,
+    /// Whether NSS knows a group. Blocking; a field so a test can stand in.
+    pub groups:     fn(&str) -> anyhow::Result<bool>,
+    /// A username's uid, for withdrawing a grant from a person by name —
+    /// who need not be able to log in any more. Blocking, as above.
+    pub uids:       fn(&str) -> anyhow::Result<Option<u32>>,
+    /// A uid's username, for listing. Blocking, as above.
+    pub usernames:  fn(u32) -> Option<String>,
+}
+
+impl SharesState {
+    pub fn new(
+        buckets: Arc<dyn BucketStore>,
+        people: Arc<dyn PersonDirectory>,
+        login: Option<LoginState>,
+        cfg: SharingConfig,
+    ) -> Self {
+        Self {
+            buckets,
+            people,
+            login,
+            invalidate: None,
+            cfg,
+            groups: s32p_directory::posix_groups::group_exists,
+            uids: |name| Ok(s32p_directory::posix_users::ids_for_username(name)?.map(|ids| ids.uid)),
+            usernames: |uid| s32p_directory::posix_users::username_for_uid(uid).ok().flatten(),
+        }
+    }
+
+    pub fn with_invalidate(mut self, invalidate: Arc<dyn InvalidatePerson>) -> Self {
+        self.invalidate = Some(invalidate);
+        self
+    }
+}
+
+/// The routes, for behind authentication. Method fallbacks only: the paths are
+/// this module's alone, and a router-wide one could not be merged.
+pub fn routes(state: SharesState) -> Router {
+    Router::new()
+        .route(paths::BUCKET_SHARES, get(list).post(share).fallback(not_found))
+        .route(paths::BUCKET_SHARES_CHECK, get(check).fallback(not_found))
+        .route(paths::BUCKET_SHARE, delete(revoke).fallback(not_found))
+        .with_state(state)
+}
+
+async fn not_found() -> Response {
+    auth::reply(ErrorCode::NotFound)
+}
+
+/// Whom a share resolves to, once they are known to be someone it may be
+/// made to.
+struct Target {
+    principal: Principal,
+    /// The recipient as the answer names them: a person by their canonical
+    /// username.
+    shown:     Recipient,
+    /// The person's uid, to tell the proxy about. `None` for a group.
+    uid:       Option<u32>,
+}
+
+/// `GET /v1/buckets/{id}/shares`. Any credential of the owner's, as their
+/// bucket list is.
+async fn list(
+    State(state): State<SharesState>,
+    Extension(who): Extension<Authenticated>,
+    UrlPath(bucket_id): UrlPath<String>,
+) -> Response {
+    let bucket = match owned(&state, &bucket_id, who.uid).await {
+        Ok(Some(bucket)) => bucket,
+        Ok(None) => return auth::reply(ErrorCode::NotFound),
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "reading a bucket's shares failed");
+            return auth::reply(ErrorCode::Internal);
+        }
+    };
+    let grants: Vec<AclEntry> = bucket
+        .acl
+        .into_iter()
+        .filter(|e| e.principal != Principal::Uid { uid: who.uid })
+        .collect();
+    let usernames = state.usernames;
+    // NSS off the async workers, all of it in one go.
+    let shares = tokio::task::spawn_blocking(move || {
+        let mut shares: Vec<ShareEntry> = grants
+            .into_iter()
+            .map(|e| ShareEntry {
+                to:         match e.principal {
+                    Principal::Uid { uid } => {
+                        usernames(uid).map_or(Recipient::Uid(uid), Recipient::User)
+                    }
+                    Principal::GroupName { name } => Recipient::Group(name),
+                    Principal::AccessKey { access_key } => Recipient::Key(access_key),
+                },
+                access:     e.access,
+                share_as:   e.share_as,
+                created_at: e.created_at,
+            })
+            .collect();
+        shares.sort_by_key(|s| s.to.to_string());
+        shares
+    })
+    .await;
+    match shares {
+        Ok(shares) => Json(SharesResponse { shares }).into_response(),
+        Err(e) => {
+            tracing::warn!(error = %e, "naming a bucket's recipients did not finish");
+            auth::reply(ErrorCode::Internal)
+        }
+    }
+}
+
+/// `GET /v1/buckets/{id}/shares/check?to=…&name=…`.
+async fn check(
+    State(state): State<SharesState>,
+    Extension(who): Extension<Authenticated>,
+    peer: Option<Extension<PeerAddr>>,
+    UrlPath(bucket_id): UrlPath<String>,
+    query: Result<Query<ShareCheckQuery>, QueryRejection>,
+) -> Response {
+    let mut event = Event::for_caller("bucket.share_check", peer.map(|p| p.0.0), &who);
+    event.target = Some(bucket_id.clone());
+    let login = match authorize::provider(state.login.as_ref(), &who, &event) {
+        Ok(login) => login,
+        Err(refused) => return refused,
+    };
+    let Ok(Query(query)) = query else {
+        return event.refuse(ErrorCode::MalformedRequest, "not a share check");
+    };
+    let bucket = match owned(&state, &bucket_id, who.uid).await {
+        Ok(Some(bucket)) => bucket,
+        Ok(None) => return event.refuse(ErrorCode::NotFound, "no such bucket of the caller's"),
+        Err(e) => return failed(&event, "reading the bucket failed", &e),
+    };
+    let target = match recipient(&state, login, &query.to, who.uid, &event).await {
+        Ok(target) => target,
+        Err(refused) => return refused,
+    };
+    let name = query
+        .name
+        .unwrap_or_else(|| sharing::default_share_name(&target.principal, &bucket.name));
+    if validate_bucket_name(&name).is_err() {
+        return event.refuse(ErrorCode::InvalidBucketName, "the name cannot be a bucket's");
+    }
+    let answer = match name_check(&state, &target, &bucket.id, &name).await {
+        Ok(answer) => answer,
+        Err(e) => return failed(&event, "checking the recipient's names failed", &e),
+    };
+    // A probe of someone's namespace, so it is recorded like a change is.
+    event.succeed(StatusCode::OK);
+    let (available, suggestion) = match answer {
+        NameCheck::Free => (true, None),
+        NameCheck::Taken { suggestion } => (false, suggestion),
+    };
+    Json(ShareCheckResponse { name, available, suggestion }).into_response()
+}
+
+/// `POST /v1/buckets/{id}/shares`.
+async fn share(
+    State(state): State<SharesState>,
+    Extension(who): Extension<Authenticated>,
+    UrlPath(bucket_id): UrlPath<String>,
+    peer: Option<Extension<PeerAddr>>,
+    place: Option<Extension<Place>>,
+    body: Bytes,
+) -> Response {
+    let mut event = Event::for_caller("bucket.share", peer.map(|p| p.0.0), &who);
+    event.target = Some(bucket_id.clone());
+    let login = match authorize::provider(state.login.as_ref(), &who, &event) {
+        Ok(login) => login,
+        Err(refused) => return refused,
+    };
+    let Ok(ShareRequest { to, access, share_as, password }) = serde_json::from_slice(&body) else {
+        return event.refuse(ErrorCode::MalformedRequest, "not a share request");
+    };
+    if share_as.as_deref().is_some_and(|name| validate_bucket_name(name).is_err()) {
+        return event.refuse(ErrorCode::InvalidBucketName, "the name cannot be a bucket's");
+    }
+    let bucket = match owned(&state, &bucket_id, who.uid).await {
+        Ok(Some(bucket)) => bucket,
+        Ok(None) => return event.refuse(ErrorCode::NotFound, "no such bucket of the caller's"),
+        Err(e) => return failed(&event, "reading the bucket failed", &e),
+    };
+    let target = match recipient(&state, login, &to, who.uid, &event).await {
+        Ok(target) => target,
+        Err(refused) => return refused,
+    };
+    event.target = Some(format!("{} to {}", bucket.id, target.shown));
+
+    // What is stored: a chosen name as chosen; for a group, the prefixed
+    // default, which resolution would not produce by itself; for a person,
+    // nothing, so the share follows a rename of the bucket.
+    let stored = match (&share_as, &target.principal) {
+        (Some(name), _) => Some(name.clone()),
+        (None, Principal::GroupName { .. }) => {
+            Some(sharing::default_share_name(&target.principal, &bucket.name))
+        }
+        (None, _) => None,
+    };
+    let offered = stored.clone().unwrap_or_else(|| bucket.name.clone());
+    match name_check(&state, &target, &bucket.id, &offered).await {
+        Ok(NameCheck::Free) => {}
+        Ok(NameCheck::Taken { .. }) => {
+            return event.refuse(ErrorCode::ShareNameTaken, "the recipient has the name");
+        }
+        Err(e) => return failed(&event, "checking the recipient's names failed", &e),
+    }
+    let max = state.cfg.max_shares_per_bucket as usize;
+    let replaces = bucket.acl.iter().any(|e| e.principal == target.principal);
+    if !replaces && bucket.acl.len() >= max {
+        return event.refuse(ErrorCode::TooManyShares, "the bucket is at max_shares_per_bucket");
+    }
+
+    if let Err(refused) =
+        authorize::recheck(login, &who, &password, place.as_deref(), &mut event).await
+    {
+        return refused;
+    }
+    drop(password);
+
+    let written = state
+        .buckets
+        .share(&bucket.id, who.uid, target.principal.clone(), access, stored, max)
+        .await;
+    let entry = match written {
+        Ok(ShareWrite::Written(entry)) => entry,
+        // Handed to somebody else, or removed, since it was read.
+        Ok(ShareWrite::NotTheirs) => {
+            return event.refuse(ErrorCode::NotFound, "no longer a bucket of the caller's");
+        }
+        Ok(ShareWrite::TooMany) => {
+            return event.refuse(ErrorCode::TooManyShares, "the bucket filled up meanwhile");
+        }
+        Err(e) => return failed(&event, "storing the share failed", &e),
+    };
+    if let (Some(uid), Some(channel)) = (target.uid, &state.invalidate) {
+        channel.invalidate_uid(uid).await;
+    }
+    event.succeed(StatusCode::CREATED);
+    tracing::info!(
+        uid = who.uid,
+        bucket_id = %bucket.id,
+        to = %target.shown,
+        access = ?entry.access,
+        share_as = entry.share_as.as_deref(),
+        "a bucket was shared"
+    );
+    let shared = ShareEntry {
+        to:         target.shown,
+        access:     entry.access,
+        share_as:   entry.share_as,
+        created_at: entry.created_at,
+    };
+    (StatusCode::CREATED, Json(shared)).into_response()
+}
+
+/// `DELETE /v1/buckets/{id}/shares/{recipient}`.
+async fn revoke(
+    State(state): State<SharesState>,
+    Extension(who): Extension<Authenticated>,
+    UrlPath((bucket_id, recipient)): UrlPath<(String, String)>,
+    peer: Option<Extension<PeerAddr>>,
+) -> Response {
+    let mut event = Event::for_caller("bucket.unshare", peer.map(|p| p.0.0), &who);
+    event.target = Some(format!("{bucket_id} to {recipient}"));
+    if let Err(refused) = authorize::provider(state.login.as_ref(), &who, &event) {
+        return refused;
+    }
+    let Ok(to) = recipient.parse::<Recipient>() else {
+        return event.refuse(ErrorCode::MalformedRequest, "not a recipient");
+    };
+    // By name through passwd, but not held to login's rules: a grant to
+    // somebody who can no longer log in is exactly one to be able to withdraw.
+    let principal = match &to {
+        Recipient::User(name) => {
+            let (uids, name) = (state.uids, name.clone());
+            match tokio::task::spawn_blocking(move || uids(&name)).await {
+                Ok(Ok(Some(uid))) => Principal::Uid { uid },
+                Ok(Ok(None)) => return event.refuse(ErrorCode::NotFound, "no such user"),
+                Ok(Err(e)) => return failed(&event, "looking up the username failed", &e),
+                Err(e) => {
+                    return failed(&event, "looking up the username failed", &e.into());
+                }
+            }
+        }
+        Recipient::Uid(uid) => Principal::Uid { uid: *uid },
+        Recipient::Group(name) => Principal::GroupName { name: name.clone() },
+        Recipient::Key(key) => Principal::AccessKey { access_key: key.clone() },
+    };
+    // Their own grant is how they read their bucket, not a share of it.
+    if principal == (Principal::Uid { uid: who.uid }) {
+        return event.refuse(ErrorCode::InvalidRecipient, "the caller's own grant");
+    }
+    match state.buckets.unshare(&bucket_id, who.uid, &principal).await {
+        Ok(Unshare::Removed) => {}
+        Ok(Unshare::NoSuchGrant | Unshare::NotTheirs) => {
+            return event.refuse(ErrorCode::NotFound, "no such grant on a bucket of the caller's");
+        }
+        Err(e) => return failed(&event, "withdrawing the share failed", &e),
+    }
+    if let (Principal::Uid { uid }, Some(channel)) = (&principal, &state.invalidate) {
+        channel.invalidate_uid(*uid).await;
+    }
+    event.succeed(StatusCode::OK);
+    tracing::info!(uid = who.uid, bucket_id = %bucket_id, to = %to, "a share was withdrawn");
+    Json(RevokedShare { to }).into_response()
+}
+
+/// The bucket, if `uid` owns it. Not theirs and not there are the same answer.
+async fn owned(
+    state: &SharesState,
+    bucket_id: &str,
+    uid: u32,
+) -> anyhow::Result<Option<BucketDoc>> {
+    Ok(state.buckets.get(bucket_id).await?.filter(|b| b.owner_uid == Some(uid)))
+}
+
+/// Whom `to` names, if a share may be made to them.
+#[expect(
+    clippy::result_large_err,
+    reason = "the refusal is the response itself, built once per refused request"
+)]
+async fn recipient(
+    state: &SharesState,
+    login: &LoginState,
+    to: &Recipient,
+    caller: u32,
+    event: &Event,
+) -> Result<Target, Response> {
+    let refuse = |reason| Err(event.refuse(ErrorCode::InvalidRecipient, reason));
+    match to {
+        Recipient::User(name) => match login.could_log_in(name).await {
+            Ok(Some(person)) if person.uid == caller => refuse("the caller themselves"),
+            Ok(Some(person)) => Ok(Target {
+                principal: Principal::Uid { uid: person.uid },
+                shown:     Recipient::User(person.username),
+                uid:       Some(person.uid),
+            }),
+            Ok(None) => refuse("not a person who could log in"),
+            Err(e) => Err(failed(event, "looking up the recipient failed", &e)),
+        },
+        Recipient::Group(name) => {
+            if validate_group_name(name).is_err() {
+                return refuse("not a group name");
+            }
+            if state.cfg.denies_group(name, Some(&login.required_group)) {
+                return refuse("a group the site does not share with");
+            }
+            let (groups, lookup) = (state.groups, name.clone());
+            match tokio::task::spawn_blocking(move || groups(&lookup)).await {
+                Ok(Ok(true)) => Ok(Target {
+                    principal: Principal::GroupName { name: name.clone() },
+                    shown:     to.clone(),
+                    uid:       None,
+                }),
+                Ok(Ok(false)) => refuse("no such group"),
+                Ok(Err(e)) => Err(failed(event, "looking up the group failed", &e)),
+                Err(e) => Err(failed(event, "looking up the group failed", &e.into())),
+            }
+        }
+        // Listed, and withdrawable, but never made.
+        Recipient::Uid(_) | Recipient::Key(_) => refuse("not a kind a share is made to"),
+    }
+}
+
+/// §4.4: the recipient's own view for a person, the group's own grants for a
+/// group.
+async fn name_check(
+    state: &SharesState,
+    target: &Target,
+    bucket_id: &str,
+    name: &str,
+) -> anyhow::Result<NameCheck> {
+    match (&target.principal, target.uid) {
+        (Principal::GroupName { name: group }, _) => {
+            let existing = state.buckets.group_share_names(group).await?;
+            Ok(sharing::check_group_share(&existing, bucket_id, name))
+        }
+        (_, Some(uid)) => match state.people.buckets_for_uid(uid).await? {
+            Some(view) => Ok(sharing::check_user_share(&view, bucket_id, name)),
+            // Checked to exist a moment ago; gone now, and so is every name.
+            None => Ok(NameCheck::Free),
+        },
+        _ => Ok(NameCheck::Free),
+    }
+}
+
+fn failed(event: &Event, what: &'static str, error: &anyhow::Error) -> Response {
+    tracing::warn!(action = event.action, error = %format!("{error:#}"), "{what}");
+    event.refuse(ErrorCode::Internal, what)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, sync::Mutex, time::SystemTime};
+
+    use axum::body::Body;
+    use http::Request;
+    use s32p_api::ApiError;
+    use s32p_directory::{AccessLevel, BucketView, NameSource, Resolved};
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::{
+        api::ApiState,
+        auth::AuthState,
+        config::{PortalTokenConfig, RateLimitConfig},
+        host_pin::ServerNames,
+        provider::Person,
+        static_users::StaticUsers,
+        tokens::PortalTokens,
+    };
+
+    const ALICE: u32 = 4242;
+    const BOB: u32 = 4343;
+    const CAROL: u32 = 4444;
+    const GONE: u32 = 9999;
+    const PASSWORD: &str = "correct horse";
+    const KEY: &str = "alice";
+    const KEY_SECRET: &str = "alice-secret";
+
+    /// Who NSS knows: alice and bob may log in; carol is outside the login
+    /// group; `storage-admin` is barred by config and root always.
+    fn accounts(username: &str) -> anyhow::Result<Option<Person>> {
+        let person = |username: &str, uid, groups: &[&str]| Person {
+            username: username.to_string(),
+            uid,
+            groups: groups.iter().map(|g| g.to_string()).collect(),
+        };
+        Ok(match username {
+            "alice" => Some(person("alice", ALICE, &["s3-users"])),
+            "bob" | "Bob" => Some(person("bob", BOB, &["s3-users", "physics"])),
+            "carol" => Some(person("carol", CAROL, &[])),
+            "storage-admin" => Some(person("storage-admin", 5000, &["s3-users"])),
+            "root" => Some(person("root", 0, &["s3-users"])),
+            _ => None,
+        })
+    }
+
+    fn groups(name: &str) -> anyhow::Result<bool> {
+        Ok(matches!(name, "physics" | "chemistry" | "s3-users" | "users"))
+    }
+
+    fn uids(name: &str) -> anyhow::Result<Option<u32>> {
+        Ok(match name {
+            "bob" => Some(BOB),
+            "carol" => Some(CAROL),
+            _ => None,
+        })
+    }
+
+    fn usernames(uid: u32) -> Option<String> {
+        match uid {
+            BOB => Some("bob".into()),
+            CAROL => Some("carol".into()),
+            _ => None,
+        }
+    }
+
+    /// Buckets in memory, with the checks the real store makes inside its
+    /// write.
+    #[derive(Default)]
+    struct Memory(Mutex<HashMap<String, BucketDoc>>);
+
+    impl Memory {
+        fn doc(&self, id: &str) -> BucketDoc {
+            self.0.lock().unwrap()[id].clone()
+        }
+
+        fn grant(&self, id: &str, principal: &Principal) -> Option<AclEntry> {
+            self.doc(id).acl.into_iter().find(|e| e.principal == *principal)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BucketStore for Memory {
+        async fn get(&self, bucket_id: &str) -> anyhow::Result<Option<BucketDoc>> {
+            Ok(self.0.lock().unwrap().get(bucket_id).cloned())
+        }
+
+        async fn create_owned(
+            &self,
+            _: u32,
+            _: &str,
+            _: &str,
+            _: Vec<AclEntry>,
+        ) -> anyhow::Result<Option<String>> {
+            unreachable!("sharing registers nothing")
+        }
+
+        async fn owned_names(&self, _: u32) -> anyhow::Result<Vec<String>> {
+            unreachable!("sharing registers nothing")
+        }
+
+        async fn delete_owned(&self, _: &str, _: u32) -> anyhow::Result<bool> {
+            unreachable!("sharing registers nothing")
+        }
+
+        async fn share(
+            &self,
+            bucket_id: &str,
+            owner_uid: u32,
+            principal: Principal,
+            access: AccessLevel,
+            share_as: Option<String>,
+            max_grants: usize,
+        ) -> anyhow::Result<ShareWrite> {
+            let mut docs = self.0.lock().unwrap();
+            let Some(bucket) = docs.get_mut(bucket_id).filter(|b| b.owner_uid == Some(owner_uid))
+            else {
+                return Ok(ShareWrite::NotTheirs);
+            };
+            if !bucket.acl.iter().any(|e| e.principal == principal)
+                && bucket.acl.len() >= max_grants
+            {
+                return Ok(ShareWrite::TooMany);
+            }
+            s32p_admin::put_grant(bucket, principal.clone(), access, share_as);
+            Ok(ShareWrite::Written(
+                bucket.acl.iter().find(|e| e.principal == principal).cloned().unwrap(),
+            ))
+        }
+
+        async fn unshare(
+            &self,
+            bucket_id: &str,
+            owner_uid: u32,
+            principal: &Principal,
+        ) -> anyhow::Result<Unshare> {
+            let mut docs = self.0.lock().unwrap();
+            let Some(bucket) = docs.get_mut(bucket_id).filter(|b| b.owner_uid == Some(owner_uid))
+            else {
+                return Ok(Unshare::NotTheirs);
+            };
+            let before = bucket.acl.len();
+            bucket.acl.retain(|e| e.principal != *principal);
+            Ok(if bucket.acl.len() == before { Unshare::NoSuchGrant } else { Unshare::Removed })
+        }
+
+        async fn group_share_names(&self, group: &str) -> anyhow::Result<Vec<(String, String)>> {
+            let principal = Principal::GroupName { name: group.to_string() };
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .values()
+                .filter_map(|b| {
+                    let e = b.acl.iter().find(|e| e.principal == principal)?;
+                    Some((b.id.clone(), e.share_as.clone().unwrap_or_else(|| b.name.clone())))
+                })
+                .collect())
+        }
+    }
+
+    /// Bob already has a bucket of his own called `data`, and `data-2`.
+    struct People;
+
+    #[async_trait::async_trait]
+    impl PersonDirectory for People {
+        async fn buckets_for_uid(&self, uid: u32) -> anyhow::Result<Option<Resolved>> {
+            let view = |id: &str, name: &str| BucketView {
+                bucket_id:   id.into(),
+                bucket_name: name.into(),
+                data_path:   format!("/data/{id}"),
+                access:      AccessLevel::ReadWrite,
+                owner_uid:   Some(uid),
+                name_source: NameSource::Owner,
+            };
+            Ok(Some(Resolved {
+                views:    if uid == BOB {
+                    vec![view("b-bobs", "data"), view("b-bobs-2", "data-2")]
+                } else {
+                    vec![]
+                },
+                shadowed: vec![],
+            }))
+        }
+    }
+
+    #[derive(Default)]
+    struct Told(Mutex<Vec<u32>>);
+
+    #[async_trait::async_trait]
+    impl InvalidatePerson for Told {
+        async fn invalidate_uid(&self, uid: u32) {
+            self.0.lock().unwrap().push(uid);
+        }
+    }
+
+    impl Told {
+        fn seen(&self) -> Vec<u32> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    struct Service {
+        router:  Router,
+        tokens:  Arc<PortalTokens>,
+        buckets: Arc<Memory>,
+        told:    Arc<Told>,
+    }
+
+    fn own_bucket(id: &str, name: &str, owner: u32) -> BucketDoc {
+        BucketDoc {
+            id:         id.into(),
+            name:       name.into(),
+            data_path:  format!("/data/{id}"),
+            acl:        vec![AclEntry {
+                principal:  Principal::Uid { uid: owner },
+                access:     AccessLevel::ReadWrite,
+                share_as:   None,
+                created_at: Some(1),
+            }],
+            owner_uid:  Some(owner),
+            created_at: Some(1),
+        }
+    }
+
+    fn service_with(cfg: SharingConfig) -> Service {
+        let yaml = format!(
+            "version: 1\nusers:\n  - access_key: {KEY}\n    secret_key: {KEY_SECRET}\n    \
+             username: alice\n    uid: {ALICE}\n    gid: {ALICE}\nbuckets: []\n"
+        );
+        let dir = Arc::new(s32p_directory::yaml::YamlDirectory::from_str(&yaml).unwrap());
+        let tokens = Arc::new(PortalTokens::new(&PortalTokenConfig::default()));
+        let auth = AuthState::new(dir.clone(), tokens.clone(), &RateLimitConfig::default());
+        let users = format!(
+            "users:\n  - username: alice\n    password: {PASSWORD}\n    uid: {ALICE}\n    \
+             groups: [s3-users]\n"
+        );
+        let login = LoginState {
+            provider: Arc::new(StaticUsers::from_yaml_str(&users).unwrap()),
+            tokens: tokens.clone(),
+            limits: auth.limits.clone(),
+            auth: auth.clone(),
+            required_group: "s3-users".into(),
+            never_login: Arc::from(vec!["storage-admin".to_string()]),
+            accounts,
+        };
+        let buckets = Arc::new(Memory::default());
+        for bucket in [
+            own_bucket("b-mine", "runs", ALICE),
+            own_bucket("b-data", "data", ALICE),
+            own_bucket("b-theirs", "theirs", BOB),
+        ] {
+            buckets.0.lock().unwrap().insert(bucket.id.clone(), bucket);
+        }
+        let told = Arc::new(Told::default());
+        let mut state =
+            SharesState::new(buckets.clone(), Arc::new(People), Some(login.clone()), cfg)
+                .with_invalidate(told.clone());
+        state.groups = groups;
+        state.uids = uids;
+        state.usernames = usernames;
+        let names = ServerNames::new(&["admind.example".to_string()]).unwrap();
+        let router = crate::server::router(
+            auth,
+            ApiState::new(dir),
+            Some(login),
+            names,
+            None,
+            None,
+            Some(state),
+        );
+        Service { router, tokens, buckets, told }
+    }
+
+    fn service() -> Service {
+        service_with(SharingConfig {
+            max_shares_per_bucket: 100,
+            deny_groups:           vec!["users".into()],
+        })
+    }
+
+    fn token(service: &Service) -> (String, String) {
+        let token = service.tokens.issue(ALICE, "alice").unwrap();
+        (token.access_key, token.secret_key)
+    }
+
+    fn long_term() -> (String, String) {
+        (KEY.to_string(), KEY_SECRET.to_string())
+    }
+
+    fn signed(
+        method: &str,
+        path: &str,
+        body: &str,
+        (key, secret): &(String, String),
+    ) -> Request<Body> {
+        let mut request = http::Request::builder()
+            .method(method)
+            .uri(format!("https://admind.example:8081{path}"))
+            .body(body.as_bytes().to_vec())
+            .unwrap();
+        s32p_support::sign_request(&mut request, key, secret, "us-east-1", "s3", SystemTime::now())
+            .unwrap();
+        let (mut parts, body) = request.into_parts();
+        parts.uri = path.parse().unwrap();
+        Request::from_parts(parts, Body::from(body))
+    }
+
+    async fn answer(service: &Service, request: Request<Body>) -> (StatusCode, Vec<u8>) {
+        let response = service.router.clone().oneshot(request).await.expect("infallible");
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16).await.unwrap().to_vec();
+        (status, body)
+    }
+
+    fn code(body: &[u8]) -> ErrorCode {
+        serde_json::from_slice::<ApiError>(body)
+            .unwrap_or_else(|_| panic!("an error body: {}", String::from_utf8_lossy(body)))
+            .error
+    }
+
+    fn share_body(to: &str, share_as: Option<&str>, password: &str) -> String {
+        match share_as {
+            Some(name) => format!(
+                r#"{{"to":"{to}","access":"read_only","share_as":"{name}","password":"{password}"}}"#
+            ),
+            None => format!(r#"{{"to":"{to}","access":"read_only","password":"{password}"}}"#),
+        }
+    }
+
+    async fn share_as(
+        service: &Service,
+        bucket: &str,
+        to: &str,
+        name: Option<&str>,
+        password: &str,
+    ) -> (StatusCode, Vec<u8>) {
+        let body = share_body(to, name, password);
+        answer(service, signed("POST", &paths::bucket_shares(bucket), &body, &token(service))).await
+    }
+
+    async fn check(service: &Service, bucket: &str, to: &str, name: Option<&str>) -> Response {
+        let to: Recipient = to.parse().unwrap();
+        let path = paths::bucket_shares_check(bucket, &to, name);
+        service
+            .router
+            .clone()
+            .oneshot(signed("GET", &path, "", &token(service)))
+            .await
+            .unwrap()
+    }
+
+    async fn checked(
+        service: &Service,
+        bucket: &str,
+        to: &str,
+        name: Option<&str>,
+    ) -> ShareCheckResponse {
+        let response = check(service, bucket, to, name).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_share_to_a_person_is_stored_by_uid_and_told_to_the_proxy() {
+        let service = service();
+        let (status, body) = share_as(&service, "b-mine", "user:Bob", None, PASSWORD).await;
+        assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&body));
+        let shared: ShareEntry = serde_json::from_slice(&body).unwrap();
+        // Named as the system spells them, whatever was typed.
+        assert_eq!(shared.to, Recipient::User("bob".into()));
+        assert_eq!(shared.access, AccessLevel::ReadOnly);
+        // A person's default is no stored name, so the share follows a rename.
+        assert_eq!(shared.share_as, None);
+
+        let stored = service.buckets.grant("b-mine", &Principal::Uid { uid: BOB }).unwrap();
+        assert_eq!((stored.access, stored.share_as), (AccessLevel::ReadOnly, None));
+        assert_eq!(service.told.seen(), [BOB], "the proxy is told about bob, at once");
+
+        // The owner lists it; their own grant is not a share and is not listed.
+        let (status, body) =
+            answer(&service, signed("GET", &paths::bucket_shares("b-mine"), "", &long_term()))
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        let listed: SharesResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            listed.shares.iter().map(|s| s.to.to_string()).collect::<Vec<_>>(),
+            ["user:bob"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_re_share_changes_the_grant_and_keeps_its_age() {
+        let service = service();
+        share_as(&service, "b-mine", "user:bob", None, PASSWORD).await;
+        let bob = Principal::Uid { uid: BOB };
+        service
+            .buckets
+            .0
+            .lock()
+            .unwrap()
+            .get_mut("b-mine")
+            .unwrap()
+            .acl
+            .iter_mut()
+            .for_each(|e| {
+                if e.principal == bob {
+                    e.created_at = Some(7);
+                }
+            });
+        let body = share_body("user:bob", Some("alices-runs"), PASSWORD)
+            .replace("read_only", "read_write");
+        let (status, _) = answer(
+            &service,
+            signed("POST", &paths::bucket_shares("b-mine"), &body, &token(&service)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let stored = service.buckets.grant("b-mine", &bob).unwrap();
+        assert_eq!(
+            (stored.access, stored.share_as.as_deref(), stored.created_at),
+            (AccessLevel::ReadWrite, Some("alices-runs"), Some(7))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_group_share_stores_the_prefixed_default_and_tells_nobody() {
+        let service = service();
+        let (status, body) = share_as(&service, "b-mine", "group:physics", None, PASSWORD).await;
+        assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&body));
+        let stored = service
+            .buckets
+            .grant("b-mine", &Principal::GroupName { name: "physics".into() })
+            .unwrap();
+        // Stored, since resolution would not produce it by itself (§4.3).
+        assert_eq!(stored.share_as.as_deref(), Some("physics-runs"));
+        assert!(service.told.seen().is_empty(), "a group's members are not this service's to name");
+
+        // The group's own grants are what a second share to it is checked
+        // against: the same name for another bucket is taken.
+        let second = checked(&service, "b-data", "group:physics", Some("physics-runs")).await;
+        assert_eq!(
+            (second.available, second.suggestion.as_deref()),
+            (false, Some("physics-runs-2"))
+        );
+    }
+
+    #[tokio::test]
+    async fn nobody_but_a_person_who_could_log_in_or_an_allowed_group_is_a_recipient() {
+        let service = service();
+        for to in [
+            "user:carol",         // outside the login group
+            "user:storage-admin", // never_login
+            "user:root",
+            "user:nobody-here", // no passwd account
+            "user:alice",       // the caller themselves
+            "group:users",      // deny_groups
+            "group:s3-users",   // the login group, listed or not
+            "group:nonesuch",   // not a group NSS knows
+            "group:bad name",   // not a group name at all
+            "uid:4343",         // listed and withdrawable, never made
+            "key:AKIA1",
+        ] {
+            // The check answers first, so a client learns before the password.
+            let refused = check(&service, "b-mine", to, None).await;
+            assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY, "{to}");
+            let (status, body) = share_as(&service, "b-mine", to, None, PASSWORD).await;
+            assert_eq!(
+                (status, code(&body)),
+                (StatusCode::UNPROCESSABLE_ENTITY, ErrorCode::InvalidRecipient),
+                "{to}"
+            );
+        }
+        // Not a member of it, and still allowed (decided for phase 5).
+        let (status, _) = share_as(&service, "b-mine", "group:chemistry", None, PASSWORD).await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn a_taken_name_is_answered_by_the_check_and_refused_before_the_password() {
+        let service = service();
+        // Bob has `data` and `data-2` of his own.
+        let answer_ = checked(&service, "b-data", "user:bob", None).await;
+        assert_eq!(
+            (answer_.name.as_str(), answer_.available, answer_.suggestion.as_deref()),
+            ("data", false, Some("data-3"))
+        );
+        let free = checked(&service, "b-data", "user:bob", Some("alices-data")).await;
+        assert!(free.available && free.suggestion.is_none());
+
+        // Refused before the password is looked at: a wrong one gets the same
+        // answer, and costs no attempt.
+        let (status, body) = share_as(&service, "b-data", "user:bob", None, "wrong").await;
+        assert_eq!((status, code(&body)), (StatusCode::CONFLICT, ErrorCode::ShareNameTaken));
+        assert!(service.buckets.grant("b-data", &Principal::Uid { uid: BOB }).is_none());
+
+        // Under the free name, it lands.
+        let (status, _) =
+            share_as(&service, "b-data", "user:bob", Some("alices-data"), PASSWORD).await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_with_a_portal_token_and_the_password_shares() {
+        let service = service();
+        // Somebody else's bucket and one that does not exist: one answer, and
+        // for the check too.
+        for bucket in ["b-theirs", "b-nothing"] {
+            let (status, body) = share_as(&service, bucket, "user:bob", None, PASSWORD).await;
+            assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, ErrorCode::NotFound));
+            assert_eq!(
+                check(&service, bucket, "user:bob", None).await.status(),
+                StatusCode::NOT_FOUND
+            );
+            let (status, _) =
+                answer(&service, signed("GET", &paths::bucket_shares(bucket), "", &long_term()))
+                    .await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+
+        let (status, body) = share_as(&service, "b-mine", "user:bob", None, "wrong").await;
+        assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, ErrorCode::InvalidPassword));
+
+        let body = share_body("user:bob", None, PASSWORD);
+        let (_, body) =
+            answer(&service, signed("POST", &paths::bucket_shares("b-mine"), &body, &long_term()))
+                .await;
+        assert_eq!(code(&body), ErrorCode::PortalTokenRequired);
+        let path = paths::bucket_shares_check("b-mine", &Recipient::User("bob".into()), None);
+        let (_, body) = answer(&service, signed("GET", &path, "", &long_term())).await;
+        assert_eq!(code(&body), ErrorCode::PortalTokenRequired, "a probe needs a token too");
+
+        assert!(service.buckets.grant("b-mine", &Principal::Uid { uid: BOB }).is_none());
+        assert!(service.told.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_bucket_at_its_limit_takes_no_new_recipient_but_a_changed_one() {
+        // The owner's grant plus one.
+        let service =
+            service_with(SharingConfig { max_shares_per_bucket: 2, deny_groups: vec![] });
+        assert_eq!(
+            share_as(&service, "b-mine", "user:bob", None, PASSWORD).await.0,
+            StatusCode::CREATED
+        );
+        let (status, body) = share_as(&service, "b-mine", "group:physics", None, PASSWORD).await;
+        assert_eq!((status, code(&body)), (StatusCode::CONFLICT, ErrorCode::TooManyShares));
+        let (status, _) = share_as(&service, "b-mine", "user:bob", Some("renamed"), PASSWORD).await;
+        assert_eq!(status, StatusCode::CREATED, "replacing a grant adds none");
+    }
+
+    #[tokio::test]
+    async fn a_share_is_withdrawn_by_name_by_uid_or_as_a_group_with_the_token_alone() {
+        let service = service();
+        share_as(&service, "b-mine", "user:bob", None, PASSWORD).await;
+        share_as(&service, "b-mine", "group:physics", None, PASSWORD).await;
+        // A grant to somebody passwd no longer knows, as an operator left it.
+        service.buckets.0.lock().unwrap().get_mut("b-mine").unwrap().acl.push(AclEntry {
+            principal:  Principal::Uid { uid: GONE },
+            access:     AccessLevel::ReadOnly,
+            share_as:   None,
+            created_at: None,
+        });
+        let (_, body) =
+            answer(&service, signed("GET", &paths::bucket_shares("b-mine"), "", &long_term()))
+                .await;
+        let listed: SharesResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            listed.shares.iter().map(|s| s.to.to_string()).collect::<Vec<_>>(),
+            ["group:physics", "uid:9999", "user:bob"]
+        );
+        service.told.0.lock().unwrap().clear();
+
+        let revoke = |to: &str| {
+            let to: Recipient = to.parse().unwrap();
+            signed("DELETE", &paths::bucket_share("b-mine", &to), "", &token(&service))
+        };
+        let (status, body) = answer(&service, revoke("user:bob")).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let revoked: RevokedShare = serde_json::from_slice(&body).unwrap();
+        assert_eq!(revoked.to, Recipient::User("bob".into()));
+        assert_eq!(service.told.seen(), [BOB], "a withdrawal ends at once");
+
+        for to in ["uid:9999", "group:physics"] {
+            assert_eq!(answer(&service, revoke(to)).await.0, StatusCode::OK, "{to}");
+        }
+        assert_eq!(
+            service.buckets.doc("b-mine").acl.len(),
+            1,
+            "only the owner's own grant is left"
+        );
+
+        // Gone already, and a person nobody knows: one answer.
+        for to in ["user:bob", "user:nobody-here"] {
+            let (status, body) = answer(&service, revoke(to)).await;
+            assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, ErrorCode::NotFound), "{to}");
+        }
+        // Their own grant is how they read their bucket.
+        let (_, body) = answer(&service, revoke("uid:4242")).await;
+        assert_eq!(code(&body), ErrorCode::InvalidRecipient);
+        assert_eq!(service.buckets.doc("b-mine").acl.len(), 1);
+
+        // Not a recipient at all, and not by a long-term key.
+        let (_, body) = answer(
+            &service,
+            signed("DELETE", "/v1/buckets/b-mine/shares/bob", "", &token(&service)),
+        )
+        .await;
+        assert_eq!(code(&body), ErrorCode::MalformedRequest);
+        let to = Recipient::User("bob".into());
+        let (_, body) = answer(
+            &service,
+            signed("DELETE", &paths::bucket_share("b-mine", &to), "", &long_term()),
+        )
+        .await;
+        assert_eq!(code(&body), ErrorCode::PortalTokenRequired);
+    }
+
+    #[tokio::test]
+    async fn anything_but_a_share_request_is_malformed_and_a_bad_name_is_named() {
+        let service = service();
+        for body in [
+            r#"{"to":"bob","access":"read_only","password":"p"}"#,
+            r#"{"to":"user:bob","access":"all","password":"p"}"#,
+            r#"{"to":"user:bob","access":"read_only"}"#,
+            "not json",
+        ] {
+            let (status, answered) = answer(
+                &service,
+                signed("POST", &paths::bucket_shares("b-mine"), body, &token(&service)),
+            )
+            .await;
+            assert_eq!(
+                (status, code(&answered)),
+                (StatusCode::BAD_REQUEST, ErrorCode::MalformedRequest),
+                "{body}"
+            );
+        }
+        let (_, body) =
+            share_as(&service, "b-mine", "user:bob", Some("Not_A_Bucket"), PASSWORD).await;
+        assert_eq!(code(&body), ErrorCode::InvalidBucketName);
+        let refused = check(&service, "b-mine", "user:bob", Some("Not_A_Bucket")).await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        // A query without a recipient.
+        let (_, body) = answer(
+            &service,
+            signed("GET", "/v1/buckets/b-mine/shares/check?name=x", "", &token(&service)),
+        )
+        .await;
+        assert_eq!(code(&body), ErrorCode::MalformedRequest);
+    }
+}

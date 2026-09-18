@@ -26,6 +26,10 @@ use crate::{
         CreateKeyRequest, IssuedKey, KeyView, KeysResponse, PasswordRequest, ScopeRequest,
     },
     paths,
+    shares::{
+        Recipient, RevokedShare, ShareCheckQuery, ShareCheckResponse, ShareEntry, ShareRequest,
+        SharesResponse,
+    },
 };
 
 /// The region in the SigV4 scope. `admind` does not check it, but a scope needs
@@ -186,6 +190,56 @@ impl Client {
         credentials: &Credentials,
     ) -> Result<ConflictsResponse, ClientError> {
         self.get(credentials, paths::CONFLICTS).await
+    }
+
+    /// `GET /v1/buckets/{id}/shares`: one of the caller's buckets' grants.
+    pub async fn shares(
+        &self,
+        credentials: &Credentials,
+        bucket_id: &str,
+    ) -> Result<SharesResponse, ClientError> {
+        self.get(credentials, &paths::bucket_shares(bucket_id)).await
+    }
+
+    /// `GET /v1/buckets/{id}/shares/check`: whether a share would reach its
+    /// recipient under a name. Signed with a portal token; no password, so a
+    /// client asks this before it asks for one.
+    pub async fn check_share(
+        &self,
+        token: &Credentials,
+        bucket_id: &str,
+        query: &ShareCheckQuery,
+    ) -> Result<ShareCheckResponse, ClientError> {
+        let path = paths::bucket_shares_check(bucket_id, &query.to, query.name.as_deref());
+        self.get(token, &path).await
+    }
+
+    /// `POST /v1/buckets/{id}/shares`: share one of the caller's buckets, if the
+    /// password is right. Like [`Self::create_key`].
+    pub async fn share(
+        &self,
+        token: &Credentials,
+        bucket_id: &str,
+        share: &ShareRequest,
+    ) -> Result<ShareEntry, ClientError> {
+        let path = paths::bucket_shares(bucket_id);
+        let request = self.with_password(token, Method::POST, &path, share)?;
+        let (status, body) = self.send(request).await?;
+        decode(status, &body)
+    }
+
+    /// `DELETE /v1/buckets/{id}/shares/{recipient}`: withdraw one grant. Signed
+    /// with a portal token; no password — a withdrawal only narrows.
+    pub async fn revoke_share(
+        &self,
+        token: &Credentials,
+        bucket_id: &str,
+        to: &Recipient,
+    ) -> Result<RevokedShare, ClientError> {
+        let path = paths::bucket_share(bucket_id, to);
+        let request = self.signed(token, Method::DELETE, &path, Vec::new())?;
+        let (status, body) = self.send(request).await?;
+        decode(status, &body)
     }
 
     /// `POST /v1/auth/login`: a portal token, if the password is right.

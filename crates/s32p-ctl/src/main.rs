@@ -1343,14 +1343,7 @@ fn yaml_bucket_share(
         .find(|b| b.id == bucket_id)
         .ok_or_else(|| anyhow!("bucket not found: {bucket_id}"))?;
 
-    let created_at = b
-        .acl
-        .iter()
-        .find(|e| e.principal == principal)
-        .and_then(|e| e.created_at)
-        .or_else(|| Some(s32p_directory::now_unix()));
-    b.acl.retain(|e| e.principal != principal);
-    b.acl.push(AclEntry { principal, access, share_as, created_at });
+    s32p_admin::put_grant(b, principal, access, share_as);
     b.acl = normalize_acl(std::mem::take(&mut b.acl));
     Ok(())
 }

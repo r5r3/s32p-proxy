@@ -118,6 +118,22 @@ impl LoginState {
         username.eq_ignore_ascii_case(ALWAYS_BARRED)
             || self.never_login.iter().any(|n| n.eq_ignore_ascii_case(username))
     }
+
+    /// The person `username` names, if they could log in here — the rule a
+    /// share's recipient is held to (decided for phase 5): a passwd account,
+    /// not root and not in `never_login`, in `required_group`. Everything
+    /// [`check`] asks except the password. `Ok(None)` for any of those failing,
+    /// without saying which. On the blocking pool, as NSS may stall.
+    pub(crate) async fn could_log_in(&self, username: &str) -> anyhow::Result<Option<Person>> {
+        if username.trim().is_empty() || self.barred(username) {
+            return Ok(None);
+        }
+        let (accounts, lookup) = (self.accounts, username.to_string());
+        let person = tokio::task::spawn_blocking(move || accounts(&lookup)).await??;
+        Ok(person.filter(|p| {
+            p.uid != 0 && !self.barred(&p.username) && p.groups.contains(&self.required_group)
+        }))
+    }
 }
 
 /// `POST /v1/auth/login`. Outside authentication: it does its own, optionally.
@@ -486,7 +502,8 @@ mod tests {
             accounts,
         });
         let names = crate::host_pin::ServerNames::new(&[HOST.to_string()]).unwrap();
-        let router = crate::server::router(auth, ApiState::new(dir), login, names, None, None);
+        let router =
+            crate::server::router(auth, ApiState::new(dir), login, names, None, None, None);
         Service { router, tokens, provider }
     }
 

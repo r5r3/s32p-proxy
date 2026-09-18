@@ -20,8 +20,6 @@
 //! the recipient's names. That is the one bit per attempt §4.4 accepts, and the
 //! per-uid rate limit bounds the attempts.
 
-#![cfg_attr(not(test), expect(dead_code, reason = "the share routes arrive in phase 5.3"))]
-
 use std::collections::HashSet;
 
 use s32p_directory::{Principal, Resolved, validate_bucket_name};

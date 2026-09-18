@@ -49,6 +49,7 @@ mod client;
 mod credentials;
 mod error;
 pub mod paths;
+mod shares;
 
 pub use auth::{LoginRequest, LoginResponse};
 pub use browse::{
@@ -68,3 +69,7 @@ pub use error::{ApiError, ErrorCode};
 /// a dependency of its own on `s32p-directory` — and cannot pick a different
 /// version of them than the contract's.
 pub use s32p_directory::{AccessLevel, BrowseGrant, NameSource, Principal};
+pub use shares::{
+    NotARecipient, Recipient, RevokedShare, ShareCheckQuery, ShareCheckResponse, ShareEntry,
+    ShareRequest, SharesResponse,
+};
