@@ -16,6 +16,11 @@ pub trait KeyStore: Send + Sync {
     /// names that uid.
     async fn keys_of(&self, uid: u32) -> Result<Vec<UserDoc>>;
 
+    /// Every key in the directory, for the one caller that is not about a
+    /// person: the deprovisioning sweep (companion §10.9), which has to judge
+    /// documents nobody is asking about.
+    async fn all(&self) -> Result<Vec<UserDoc>>;
+
     /// A key, and the version it was read at.
     async fn get(&self, access_key: &str) -> Result<Option<(UserDoc, u64)>>;
 
@@ -34,6 +39,10 @@ pub trait KeyStore: Send + Sync {
 impl KeyStore for OpenBaoAdmin {
     async fn keys_of(&self, uid: u32) -> Result<Vec<UserDoc>> {
         self.keys_for_uid(uid).await
+    }
+
+    async fn all(&self) -> Result<Vec<UserDoc>> {
+        self.list_users().await
     }
 
     async fn get(&self, access_key: &str) -> Result<Option<(UserDoc, u64)>> {

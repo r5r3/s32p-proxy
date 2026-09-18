@@ -179,11 +179,87 @@ pub struct CredentialsConfig {
     /// Long-term keys one person may hold. A service's credential under the
     /// same uid is not counted.
     pub max_keys_per_user: u32,
+
+    /// The deprovisioning sweep (companion §10.9 control 3). **Absent means it
+    /// does not run**, which is the default.
+    ///
+    /// Opt-in because disabling credentials is site policy and because a
+    /// deployment that does not switch uid — a development host, this project's
+    /// own test suite — seeds users with no passwd entry at all, and a sweep
+    /// would disable every one of them. The proxy draws the same line for the
+    /// spawn-time check (`workers.identity_check` is inert unless the proxy
+    /// really changes uid).
+    #[serde(default)]
+    pub deprovision: Option<DeprovisionConfig>,
 }
 
 impl Default for CredentialsConfig {
     fn default() -> Self {
-        Self { max_keys_per_user: 5 }
+        Self { max_keys_per_user: 5, deprovision: None }
+    }
+}
+
+/// How a departed user's keys are retired (companion §10.9 control 3).
+///
+/// Two passes are needed before anything is disabled, and a pass that would
+/// disable more than [`max_disabled_per_pass`](Self::max_disabled_per_pass)
+/// documents disables none: an unreachable LDAP that answers "no such user"
+/// rather than "try again" makes *every* username unresolvable, and a sweep
+/// that believed it would take the whole site's access with it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DeprovisionConfig {
+    /// How often a pass runs. The first runs one interval after startup, never
+    /// at startup: a resolver that is not up yet must not look like a site
+    /// whose users have all left.
+    pub sweep_interval_secs: u64,
+
+    /// How long a disabled document is kept before it is deleted. `null` keeps
+    /// it indefinitely — disable only, which a site that wants an operator to
+    /// do every deletion should set.
+    ///
+    /// Only a document whose username still does not resolve is ever deleted. A
+    /// key an operator disabled by hand, or one held for a recycled uid, stays:
+    /// a uid mismatch is never auto-deleted, because the document is the
+    /// evidence of what happened.
+    pub grace_days: Option<u32>,
+
+    /// The most documents one pass may disable. Over it, the pass disables and
+    /// deletes nothing and logs at error — the operator's cue that this is a
+    /// directory-service problem, not a hundred people leaving at once.
+    pub max_disabled_per_pass: u32,
+}
+
+impl Default for DeprovisionConfig {
+    fn default() -> Self {
+        Self {
+            sweep_interval_secs:   3600,
+            grace_days:            Some(30),
+            max_disabled_per_pass: 10,
+        }
+    }
+}
+
+impl DeprovisionConfig {
+    /// How long a disabled key is kept, as a duration, or `None` for "kept".
+    pub fn grace(&self) -> Option<std::time::Duration> {
+        self.grace_days
+            .map(|days| std::time::Duration::from_secs(u64::from(days) * 86_400))
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.sweep_interval_secs < 60 {
+            bail!(
+                "credentials.deprovision.sweep_interval_secs {} is below the floor of 60",
+                self.sweep_interval_secs
+            );
+        }
+        if self.max_disabled_per_pass == 0 {
+            bail!(
+                "credentials.deprovision.max_disabled_per_pass must be at least 1; remove the                  deprovision block to switch the sweep off"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -623,6 +699,9 @@ impl AdmindConfig {
         if !(1..=MAX_KEYS_PER_USER).contains(&self.credentials.max_keys_per_user) {
             bail!("credentials.max_keys_per_user must be between 1 and {MAX_KEYS_PER_USER}");
         }
+        if let Some(deprovision) = &self.credentials.deprovision {
+            deprovision.check()?;
+        }
         self.registration.check()?;
 
         if let Some(ldap) = &self.ldap {
@@ -736,7 +815,9 @@ openbao:
         // and a setting from a later version both land here.
         for extra in [
             "requred_group: s3-users\n",
-            "credentials:\n  deprovision:\n    grace_days: 30\n",
+            // `credentials.deprovision` is real now (§10.9); a *key inside
+            // it* that is not stands in for the same mistake.
+            "credentials:\n  deprovision:\n    grace_hours: 30\n",
             "auth:\n  rate_limit:\n    per_source: { per_hour: 60 }\n",
             "sharing:\n  deny_groups: [users]\n",
             "auth:\n  portal_tokens:\n    idle_sec: 60\n",

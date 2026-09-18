@@ -157,6 +157,7 @@ mod tests {
             created_at:   Some(1_700_000_000),
             rotated_at:   None,
             scope:        None,
+            disabled_at:  None,
         }
     }
 

@@ -506,6 +506,34 @@ impl ProxyHttp for S3ProxyApp {
                 }
             }
         };
+        // A disabled key is refused here, before a worker, a bucket read or a
+        // routing decision — whichever way it authenticated (§10.9 control 3).
+        // The deprovisioning sweep sets the stamp when the document's username
+        // no longer resolves, or resolves to another uid; an operator may set it
+        // by hand. A session signed with the *ephemeral* secret dies with it
+        // too: the long-term identity behind it is what was disabled.
+        if let Some(disabled_at) = user.disabled_at {
+            tracing::warn!(
+                access_key = access_key.as_str(),
+                username = user.username.as_str(),
+                uid = user.uid,
+                disabled_at,
+                "refusing a request signed with a disabled access key"
+            );
+            if session_validated {
+                self.sessions.invalidate(&access_key);
+            }
+            responses::respond_s3_error(
+                session,
+                StatusCode::FORBIDDEN,
+                responses::error_code::ACCESS_DENIED,
+                "access key is disabled",
+                Some(req.uri.path()),
+                None,
+            )
+            .await?;
+            return Ok(true);
+        }
         ctx.set_user(&user);
         ctx.session_validated = session_validated;
 

@@ -383,6 +383,19 @@ impl WorkerManager {
             // Refetch the user. A definitive `Ok(None)` means the access key
             // was deleted → retire. A backend error is transient → skip.
             let user = match self.directory.user_by_access_key(&key.access_key).await {
+                // A key disabled since the worker started is retired the same
+                // way a deleted one is (§10.9). The request path refuses it
+                // anyway, so this is about the worker still running for it:
+                // nothing new may be served through it while it drains.
+                Ok(Some(u)) if u.disabled_at.is_some() => {
+                    tracing::warn!(
+                        access_key = key.access_key.as_str(),
+                        profile = key.profile.as_str(),
+                        "access key is disabled; retiring worker"
+                    );
+                    self.retire_worker(&key, h, grace).await;
+                    continue;
+                }
                 Ok(Some(u)) => u,
                 Ok(None) => {
                     tracing::info!(
@@ -1335,6 +1348,7 @@ mod tests {
             created_at:   None,
             rotated_at:   None,
             scope:        None,
+            disabled_at:  None,
         }
     }
 

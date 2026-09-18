@@ -318,6 +318,23 @@ pub async fn verify(
                 }
             };
             match user {
+                // A disabled key authenticates nothing (§10.9 control 3), and
+                // it is refused the way an unknown one is — verified against the
+                // decoy secret, so a disabled key and a key that never existed
+                // take the same path and the same time. A *portal token* is not
+                // affected here: it carries its own ephemeral secret and no
+                // document, so the sweep ends the person's tokens itself when it
+                // disables their key.
+                Some(user) if user.disabled_at.is_some() => {
+                    tracing::warn!(
+                        access_key = %auth.access_key,
+                        username = %user.username,
+                        uid = user.uid,
+                        disabled_at = user.disabled_at,
+                        "refusing an authentication with a disabled access key"
+                    );
+                    (None, DECOY_SECRET.to_string())
+                }
                 Some(user) => {
                     let caller = Authenticated {
                         access_key:   user.access_key,
@@ -859,6 +876,27 @@ mod tests {
     async fn body_of(response: Response) -> String {
         let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
         String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_disabled_key_authenticates_nothing_however_well_it_is_signed() {
+        // The stamp the deprovisioning sweep sets, and what an operator sets by
+        // hand (§10.9 control 3): a key whose person has left still has its
+        // secret, so the signature is perfect and the answer is still no.
+        let yaml = concat!(
+            "version: 1\nusers:\n  - access_key: GONEKEY\n",
+            "    secret_key: known-secret\n    username: departed\n",
+            "    uid: 4242\n    gid: 4242\n    disabled_at: 1700000000\nbuckets: []\n"
+        );
+        let dir = Arc::new(s32p_directory::yaml::YamlDirectory::from_str(yaml).expect("yaml"));
+        let state = AuthState::new(dir.clone(), tokens(), &RateLimitConfig::default());
+        let router =
+            crate::server::router(state, crate::api::ApiState::new(dir), None, names(), None, None);
+
+        // Refused as an unknown key is, down to the code: a disabled key and one
+        // that never existed take the same path and the same time.
+        let answered = answer_with(router, signed("GONEKEY", "known-secret", b"")).await;
+        assert_eq!(answered, (StatusCode::UNAUTHORIZED, code("invalid_credentials")));
     }
 
     #[tokio::test(start_paused = true)]

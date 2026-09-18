@@ -42,6 +42,28 @@ pub struct UserDoc {
     /// scope is written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope:        Option<Vec<String>>,
+    /// Unix seconds at which this key was disabled. **Set means refuse it**
+    /// (companion §10.9 control 3): the proxy refuses the request and
+    /// `s32p-admind` refuses the authentication, both before anything is
+    /// spawned or read.
+    ///
+    /// The deprovisioning sweep sets it when the document's username no longer
+    /// resolves, or resolves to another uid — a departed user, or a recycled
+    /// name. It is a *stamp*, not a deletion, because from passwd alone
+    /// "renamed" and "left, and the uid was reissued" are the same observation,
+    /// and only an operator knows which it was. It is also what makes the grace
+    /// period mean anything.
+    ///
+    /// Part of the document, not only of the sweep: `GET /v1/credentials/self`
+    /// returns it as the key's status, so a key disabled during its grace period
+    /// looks disabled on the profile page.
+    ///
+    /// **A proxy older than this field ignores it**, exactly as for `scope`:
+    /// upgrade proxies before enabling the sweep, or a disabled key keeps
+    /// serving until its cache entry expires on a proxy that cannot see the
+    /// stamp at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_at:  Option<i64>,
 }
 
 impl UserDoc {
@@ -58,6 +80,11 @@ impl UserDoc {
         } else {
             self.rotated_at.or(stored.rotated_at)
         };
+        // A disabled key stays disabled through a rewrite. Rotating a secret,
+        // narrowing a scope or any other ordinary write must not re-enable what
+        // the sweep or an operator refused; clearing the stamp is its own,
+        // deliberate act (`s32p-ctl user enable`).
+        self.disabled_at = self.disabled_at.or(stored.disabled_at);
     }
 }
 
@@ -306,6 +333,32 @@ mod tests {
             (back.kind, back.created_at, back.rotated_at),
             (KeyKind::Service, Some(1_700_000_000), Some(1_700_000_100))
         );
+    }
+
+    #[test]
+    fn a_disabled_stamp_round_trips_and_survives_every_ordinary_write() {
+        let enabled: UserDoc = serde_json::from_str(BEFORE_THE_KEY_FIELDS).unwrap();
+        assert_eq!(enabled.disabled_at, None, "a document from before the field is enabled");
+        assert!(
+            !serde_json::to_string(&enabled).unwrap().contains("disabled_at"),
+            "and is written back without it"
+        );
+
+        let disabled = UserDoc { disabled_at: Some(1_700_000_000), ..enabled.clone() };
+        let json = serde_json::to_value(&disabled).unwrap();
+        assert_eq!(json["disabled_at"].as_i64(), Some(1_700_000_000));
+
+        // The point of the field: an ordinary write over a disabled key does not
+        // re-enable it, whatever else it changes. A rotation is the case that
+        // matters — a departed user's client asking for a new secret.
+        let mut rotation = UserDoc {
+            secret_key: "a-new-secret".to_string(),
+            ..serde_json::from_value(json).unwrap()
+        };
+        rotation.disabled_at = None;
+        rotation.keep_from(&disabled);
+        assert_eq!(rotation.disabled_at, Some(1_700_000_000), "still refused");
+        assert!(rotation.rotated_at.is_some(), "and still a rotation");
     }
 
     #[test]

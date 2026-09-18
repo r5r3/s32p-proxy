@@ -118,6 +118,15 @@ class _CtlDirectory:
         )
         return user
 
+    def disable_user(self, access_key: str) -> None:
+        """`user disable`: the stamp the deprovisioning sweep sets (§10.9). The
+        proxy and `s32p-admind` both refuse the key, and the document stays."""
+        self._run("user", "disable", "--access-key", access_key)
+
+    def enable_user(self, access_key: str) -> None:
+        """`user enable`: clear that stamp. Nothing else clears it."""
+        self._run("user", "enable", "--access-key", access_key)
+
     def rm_user(self, access_key: str, *, cleanup_acls: bool = True) -> None:
         self._run(
             "user", "rm",

@@ -508,6 +508,7 @@ mod tests {
             created_at:   None,
             rotated_at:   None,
             scope:        None,
+            disabled_at:  None,
         }
     }
 

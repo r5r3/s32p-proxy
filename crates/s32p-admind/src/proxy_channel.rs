@@ -368,6 +368,7 @@ mod tests {
             rotated_at: None,
             last_used_at,
             scope: None,
+            disabled_at: None,
         }
     }
 
@@ -393,6 +394,10 @@ mod tests {
 
     #[async_trait]
     impl KeyStore for Store {
+        async fn all(&self) -> Result<Vec<UserDoc>> {
+            unreachable!("the usage poller does not list the directory")
+        }
+
         async fn keys_of(&self, _uid: u32) -> Result<Vec<UserDoc>> {
             unimplemented!("the poller looks keys up by access key")
         }

@@ -176,6 +176,9 @@ pub fn versity_iam_to_user_docs(
             created_at: None,
             rotated_at: None,
             scope: None,
+            // An import is not a deprovisioning decision: a key arrives enabled,
+            // and the sweep judges it on the next pass like any other (§10.9).
+            disabled_at: None,
         });
         report.imported.push(access_key);
     }

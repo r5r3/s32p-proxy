@@ -489,6 +489,27 @@ enum UserCmd {
     /// workers for `unknown_user` and `uid_mismatch` entries
     /// (`workers.identity_check`); `gid_mismatch` is spawned with a warning.
     Verify(UserVerifyArgs),
+    /// Refuse a key without deleting it: the proxy and `s32p-admind` both turn
+    /// it away, while the document — its scope, its dates — stays to look at.
+    ///
+    /// The same stamp the deprovisioning sweep sets
+    /// (`credentials.deprovision`, companion §10.9). Deleting is `user rm`;
+    /// this is the reversible half.
+    Disable(UserKeyRef),
+    /// Clear the disabled stamp, whoever set it.
+    ///
+    /// Nothing else clears it: an ordinary write — `user add` over an existing
+    /// key, `user edit`, a rotation from the portal — carries it forward
+    /// deliberately, so a key that was refused cannot be re-enabled by
+    /// accident.
+    Enable(UserKeyRef),
+}
+
+/// One key, by name.
+#[derive(Args, Debug)]
+struct UserKeyRef {
+    #[arg(long)]
+    access_key: String,
 }
 
 #[derive(Args, Debug)]
@@ -644,6 +665,32 @@ fn verify_user_docs(users: &[UserDoc]) -> Vec<VerifyFinding> {
         .collect()
 }
 
+/// Which buckets have an owner the host no longer knows (companion §10.9).
+///
+/// `resolve` is `posix_users::username_for_uid` in production: `Ok(None)` is a
+/// uid with no passwd entry, and an `Err` is a resolver that could not be asked
+/// — told apart in the report, because "nobody owns this any more" and "NSS is
+/// down" are not the same finding and only one of them is about the bucket.
+///
+/// A bucket with `owner_uid: None` is operator-managed: it never had a person
+/// behind it, so it cannot be orphaned.
+fn orphaned_buckets<'a>(
+    buckets: &'a [BucketDoc],
+    resolve: impl Fn(u32) -> Result<Option<String>>,
+) -> Vec<(&'a BucketDoc, u32, &'static str)> {
+    buckets
+        .iter()
+        .filter_map(|b| {
+            let owner = b.owner_uid?;
+            match resolve(owner) {
+                Ok(Some(_)) => None,
+                Ok(None) => Some((b, owner, "unknown_uid")),
+                Err(_) => Some((b, owner, "error")),
+            }
+        })
+        .collect()
+}
+
 /// Print findings and return the process exit status (0 clean, 2 problems).
 fn report_verify(findings: &[VerifyFinding], args: &UserVerifyArgs) -> Result<i32> {
     let problems = findings.iter().filter(|f| f.status != "ok").count();
@@ -777,6 +824,9 @@ fn resolve_user_add(args: UserAddArgs) -> Result<(UserDoc, Option<String>)> {
         rotated_at: None,
         // A key that already exists keeps its stored scope.
         scope: None,
+        // And its disabled stamp: `user add` over a disabled key must not
+        // re-enable it. `user enable` is what clears it (§10.9).
+        disabled_at: None,
     };
     Ok((user, generated))
 }
@@ -798,7 +848,7 @@ struct UserRmArgs {
 enum BucketCmd {
     Add(BucketAddArgs),
     Rm(BucketRmArgs),
-    Ls,
+    Ls(BucketLsArgs),
     AclSet(BucketAclSetArgs),
     /// Record which Unix user owns a bucket, and therefore whose namespace its
     /// name lives in. Ownership decides naming, not access: it gives the name
@@ -810,6 +860,20 @@ enum BucketCmd {
     Share(BucketShareArgs),
     /// Withdraw a person's grant on a bucket.
     Unshare(BucketUnshareArgs),
+}
+
+#[derive(Args, Debug)]
+struct BucketLsArgs {
+    /// Only buckets whose owner no longer exists on this host: their
+    /// `owner_uid` has no passwd entry, so nobody can act as the owner again
+    /// (companion §10.9). The deprovisioning sweep leaves such buckets in
+    /// place — the data is untouched and other people's grants on it still
+    /// stand — and this is how an operator finds them for hand-over or
+    /// removal.
+    ///
+    /// A bucket with no owner at all is operator-managed and never orphaned.
+    #[arg(long)]
+    orphaned: bool,
 }
 
 /// A Unix user named either numerically or by name. `--user` needs a passwd
@@ -2033,6 +2097,42 @@ async fn async_main() -> Result<()> {
                 );
             }
 
+            UserCmd::Disable(ref args) | UserCmd::Enable(ref args) => {
+                // Set the stamp, or clear it: one read-modify-write either way.
+                let stamp = matches!(sub, UserCmd::Disable(_)).then(s32p_directory::now_unix);
+                let ak = args.access_key.trim().to_string();
+                let before = match backend {
+                    Backend::Openbao => {
+                        let admin = openbao_admin(&openbao).await?;
+                        match admin.set_user_disabled(&ak, stamp).await? {
+                            Some(user) => user,
+                            None => return Err(anyhow!("user not found: {ak}")),
+                        }
+                    }
+                    Backend::Yaml => {
+                        let path = require_yaml_path(&yaml_path)?;
+                        let mut doc = load_yaml_or_default(&path)?;
+                        let Some(user) = doc.users.iter_mut().find(|u| u.access_key == ak) else {
+                            return Err(anyhow!("user not found: {ak}"));
+                        };
+                        user.disabled_at = stamp;
+                        let user = user.clone();
+                        save_directory_yaml_file(path.to_str().unwrap(), &doc)?;
+                        user
+                    }
+                };
+                println!("ok");
+                match before.disabled_at {
+                    Some(at) => println!("disabled_at: {at}"),
+                    None => println!("disabled_at: none"),
+                }
+                println!(
+                    "the proxy refuses this key within its cache TTL, and at once if \
+                     s32p-admind is running with a proxy channel; running workers for it are \
+                     retired by the reconciler"
+                );
+            }
+
             UserCmd::Verify(args) => {
                 let (users, buckets) = match backend {
                     Backend::Openbao => {
@@ -2130,22 +2230,34 @@ async fn async_main() -> Result<()> {
                 }
             },
 
-            BucketCmd::Ls => match backend {
-                Backend::Openbao => {
-                    let admin = openbao_admin(&openbao).await?;
-                    let buckets = admin.list_buckets().await?;
+            BucketCmd::Ls(args) => {
+                let buckets = match backend {
+                    Backend::Openbao => openbao_admin(&openbao).await?.list_buckets().await?,
+                    Backend::Yaml => {
+                        let path = require_yaml_path(&yaml_path)?;
+                        load_yaml_or_default(&path)?.buckets
+                    }
+                };
+                if args.orphaned {
+                    let found =
+                        orphaned_buckets(&buckets, s32p_directory::posix_users::username_for_uid);
+                    for (b, owner, why) in &found {
+                        println!("{}\t{}\t{}\t{owner}\t{why}", b.id, b.name, b.data_path);
+                    }
+                    if !found.is_empty() {
+                        eprintln!(
+                            "{} bucket(s) whose owner this host does not know. The data is \
+                             untouched and every grant on it still stands; hand them over with \
+                             `bucket set-owner`, or remove them with `bucket rm`.",
+                            found.len()
+                        );
+                    }
+                } else {
                     for b in buckets {
                         println!("{}\t{}\t{}", b.id, b.name, b.data_path);
                     }
                 }
-                Backend::Yaml => {
-                    let path = require_yaml_path(&yaml_path)?;
-                    let doc = load_yaml_or_default(&path)?;
-                    for b in doc.buckets {
-                        println!("{}\t{}\t{}", b.id, b.name, b.data_path);
-                    }
-                }
-            },
+            }
 
             BucketCmd::AclSet(args) => match backend {
                 Backend::Openbao => {
@@ -2965,6 +3077,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_bucket_is_orphaned_when_its_owner_is_gone_and_not_when_nss_is_down() {
+        let bucket = |id: &str, owner: Option<u32>| BucketDoc {
+            id:         id.into(),
+            name:       id.into(),
+            data_path:  format!("/srv/{id}"),
+            acl:        vec![],
+            owner_uid:  owner,
+            created_at: None,
+        };
+        let buckets =
+            [bucket("mine", Some(1000)), bucket("gone", Some(4242)), bucket("operators", None)];
+
+        // 1000 resolves, 4242 does not, and an operator-managed bucket has no
+        // owner to lose.
+        let found =
+            orphaned_buckets(&buckets, |uid| Ok((uid == 1000).then(|| "alice".to_string())));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0].0.id.as_str(), found[0].1, found[0].2), ("gone", 4242, "unknown_uid"));
+
+        // A resolver that cannot answer is reported as such, not as a departure:
+        // the two need different actions and only one is about the bucket.
+        let down = orphaned_buckets(&buckets, |_| Err(anyhow!("nss is not answering")));
+        assert_eq!(down.len(), 2, "both owned buckets, and neither as unknown_uid");
+        assert!(down.iter().all(|(_, _, why)| *why == "error"), "{down:?}");
+    }
+
     fn physics(grant: BrowseGrant, created_at: i64) -> BrowseAclEntry {
         BrowseAclEntry {
             principal: Principal::GroupName { name: "physics".into() },
@@ -3022,15 +3161,16 @@ mod tests {
     fn doc() -> UserDoc {
         UserDoc {
             last_used_at: None,
-            access_key: "alice".into(),
-            secret_key: "s3cr3t".into(),
-            username:   "alice".into(),
-            uid:        1001,
-            gid:        2002,
-            kind:       KeyKind::LongTerm,
-            created_at: Some(1_700_000_000),
-            rotated_at: None,
-            scope:      None,
+            access_key:   "alice".into(),
+            secret_key:   "s3cr3t".into(),
+            username:     "alice".into(),
+            uid:          1001,
+            gid:          2002,
+            kind:         KeyKind::LongTerm,
+            created_at:   Some(1_700_000_000),
+            rotated_at:   None,
+            scope:        None,
+            disabled_at:  None,
         }
     }
     fn edit(username: Option<&str>, uid: Option<u32>, gid: Option<u32>) -> UserEditArgs {

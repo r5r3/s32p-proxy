@@ -13,6 +13,7 @@ mod browse;
 mod buckets;
 mod config;
 mod credentials;
+mod deprovision;
 mod host_pin;
 mod keys;
 mod ldap;
@@ -150,6 +151,9 @@ fn main() -> Result<()> {
                 portal_tokens.clone(),
                 &cfg.auth.rate_limit,
             );
+            // Taken before login moves the Arc: the sweep ends a disabled
+            // person's portal tokens (§10.9).
+            let sweep_tokens = portal_tokens.clone();
             let login = login_provider.map(|(provider, required_group)| login::LoginState {
                 provider,
                 tokens: portal_tokens,
@@ -162,6 +166,7 @@ fn main() -> Result<()> {
                 accounts: login::account_of,
             });
             let poller_keys: Arc<dyn keys::KeyStore> = key_store.clone();
+            let sweep_keys: Arc<dyn keys::KeyStore> = key_store.clone();
             // The same client again, as the writer of buckets (companion §7.2).
             let bucket_store: Arc<dyn buckets::BucketStore> = key_store.clone();
             let credentials = credentials::CredentialState::new(
@@ -191,6 +196,7 @@ fn main() -> Result<()> {
             // One client, under the two traits its callers name.
             let invalidate: Option<Arc<dyn proxy_channel::Invalidate>> =
                 proxy.clone().map(|p| p as Arc<dyn proxy_channel::Invalidate>);
+            let sweep_channel = invalidate.clone();
             let browse: Option<Arc<dyn proxy_channel::Browse>> =
                 proxy.clone().map(|p| p as Arc<dyn proxy_channel::Browse>);
             let stat: Option<Arc<dyn proxy_channel::Stat>> =
@@ -232,6 +238,30 @@ fn main() -> Result<()> {
                     max_buckets_per_user = cfg.registration.max_buckets_per_user,
                     "registration is served"
                 );
+            }
+            // The deprovisioning sweep, when a site has asked for one (§10.9
+            // control 3). Off otherwise, and said either way: a sweep that
+            // disables keys is not something an operator should have to read the
+            // config to find out about.
+            match cfg.credentials.deprovision.clone() {
+                Some(deprovision) => {
+                    tracing::warn!(
+                        sweep_interval_secs = deprovision.sweep_interval_secs,
+                        grace_days = ?deprovision.grace_days,
+                        max_disabled_per_pass = deprovision.max_disabled_per_pass,
+                        "the deprovisioning sweep is on: a key whose username stops resolving is                          disabled after two passes agree, and one whose username resolves to                          another uid is disabled and kept for an operator. Proxies must be new                          enough to refuse a disabled key (UserDoc::disabled_at)"
+                    );
+                    deprovision::spawn(Arc::new(deprovision::Deprovision::new(
+                        sweep_keys,
+                        sweep_tokens,
+                        sweep_channel,
+                        Arc::new(deprovision::Passwd),
+                        deprovision,
+                    )));
+                }
+                None => tracing::info!(
+                    "credentials.deprovision is not configured: nothing disables or deletes a                      departed user's keys. `s32p-ctl user verify` reports what a sweep would act                      on"
+                ),
             }
             let api = match browse {
                 Some(browse) => api::ApiState::new(directory).with_browse(browse),

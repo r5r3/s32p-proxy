@@ -270,6 +270,23 @@ impl<O: Clone + Eq, M: Clone> EphemeralStore<O, M> {
         self.entries.remove(access_key).is_some()
     }
 
+    /// Remove every credential of one owner. How many there were.
+    ///
+    /// For the case where the owner themselves has stopped being someone this
+    /// service issues for — `s32p-admind`'s deprovisioning sweep disabling a
+    /// person's keys (companion §10.9) — where leaving a live token behind would
+    /// keep working for as long as its idle window, against a document that has
+    /// just been refused.
+    pub fn revoke_owner(&self, owner: &O) -> usize {
+        let doomed: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|e| &e.issued.owner == owner)
+            .map(|e| e.key().clone())
+            .collect();
+        doomed.iter().filter(|key| self.entries.remove(*key).is_some()).count()
+    }
+
     /// Free the memory of expired credentials.
     pub fn sweep(&self) {
         self.sweep_at(Instant::now())

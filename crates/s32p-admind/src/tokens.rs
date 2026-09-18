@@ -69,6 +69,16 @@ impl PortalTokens {
         self.store.revoke(access_key)
     }
 
+    /// End every token of one uid at once. How many there were.
+    ///
+    /// A portal token carries its own ephemeral secret and names no document, so
+    /// disabling a person's keys does not reach it: the sweep calls this (§10.9),
+    /// or a token issued before the person left would keep authorising API calls
+    /// for the rest of its idle window.
+    pub fn revoke_uid(&self, uid: u32) -> usize {
+        self.store.revoke_owner(&uid)
+    }
+
     /// The live token for `access_key`. Not a use: see [`Self::touch`].
     pub fn get(&self, access_key: &str) -> Option<PortalToken> {
         self.store.get(access_key)

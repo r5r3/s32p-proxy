@@ -524,6 +524,33 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         self.write_user(user, Some(version)).await
     }
 
+    /// Set or clear a key's `disabled_at` stamp (companion §10.9), over the
+    /// version it was read at. `None` for the key, if there is none.
+    ///
+    /// The one write that may **clear** the stamp: `UserDoc::keep_from` carries
+    /// it forward through every ordinary write on purpose, so that rotating a
+    /// secret cannot re-enable a key a sweep or an operator refused. Re-enabling
+    /// has to be its own act.
+    pub async fn set_user_disabled(
+        &self,
+        access_key: &str,
+        disabled_at: Option<i64>,
+    ) -> Result<Option<UserDoc>> {
+        let Some((mut user, version)) = self.get_user_versioned(access_key).await? else {
+            return Ok(None);
+        };
+        if user.disabled_at == disabled_at {
+            return Ok(Some(user));
+        }
+        user.disabled_at = disabled_at;
+        if !self.replace_user_if_unchanged(&user, version).await? {
+            return Err(anyhow!(
+                "key {access_key} changed while its disabled stamp was being written, and                  nothing was written; try again"
+            ));
+        }
+        Ok(Some(user))
+    }
+
     async fn write_user(&self, mut user: UserDoc, read_at: Option<u64>) -> Result<()> {
         if user.secret_key.trim().is_empty() {
             return Err(anyhow!("user.secret_key must not be empty"));
@@ -1891,6 +1918,7 @@ mod tests {
             created_at: None,
             rotated_at: None,
             scope: None,
+            disabled_at: None,
         }
     }
 

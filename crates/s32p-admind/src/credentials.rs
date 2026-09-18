@@ -242,6 +242,10 @@ async fn create(
         last_used_at: None,
         // A new key sees everything its person sees until its owner narrows it.
         scope: None,
+        // Nothing disables a key at birth: the sweep judges it on a pass, and
+        // a person whose username does not resolve cannot get this far anyway —
+        // login is what authorises this, and it asks the provider (§10.9).
+        disabled_at: None,
     };
     match state.keys.create(&key).await {
         Ok(true) => {}
@@ -521,6 +525,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl KeyStore for Memory {
+        async fn all(&self) -> anyhow::Result<Vec<UserDoc>> {
+            let keys = self.keys.lock().unwrap();
+            Ok(keys.values().map(|(key, _)| key.clone()).collect())
+        }
+
         async fn keys_of(&self, uid: u32) -> anyhow::Result<Vec<UserDoc>> {
             let keys = self.keys.lock().unwrap();
             Ok(keys
@@ -571,6 +580,7 @@ mod tests {
             created_at: Some(1_700_000_000),
             rotated_at: None,
             scope: None,
+            disabled_at: None,
         }
     }
 
