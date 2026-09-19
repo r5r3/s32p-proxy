@@ -107,7 +107,10 @@ class _CtlDirectory:
 
     # ----- users -----
 
-    def add_user(self, user: User) -> User:
+    def add_user(self, user: User, *, service: bool = False) -> User:
+        """`user add`. `service=True` makes it a service credential (companion
+        §10.1): its uid's person can neither list nor manage it, which is what
+        the web UI backend's own credential has to be."""
         self._run(
             "user", "add",
             "--access-key", user.access_key,
@@ -115,6 +118,7 @@ class _CtlDirectory:
             "--username", user.username,
             "--uid", str(user.uid),
             "--gid", str(user.gid),
+            *(["--service"] if service else []),
         )
         return user
 

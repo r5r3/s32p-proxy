@@ -29,6 +29,39 @@ pixi run test --addressing=both    # path-style and virtual-hosted
 `pixi run test` shells out to `cargo build` from the repo root before pytest;
 a no-op rebuild is fast enough that the dependency is always on.
 
+## Running the system, not the tests
+
+```bash
+pixi run stack                      # OpenBao + proxy + admind, seeded, until Ctrl-C
+pixi run stack -- --level login     # admind alone; no `bao` needed, ~3 seconds
+pixi run stack -- --dir /tmp/mine   # where it lives (default /tmp/s32p-dev-$USER)
+```
+
+`s32p_test/stack.py` composes the same pieces the fixtures do and keeps them
+up, so the system somebody develops the web UI against is the system the suite
+exercises. It prints the admind URL and CA, the login it made for you, the S3
+key and the web UI backend's service credential, and writes three files into
+its directory: `client.yaml` (for `s32p --config`), `webui.env`, and
+`stack.json`.
+
+Three levels: `login` (admind alone — the login form and the pages behind it),
+`directory` (+ OpenBao, seeded with buckets, a share, a name conflict and a
+browse root), `full` (+ the proxy, its workers and the channel — S3 and
+browsing really work). `tests/test_dev_stack.py` starts the first two, so the
+harness cannot rot unnoticed.
+
+**Who can log in.** By default the static provider, holding one user — you,
+with a password the stack makes up and prints. Put a site LDAP in
+`dev-stack.env` at the repository root (see `dev-stack.env.example`, and note
+that the file is not in version control) and you log in as yourself with your
+real password instead.
+
+**Who else exists** is NSS's answer, not the harness's: `admind` resolves a
+share's recipient and a group through `getpwnam`/`getgrnam` on the host. Where
+the host is joined to a directory service that is every colleague; on a laptop
+it is you. Nothing is faked, which is why a share made here is one that would
+work.
+
 ## Test modes
 
 | Knob | Default | Effect |
@@ -145,6 +178,7 @@ Defined in `pytest.ini`:
 | `pixi run test-fast` | `build` + pytest minus slow/lustre/openbao/multi-uid. |
 | `pixi run test-multi-uid` | `build` + `pytest --mode=multi-uid`. |
 | `pixi run test-openbao` | `build` + `pytest -m requires_openbao`. |
+| `pixi run stack` | `build` + the whole system, running, until Ctrl-C (see above). |
 | `pixi run lint` | `ruff check . && mypy s32p_test` (in `dev` env: `pixi run -e dev lint`). |
 | `pixi run format` | `ruff format .`. |
 

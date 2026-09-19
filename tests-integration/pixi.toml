@@ -21,6 +21,13 @@ test         = { cmd = "pytest", depends-on = ["build"] }
 test-fast    = { cmd = "pytest -m 'not slow and not requires_lustre and not requires_openbao and not multi_uid_only'", depends-on = ["build"] }
 test-multi-uid = { cmd = "pytest --mode=multi-uid", depends-on = ["build"] }
 test-openbao = { cmd = "pytest -m requires_openbao", depends-on = ["build"] }
+# The whole system, running locally, until Ctrl-C: OpenBao, the proxy and
+# `s32p-admind`, with a directory that has something in it. `s32p_test/stack.py`
+# says what each level costs; the web UI is developed against this.
+#   pixi run stack
+#   pixi run stack -- --level login      # admind alone, no `bao` needed
+#   pixi run stack -- --dir /tmp/mine
+stack        = { cmd = "python -m s32p_test.stack", depends-on = ["build"] }
 lint         = { cmd = "ruff check . && mypy s32p_test" }
 format       = { cmd = "ruff format ." }
 

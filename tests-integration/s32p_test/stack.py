@@ -1,0 +1,616 @@
+"""The whole system, running locally: `pixi run stack`.
+
+One composer for a complete s32p — OpenBao, the proxy with its workers and the
+channel, `s32p-admind` over TLS, and a directory with something in it — usable
+two ways:
+
+* by hand, `pixi run stack`, which starts it, prints how to reach it and stays
+  up until Ctrl-C. This is what the web UI is developed against.
+* from a test, `Stack(...)` as a fixture, so the stack somebody debugs against
+  and the stack the suite exercises are the same code rather than two
+  descriptions of one system that drift.
+
+**Levels.** Each costs what it needs, and no more:
+
+| `--level`   | What runs                        | For |
+| ----------- | -------------------------------- | --- |
+| `login`     | `admind` alone                   | the login, logout and not-entitled pages — no `bao`, three seconds |
+| `directory` | + OpenBao, seeded                | keys, buckets, shares, aliases |
+| `full`      | + the proxy, workers and channel | S3 itself, browse, and propagation that is really immediate |
+
+**Who can log in.** Two providers, and the choice is made by whether an LDAP
+URL is configured (`dev-stack.env`, see `ldap_from_env`):
+
+* **the static provider**, the default, which holds one user: *you*, with a
+  password this harness makes up and prints. It is a build feature that is off
+  in a release binary (`s32p-admind/static-auth`).
+* **your site's LDAP**, when `dev-stack.env` names one — then you log in as
+  yourself with your real password, and so can anybody else on the host.
+
+**Who else exists** is NSS's answer, not this harness's: `admind` resolves a
+share's recipient, a group and a uid through `getpwnam`/`getgrnam` on the
+machine it runs on (companion §4.4). On a host joined to a directory service
+that is every colleague; on a laptop it is you and the system accounts. Nothing
+here fakes it, which is why a share made against this stack is a share that
+would work.
+"""
+
+from __future__ import annotations
+
+import argparse
+import grp
+import json
+import os
+import pwd
+import shutil
+import signal
+import sys
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import yaml
+
+from .admind import AdmindHarness
+from .directory import Bucket, Grant, OpenBaoDirectory, User, openbao_setup
+from .openbao import OpenBaoServer
+from .proxy import ProxyHarness
+from .tls import make_pki
+
+LEVELS = ("login", "directory", "full")
+
+#: What the seeded directory holds. Named so that every page of the web UI has
+#: something to render: two buckets of your own, one shared with you, one whose
+#: name collides with a bucket you own (the conflicts page), and a browse root
+#: to register from.
+OWN_BUCKETS = ("data", "scratch")
+SHARED_BUCKET = "from-a-colleague"
+CONFLICTING_BUCKET = "data"
+
+#: The uid of the fictional colleague whose bucket is shared with you. A number
+#: no passwd account has, on purpose: they exist only as an owner in the
+#: directory, which is exactly what an operator-handed-over bucket looks like.
+COLLEAGUE_UID = 777_777
+
+#: The file a site's LDAP details are read from, beside the repository. Not in
+#: version control: it names a real directory server, and possibly a CA path.
+ENV_FILE = "dev-stack.env"
+
+
+class StackError(RuntimeError):
+    """Something the stack needs is missing, with what to do about it."""
+
+
+@dataclass(frozen=True, slots=True)
+class Ldap:
+    """A site LDAP to authenticate against, as `admind` configures one."""
+
+    url: str
+    user_dn_templates: tuple[str, ...]
+    ca_file: str | None = None
+    starttls: bool = False
+    account_filter: str | None = None
+    verify_uid_attribute: str | None = "uidNumber"
+
+    def config(self) -> dict:
+        cfg: dict = {"url": self.url, "user_dn_templates": list(self.user_dn_templates)}
+        if self.ca_file:
+            cfg["ca_file"] = self.ca_file
+        if self.starttls:
+            cfg["starttls"] = True
+        if self.account_filter:
+            cfg["account_filter"] = self.account_filter
+        # `null` switches the check off, and is not the same as leaving it out.
+        if self.verify_uid_attribute != "uidNumber":
+            cfg["verify_uid_attribute"] = self.verify_uid_attribute or None
+        return cfg
+
+
+def read_env_file(path: Path) -> dict[str, str]:
+    """`KEY=value` lines, `#` comments, optional quotes. Nothing already in the
+    environment is overwritten: an exported variable is the more deliberate of
+    the two."""
+    found: dict[str, str] = {}
+    if not path.exists():
+        return found
+    for raw in path.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.partition("=")
+        if not sep:
+            raise StackError(f"{path}: {raw!r} is not KEY=value")
+        value = value.strip().strip('"').strip("'")
+        found[key.strip()] = value
+    return {k: v for k, v in found.items() if k not in os.environ}
+
+
+def ldap_from_env(env: dict[str, str]) -> Ldap | None:
+    """The site's LDAP, if `S32P_DEV_LDAP_URL` names one.
+
+    A URL without a DN template is an error rather than a fallback to the
+    static provider: it is a half-written `dev-stack.env`, and starting with
+    another login provider than the one it asks for would be the wrong
+    kindness.
+    """
+
+    def get(name: str) -> str | None:
+        return os.environ.get(name, env.get(name)) or None
+
+    url = get("S32P_DEV_LDAP_URL")
+    if not url:
+        return None
+    templates = get("S32P_DEV_LDAP_USER_DN_TEMPLATES")
+    if not templates:
+        raise StackError(
+            f"S32P_DEV_LDAP_URL is set but S32P_DEV_LDAP_USER_DN_TEMPLATES is not; "
+            f"give at least one DN with {{username}} in it (see {ENV_FILE}.example)"
+        )
+    verify = get("S32P_DEV_LDAP_VERIFY_UID_ATTRIBUTE")
+    return Ldap(
+        url=url,
+        user_dn_templates=tuple(t.strip() for t in templates.split(";") if t.strip()),
+        ca_file=get("S32P_DEV_LDAP_CA_FILE"),
+        starttls=(get("S32P_DEV_LDAP_STARTTLS") or "").lower() in ("1", "true", "yes"),
+        account_filter=get("S32P_DEV_LDAP_ACCOUNT_FILTER"),
+        verify_uid_attribute=None if verify == "none" else (verify or "uidNumber"),
+    )
+
+
+def _bao_binary() -> str:
+    bao = shutil.which(os.environ.get("S32P_BAO_BIN", "bao"))
+    if bao is None:
+        raise StackError(
+            "the directory needs an OpenBao: put `bao` on PATH (or set S32P_BAO_BIN), "
+            "or run with --level login, which needs none"
+        )
+    return bao
+
+
+@dataclass
+class Stack:
+    """Every process the system is made of, and the directory behind them."""
+
+    root: Path
+    level: str = "full"
+    ldap: Ldap | None = None
+    required_group: str | None = None
+    #: The static provider's password for you. Made up per run and printed; it
+    #: authenticates nothing but this stack.
+    password: str = field(default_factory=lambda: f"dev-{uuid.uuid4().hex[:12]}")
+    #: The directory prefix in OpenBao. Fixed, since the store is a dev server
+    #: that starts empty.
+    prefix: str = "s32p"
+
+    def __post_init__(self) -> None:
+        if self.level not in LEVELS:
+            raise StackError(f"--level is one of {', '.join(LEVELS)}, not {self.level!r}")
+        self.me = pwd.getpwuid(os.getuid())
+        if self.required_group is None:
+            self.required_group = grp.getgrgid(self.me.pw_gid).gr_name
+        self.root = self.root.resolve()
+        self.bao: OpenBaoServer | None = None
+        self.proxy: ProxyHarness | None = None
+        self.admind: AdmindHarness | None = None
+        self.directory: OpenBaoDirectory | None = None
+        self.service_key = (f"{self.me.pw_name}-webui", f"webui-{uuid.uuid4().hex}")
+        self.own_key = (f"{self.me.pw_name}-dev", f"dev-{uuid.uuid4().hex}")
+
+    # ----------------------------------------------------------------- paths
+
+    @property
+    def creds(self) -> Path:
+        return self.root / "creds"
+
+    @property
+    def summary_path(self) -> Path:
+        return self.root / "stack.json"
+
+    @property
+    def client_config(self) -> Path:
+        """A `client.yaml` for `s32p --config`, so the user CLI reaches this
+        stack without a site file or a flag for each call."""
+        return self.root / "client.yaml"
+
+    @property
+    def webui_env(self) -> Path:
+        """What the web UI backend needs to talk to `admind`, in the shape its
+        own configuration takes."""
+        return self.root / "webui.env"
+
+    # ----------------------------------------------------------------- start
+
+    def prepare_root(self) -> None:
+        """Make `root` an empty directory of ours.
+
+        A directory holding a previous stack is cleared — it is ours, and its
+        OpenBao held nothing that outlived the process anyway. Anything else is
+        refused: `--dir` is a path somebody typed, and this is not the program
+        to discover what was in it.
+        """
+        if self.root.exists() and any(self.root.iterdir()):
+            if not self.summary_path.exists():
+                raise StackError(
+                    f"{self.root} is not empty and holds no stack.json, so it is not a "
+                    f"previous stack of ours; empty it or give another --dir"
+                )
+            shutil.rmtree(self.root)
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def start(self) -> None:
+        self.prepare_root()
+        pki = make_pki(self.root / "tls", sans=["IP:127.0.0.1", "DNS:localhost"])
+        self.ca = pki.ca
+
+        if self.level != "login":
+            self.start_directory()
+        if self.level == "full":
+            self.start_proxy()
+        self.start_admind(pki)
+        self.write_summary()
+
+    def start_directory(self) -> None:
+        self.bao = OpenBaoServer(bao_bin=_bao_binary(), work_dir=self.root / "openbao")
+        self.bao.start()
+        openbao_setup(
+            address=self.bao.address,
+            token=self.bao.root_token,
+            proxy_role_id_file=self.creds / "proxy-role-id",
+            proxy_secret_id_file=self.creds / "proxy-secret-id",
+            admin_role_id_file=self.creds / "admin-role-id",
+            admin_secret_id_file=self.creds / "admin-secret-id",
+            prefix=self.prefix,
+        )
+        self.directory = OpenBaoDirectory(
+            address=self.bao.address,
+            role_id_file=self.creds / "admin-role-id",
+            secret_id_file=self.creds / "admin-secret-id",
+            prefix=self.prefix,
+        )
+        self.seed(self.directory)
+
+    def seed(self, directory: OpenBaoDirectory) -> None:
+        """Enough for every page to have something to show."""
+        me = self.me
+        directory.add_user(
+            User(
+                access_key=self.own_key[0],
+                secret_key=self.own_key[1],
+                username=me.pw_name,
+                uid=me.pw_uid,
+                gid=me.pw_gid,
+            )
+        )
+        # The web UI backend's own credential: a service key, which is nobody's
+        # to list, rotate or delete through the API (companion §10.1).
+        directory.add_user(
+            User(
+                access_key=self.service_key[0],
+                secret_key=self.service_key[1],
+                username=me.pw_name,
+                uid=me.pw_uid,
+                gid=me.pw_gid,
+            ),
+            service=True,
+        )
+
+        mine = Grant("uid", str(me.pw_uid), "read_write")
+        for name in OWN_BUCKETS:
+            path = self.root / "buckets" / name
+            directory.add_bucket(
+                Bucket(
+                    name=name,
+                    data_path=path,
+                    grants=(mine,),
+                    bucket_id=f"bkt-{name}",
+                    owner_uid=me.pw_uid,
+                )
+            )
+            # Something to list: an empty bucket is a page that cannot be told
+            # from a broken one.
+            (path / "readme.txt").write_text(f"{name}, from the dev stack\n")
+            (path / "subdirectory").mkdir(exist_ok=True)
+            (path / "subdirectory" / "file.txt").write_text("an object in a prefix\n")
+
+        # A colleague's bucket, shared with you read-only.
+        directory.add_bucket(
+            Bucket(
+                name=SHARED_BUCKET,
+                data_path=self.root / "buckets" / SHARED_BUCKET,
+                grants=(
+                    Grant("uid", str(COLLEAGUE_UID), "read_write"),
+                    Grant("uid", str(me.pw_uid), "read_only"),
+                ),
+                bucket_id="bkt-shared",
+                owner_uid=COLLEAGUE_UID,
+            )
+        )
+        # And one they share under a name you already use, which your own
+        # bucket wins (companion §4.2): the conflicts page.
+        directory.add_bucket(
+            Bucket(
+                name="their-data",
+                data_path=self.root / "buckets" / "their-data",
+                grants=(
+                    Grant("uid", str(COLLEAGUE_UID), "read_write"),
+                    Grant("uid", str(me.pw_uid), "read_only", CONFLICTING_BUCKET),
+                ),
+                bucket_id="bkt-conflict",
+                owner_uid=COLLEAGUE_UID,
+            )
+        )
+
+        # A place to register a directory from (companion §9).
+        browse = self.root / "browse"
+        for sub in ("projects", "projects/2026", "archive"):
+            (browse / sub).mkdir(parents=True, exist_ok=True)
+        (browse / "projects" / "2026" / "notes.txt").write_text("a file under a browse root\n")
+        self.browse_root_id = directory.add_browse_root(
+            "dev-browse",
+            browse,
+            root_id="root-dev",
+            grants=(f"uid:{me.pw_uid}:browse_register",),
+        )
+
+    def start_proxy(self) -> None:
+        assert self.bao is not None
+        self.proxy = ProxyHarness(
+            session_dir=self.root / "proxy",
+            channel_enabled=True,
+            browse_enabled=True,
+            auth_config={
+                "backend": "openbao",
+                "openbao": {
+                    "address": self.bao.address,
+                    "approle_mount": "approle",
+                    "role_id_file": str(self.creds / "proxy-role-id"),
+                    "secret_id_file": str(self.creds / "proxy-secret-id"),
+                    "kv_mount": "secret",
+                    "prefix": self.prefix,
+                },
+                # Long enough that a change you see at once came over the
+                # channel, and not from an expiry that happened to be due.
+                "cache": {
+                    "enabled": True,
+                    "user_ttl_secs": 600,
+                    "buckets_ttl_secs": 600,
+                    "negative_ttl_secs": 600,
+                },
+            },
+        )
+        self.proxy.start()
+
+    def start_admind(self, pki) -> None:
+        extra: dict = {"auth": {"required_group": self.required_group}}
+        if self.ldap is not None:
+            extra["ldap"] = self.ldap.config()
+        else:
+            users = self.root / "users.yaml"
+            users.write_text(
+                yaml.safe_dump(
+                    {
+                        "users": [
+                            {
+                                "username": self.me.pw_name,
+                                "password": self.password,
+                                "uid": self.me.pw_uid,
+                                "groups": [self.required_group],
+                            }
+                        ]
+                    }
+                )
+            )
+            users.chmod(0o600)
+            extra["auth"]["static_users"] = str(users)
+        if self.proxy is not None:
+            extra["proxy_channel"] = {"socket": str(self.proxy.channel_socket)}
+
+        admind_dir = self.root / "admind"
+        admind_dir.mkdir(exist_ok=True)
+        openbao_address = self.bao.address if self.bao else "https://127.0.0.1:1"
+        self.admind = AdmindHarness(
+            session_dir=admind_dir,
+            cert=pki.cert,
+            key=pki.key,
+            openbao_address=openbao_address,
+            openbao_prefix=self.prefix,
+            role_id_file=self.creds / "admin-role-id" if self.bao else None,
+            secret_id_file=self.creds / "admin-secret-id" if self.bao else None,
+            extra_config=extra,
+        )
+        self.admind.start()
+
+    # --------------------------------------------------------------- outputs
+
+    def summary(self) -> dict:
+        assert self.admind is not None
+        return {
+            "level": self.level,
+            "root": str(self.root),
+            "admin_url": self.admind.base_url,
+            "ca_file": str(self.ca),
+            "login": {
+                "provider": "ldap" if self.ldap else "static",
+                "username": self.me.pw_name,
+                "password": None if self.ldap else self.password,
+                "required_group": self.required_group,
+            },
+            "service_credential": {
+                "access_key": self.service_key[0],
+                "secret_key": self.service_key[1],
+            }
+            if self.level != "login"
+            else None,
+            "own_key": {"access_key": self.own_key[0], "secret_key": self.own_key[1]}
+            if self.level != "login"
+            else None,
+            "proxy_url": self.proxy.base_url if self.proxy else None,
+            "openbao": self.bao.address if self.bao else None,
+            "logs": {
+                name: str(path)
+                for name, path in (
+                    ("admind", self.admind.log_path),
+                    ("proxy", self.proxy.log_path if self.proxy else None),
+                    ("openbao", self.bao.log_path if self.bao else None),
+                )
+                if path is not None
+            },
+        }
+
+    def write_summary(self) -> None:
+        summary = self.summary()
+        self.summary_path.write_text(json.dumps(summary, indent=2) + "\n")
+        self.client_config.write_text(
+            yaml.safe_dump({"admin_url": summary["admin_url"], "ca_file": str(self.ca)})
+        )
+        lines = [
+            f"S32P_ADMIN_URL={summary['admin_url']}",
+            f"S32P_CA_FILE={self.ca}",
+        ]
+        if summary["service_credential"]:
+            lines += [
+                f"S32P_SERVICE_ACCESS_KEY={self.service_key[0]}",
+                f"S32P_SERVICE_SECRET_KEY={self.service_key[1]}",
+            ]
+        if summary["proxy_url"]:
+            lines.append(f"S32P_PROXY_URL={summary['proxy_url']}")
+        self.webui_env.write_text("\n".join(lines) + "\n")
+        self.webui_env.chmod(0o600)
+
+    def describe(self) -> str:
+        s = self.summary()
+        out = [
+            "",
+            f"  s32p dev stack — level {self.level}",
+            "",
+            f"    admind      {s['admin_url']}   (CA: {s['ca_file']})",
+        ]
+        if s["proxy_url"]:
+            out.append(f"    proxy       {s['proxy_url']}")
+        if s["openbao"]:
+            out.append(f"    openbao     {s['openbao']}")
+        out += [
+            "",
+            f"    log in as   {s['login']['username']}"
+            + (
+                "   with your directory password (LDAP)"
+                if self.ldap
+                else f"   password: {s['login']['password']}"
+            ),
+            f"    group       {s['login']['required_group']}  (required_group)",
+        ]
+        if s["service_credential"]:
+            out += [
+                "",
+                f"    web UI key  {s['service_credential']['access_key']}"
+                f" / {s['service_credential']['secret_key']}",
+                f"    your S3 key {s['own_key']['access_key']}"
+                f" / {s['own_key']['secret_key']}",
+            ]
+        out += [
+            "",
+            f"    s32p        s32p --config {self.client_config} buckets",
+            f"    web UI env  {self.webui_env}",
+            f"    logs        {self.root}",
+            "",
+            "  Ctrl-C to stop.",
+            "",
+        ]
+        return "\n".join(out)
+
+    # ----------------------------------------------------------------- stop
+
+    def stop(self) -> None:
+        """Stop everything that started, newest first, whatever fails."""
+        for name, part in (
+            ("admind", self.admind),
+            ("proxy", self.proxy),
+            ("openbao", self.bao),
+        ):
+            if part is None:
+                continue
+            try:
+                part.stop()
+            except Exception as e:  # noqa: BLE001 — one failure must not strand the rest
+                print(f"stopping {name} failed: {e}", file=sys.stderr)
+
+    def __enter__(self) -> Stack:
+        self.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.stop()
+
+
+def default_root() -> Path:
+    """Short, and outside the repository: the proxy's worker sockets live
+    under it, and a Unix socket path is bounded (108 bytes) — a stack under a
+    checkout in a home directory can exceed it."""
+    return Path(f"/tmp/s32p-dev-{pwd.getpwuid(os.getuid()).pw_name}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="stack",
+        description="Run s32p locally: OpenBao, the proxy and s32p-admind, with a "
+        "directory that has something in it.",
+    )
+    parser.add_argument("--level", choices=LEVELS, default="full", help="how much to run")
+    parser.add_argument("--dir", type=Path, default=None, help="where it lives")
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        default=Path(__file__).resolve().parents[2] / ENV_FILE,
+        help=f"site LDAP details, if any (default: <repo>/{ENV_FILE})",
+    )
+    parser.add_argument(
+        "--required-group",
+        default=None,
+        help="the group a login must be in (default: your primary group)",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        env = read_env_file(args.env_file)
+        stack = Stack(
+            root=args.dir or default_root(),
+            level=args.level,
+            ldap=ldap_from_env(env),
+            required_group=args.required_group
+            or os.environ.get("S32P_DEV_REQUIRED_GROUP")
+            or env.get("S32P_DEV_REQUIRED_GROUP"),
+        )
+    except StackError as e:
+        print(f"stack: {e}", file=sys.stderr)
+        return 2
+
+    try:
+        stack.start()
+    except StackError as e:
+        print(f"stack: {e}", file=sys.stderr)
+        return 2
+    except Exception:
+        stack.stop()
+        raise
+
+    print(stack.describe(), flush=True)
+
+    stopping = False
+
+    def on_signal(_signum, _frame):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+    try:
+        while not stopping:
+            signal.pause()
+    finally:
+        print("stopping…", flush=True)
+        stack.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

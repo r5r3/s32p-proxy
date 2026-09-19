@@ -1,2 +1,6 @@
 Cargo.lock
 target
+
+# The dev stack's site details: a real directory server, and possibly a CA
+# path. `dev-stack.env.example` is the template that is in version control.
+dev-stack.env

@@ -942,6 +942,17 @@ Workers are launched on-demand and bind to loopback (`127.0.0.1:<port>`) or to a
 
 ---
 
+### The whole system, locally
+
+`pixi run stack` (in `tests-integration/`) starts OpenBao, the proxy and
+`s32p-admind` together, with a directory that already holds buckets, a share, a
+name conflict and a browse root, and prints how to reach each of them. It keeps
+running until Ctrl-C. `--level login` starts `s32p-admind` alone, which needs no
+OpenBao; `--level directory` leaves out the proxy. See
+`tests-integration/README.md`.
+
+---
+
 ## Testing with MinIO Client (`mcli`)
 
 ```bash
