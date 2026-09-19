@@ -709,8 +709,38 @@ def test_a_bucket_is_unregistered_with_a_login_and_the_directory_stays(world, tm
 
     run = _change(world, tmp_path, "unregister", "going", stdin=PASSWORD + "\n")
     assert run.returncode == 0, run.stderr
-    assert run.stdout.startswith("Unregistered going."), run.stdout
+    # No proxy channel in this world, so the CLI says the bound the service
+    # answered rather than claiming it is already in effect (5.6).
+    assert run.stdout.startswith(
+        "Unregistered going. People it was shared with stop reaching it within 2 minutes."
+    ), run.stdout
     listed = json.loads(_change(world, tmp_path, "--json", "buckets").stdout)
     assert "going" not in {b["name"] for b in listed["buckets"]}
     assert (world.buckets / "cli-going").is_dir(), "the filesystem is not the CLI's to touch"
+
+
+def test_an_alias_of_a_bucket_no_longer_shared_can_still_be_dropped(world, tmp_path):
+    """Phase 5.6, finding 10: the alias is the caller's own document, and the
+    service reads nothing else to remove it — but the CLI resolved the bucket
+    against the current listing first, so a share withdrawn meanwhile left the
+    name stuck, and it would reapply if the bucket were ever shared again."""
+    assert _login(world, tmp_path).returncode == 0
+    _own_bucket(world, "cli-lent", "lent")
+    world.directory.set_owner("cli-lent", OTHER_UID)
+    world.directory.share("cli-lent", world.me.pw_uid, share_as="lent-to-me")
+    try:
+        named = _change(world, tmp_path, "alias", "lent-to-me", "my-lent")
+        assert named.returncode == 0, named.stderr
+
+        # The owner withdraws the share: the bucket leaves the listing entirely.
+        world.directory.unshare("cli-lent", world.me.pw_uid)
+        listed = json.loads(_change(world, tmp_path, "--json", "buckets").stdout)
+        assert "my-lent" not in {b["name"] for b in listed["buckets"]}
+
+        dropped = _change(world, tmp_path, "alias", "cli-lent", "--remove")
+        assert dropped.returncode == 0, dropped.stderr
+        assert dropped.stdout.startswith("Removed your own name for it"), dropped.stdout
+        assert _change(world, tmp_path, "alias", "cli-lent", "--remove").returncode == 1
+    finally:
+        world.directory.rm_bucket("cli-lent")
 

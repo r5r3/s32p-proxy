@@ -147,6 +147,21 @@ impl BucketsResponse {
     }
 }
 
+/// `DELETE /v1/buckets/{bucket_id}`: the bucket is gone from the directory, and
+/// when the people it was shared with stop being served.
+///
+/// `0` when the proxy confirmed it had dropped what it held for **every person**
+/// the bucket granted; the site's `sharing.group_propagation_secs` when a group
+/// held a grant — whose members this service cannot name — or when the proxy
+/// could not be told. As [`crate::ShareResult::visible_within_secs`], and for
+/// the same reason: an unregistration is a revocation of other people's shares.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnregisteredBucket {
+    pub bucket_id:        String,
+    pub name:             String,
+    pub ends_within_secs: u32,
+}
+
 #[cfg(test)]
 mod tests {
     use s32p_directory::{BucketView, Principal, Shadowed};

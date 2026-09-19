@@ -67,7 +67,7 @@ use crate::{
     audit::Event,
     auth::{self, Authenticated},
     authorize,
-    buckets::{AliasStore, BucketStore, ShareWrite, Unshare},
+    buckets::{AliasStore, BucketStore, ShareWrite, Unshare, shares_on},
     config::SharingConfig,
     login::LoginState,
     proxy_channel::InvalidatePerson,
@@ -306,7 +306,7 @@ async fn share(
     }
     let max = state.cfg.max_shares_per_bucket as usize;
     let replaces = bucket.acl.iter().any(|e| e.principal == target.principal);
-    if !replaces && bucket.acl.len() >= max {
+    if !replaces && shares_on(&bucket) >= max {
         return event.refuse(ErrorCode::TooManyShares, "the bucket is at max_shares_per_bucket");
     }
 
@@ -620,7 +620,7 @@ mod tests {
             principal: Principal,
             access: AccessLevel,
             share_as: Option<String>,
-            max_grants: usize,
+            max_shares: usize,
         ) -> anyhow::Result<ShareWrite> {
             let mut docs = self.0.lock().unwrap();
             let Some(bucket) = docs.get_mut(bucket_id).filter(|b| b.owner_uid == Some(owner_uid))
@@ -628,7 +628,7 @@ mod tests {
                 return Ok(ShareWrite::NotTheirs);
             };
             if !bucket.acl.iter().any(|e| e.principal == principal)
-                && bucket.acl.len() >= max_grants
+                && shares_on(bucket) >= max_shares
             {
                 return Ok(ShareWrite::TooMany);
             }
@@ -1128,9 +1128,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_bucket_at_its_limit_takes_no_new_recipient_but_a_changed_one() {
-        // The owner's grant plus one.
+        // One share: the owner's own grant is not one, so a configured 1 means
+        // one recipient (5.6).
         let service =
-            service_with(SharingConfig { max_shares_per_bucket: 2, ..SharingConfig::default() });
+            service_with(SharingConfig { max_shares_per_bucket: 1, ..SharingConfig::default() });
         assert_eq!(
             share_as(&service, "b-mine", "user:bob", None, PASSWORD).await.0,
             StatusCode::CREATED

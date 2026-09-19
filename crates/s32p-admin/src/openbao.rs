@@ -81,13 +81,20 @@ pub struct NameIndexReport {
     /// exactly like an abandoned claim, and deleting one would hand its name
     /// to somebody else.
     pub too_young:      usize,
+    /// Two buckets of **one owner** under one name, as `(owner, name,
+    /// bucket_id, the bucket the claim names)`. Nothing here can repair it —
+    /// which of them keeps the name is the owner's to say — but nothing else
+    /// reports it either: `check_owned_names_unique` runs only on an import.
+    /// Owner-less duplicates are not listed: the `_operator` namespace has
+    /// always tolerated them and resolution shadows the loser deterministically.
+    pub duplicates:     Vec<(Option<u32>, String, String, String)>,
 }
 
 impl NameIndexReport {
     /// Whether the index and the documents disagree at all — the exit-code
     /// condition for the CLI, and what a monitoring check watches.
     pub fn is_clean(&self) -> bool {
-        self.missing.is_empty() && self.stale.is_empty()
+        self.missing.is_empty() && self.stale.is_empty() && self.duplicates.is_empty()
     }
 }
 
@@ -117,6 +124,10 @@ const KEY_INDEX_ATTEMPTS: usize = 8;
 
 /// The same, for a bucket's grant index.
 const INDEX_ATTEMPTS: usize = 8;
+
+/// How often a name claim is tried when the claim standing in its way is
+/// released while it is being read back.
+const CLAIM_ATTEMPTS: usize = 8;
 
 /// How often a change to a bucket document is tried when another writer
 /// changed the document between the read and the write. Each attempt is
@@ -847,6 +858,15 @@ path "{kv_mount}/metadata/{prefix}/*" {{
     /// Try to record `bucket_id` as the holder of `name` in `owner_uid`'s
     /// namespace. `cas = 0` makes this a claim: concurrent attempts serialise
     /// in the directory and exactly one wins.
+    ///
+    /// A claim that was held when we wrote and gone when we read it back — the
+    /// holder was released in between — is **tried again**, not reported as
+    /// success. Taking it for success wrote a bucket whose name nothing claimed,
+    /// and a later registration of that name then succeeded too, leaving one
+    /// owner with two buckets of one name: exactly what this index exists to
+    /// prevent. It happens when an owner unregisters one bucket while
+    /// registering another under its name. `Vanished` is left for the case that
+    /// keeps happening, where a caller retrying makes no sense either.
     async fn claim_name(
         &self,
         owner_uid: Option<u32>,
@@ -856,21 +876,24 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         let path = self.layout.idx_name(owner_uid, name);
         let doc = NameClaimDoc { bucket_id: bucket_id.to_string() };
 
-        match self.client.kv2_write_cas(&self.kv_mount, &path, &doc, 0).await? {
-            CasOutcome::Written => Ok(NameClaim::Claimed),
-            CasOutcome::Conflict => {
-                // Somebody holds it. Who decides whether this is a no-op or a
-                // refusal, so read it back rather than guessing.
-                match self.kv_get_opt::<NameClaimDoc>(&path).await? {
-                    Some(held) if held.bucket_id == bucket_id => Ok(NameClaim::AlreadyOurs),
-                    Some(held) => Ok(NameClaim::HeldByOther(held.bucket_id)),
-                    // Claimed and released between our write and our read. Rare
-                    // and self-correcting: the caller retries or the next write
-                    // claims it.
-                    None => Ok(NameClaim::Vanished),
+        for _ in 0..CLAIM_ATTEMPTS {
+            match self.client.kv2_write_cas(&self.kv_mount, &path, &doc, 0).await? {
+                CasOutcome::Written => return Ok(NameClaim::Claimed),
+                CasOutcome::Conflict => {
+                    // Somebody holds it. Who decides whether this is a no-op or
+                    // a refusal, so read it back rather than guessing.
+                    match self.kv_get_opt::<NameClaimDoc>(&path).await? {
+                        Some(held) if held.bucket_id == bucket_id => {
+                            return Ok(NameClaim::AlreadyOurs);
+                        }
+                        Some(held) => return Ok(NameClaim::HeldByOther(held.bucket_id)),
+                        // Claimed and released between our write and our read.
+                        None => continue,
+                    }
                 }
             }
         }
+        Ok(NameClaim::Vanished)
     }
 
     /// Drop a claim, but only if it still points at `bucket_id`. Guarding on
@@ -1300,7 +1323,30 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             }
             // The document first: from here no write conditional on any
             // version of it can land, so nothing puts it back.
-            self.kv_delete_metadata(&path).await?;
+            //
+            // A failure here would otherwise leave the bucket alive with every
+            // grant erased — the withdrawal above is what made the delete
+            // conditional — so the grants go back before the error is returned,
+            // and the caller's retry starts from the bucket as it was.
+            if let Err(deleting) = self.kv_delete_metadata(&path).await {
+                let restored = self
+                    .client
+                    .kv2_write_cas(&self.kv_mount, &path, &bucket, meta.version + 1)
+                    .await;
+                return match restored {
+                    Ok(CasOutcome::Written) => Err(deleting
+                        .context("the bucket could not be deleted; its grants were put back")),
+                    // Somebody wrote it meanwhile, so the empty ACL is already
+                    // gone; or the restore itself failed, which is worth its own
+                    // sentence because the grants are then only in the previous
+                    // KV version.
+                    Ok(CasOutcome::Conflict) => Err(deleting),
+                    Err(restoring) => Err(deleting.context(format!(
+                        "the bucket could not be deleted, and its grants could not be put back \
+                         ({restoring:#}); the version before this call still holds them"
+                    ))),
+                };
+            }
             for e in &bucket.acl {
                 self.index_remove_bucket(&e.principal, bid).await?;
             }
@@ -1802,11 +1848,21 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             match held.get(&key) {
                 // Already ours: nothing to do.
                 Some(holder) if holder == &b.id => continue,
-                // Held by a live bucket: a pre-existing duplicate, which
-                // resolution shadows deterministically and which the
-                // duplicate report already names. Claiming here would only
-                // fail, so it is not attempted and not called missing.
-                Some(_) => continue,
+                // Held by a live bucket: a duplicate. Claiming here would only
+                // fail, so it is not attempted and not called missing — but it
+                // is reported, since an owner may not have two buckets of one
+                // name and nothing else would say so.
+                Some(holder) => {
+                    if b.owner_uid.is_some() {
+                        report.duplicates.push((
+                            b.owner_uid,
+                            b.name.clone(),
+                            b.id.clone(),
+                            holder.clone(),
+                        ));
+                    }
+                    continue;
+                }
                 None => {}
             }
 

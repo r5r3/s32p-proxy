@@ -259,6 +259,7 @@ fn main() -> Result<()> {
                     Some(stat) => state.with_stat(stat),
                     None => state,
                 };
+                let state = state.with_propagation_secs(cfg.sharing.group_propagation_secs);
                 match registration_invalidate {
                     Some(channel) => state.with_invalidate(channel),
                     None => state,

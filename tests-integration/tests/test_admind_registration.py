@@ -366,7 +366,10 @@ def test_unregistering_removes_the_entry_and_leaves_the_directory(world, login):
     r = _send(
         world, "DELETE", f"/v1/buckets/{made['bucket_id']}", login, {"password": PASSWORD}
     )
-    assert r.status_code == 204, r.text
+    assert r.status_code == 200, r.text
+    # It says when the people it was shared with stop being served (5.6); this
+    # one was shared with nobody, and this `admind` has a channel.
+    assert r.json()["ends_within_secs"] == 0, r.text
     assert "temporary" not in _buckets(world, login)
     # "Delete bucket" means something else in S3, and this is not that.
     assert directory.is_dir(), "the filesystem is not this service's to touch"

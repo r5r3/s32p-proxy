@@ -22,7 +22,7 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
     ApiError, BucketsResponse, ConflictsResponse, LoginRequest, LoginResponse, RegisterRequest,
-    RegisteredBucket,
+    RegisteredBucket, UnregisteredBucket,
     credentials::{
         CreateKeyRequest, IssuedKey, KeyView, KeysResponse, PasswordRequest, ScopeRequest,
     },
@@ -218,18 +218,19 @@ impl Client {
         decode(status, &body)
     }
 
-    /// `DELETE /v1/buckets/{id}`: one of the caller's buckets unregistered. The
-    /// directory is untouched. Like [`Self::create_key`].
+    /// `DELETE /v1/buckets/{id}`: one of the caller's buckets unregistered, and
+    /// when its recipients stop being served. The filesystem is untouched. Like
+    /// [`Self::create_key`].
     pub async fn unregister(
         &self,
         token: &Credentials,
         bucket_id: &str,
         password: &PasswordRequest,
-    ) -> Result<(), ClientError> {
+    ) -> Result<UnregisteredBucket, ClientError> {
         let path = paths::bucket(bucket_id);
         let request = self.with_password(token, Method::DELETE, &path, password)?;
         let (status, body) = self.send(request).await?;
-        decode_no_content(status, &body)
+        decode(status, &body)
     }
 
     /// `GET /v1/buckets/{id}/shares`: one of the caller's buckets' grants.

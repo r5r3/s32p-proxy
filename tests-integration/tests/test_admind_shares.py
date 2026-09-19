@@ -377,7 +377,9 @@ def test_unregistering_a_shared_bucket_ends_the_recipients_access_at_once(world)
     assert GOING in _recipient_sees(world)
 
     r = _send(world, "DELETE", f"/v1/buckets/{GOING_ID}", {"password": PASSWORD})
-    assert r.status_code == 204, r.text
+    assert r.status_code == 200, r.text
+    # The recipient was told, and there was no group grant on it: in effect now.
+    assert r.json()["ends_within_secs"] == 0, r.text
     assert GOING not in _recipient_sees(world), "a ten-minute cache, and gone at once"
 
 

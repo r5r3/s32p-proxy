@@ -59,8 +59,12 @@ pub trait BucketStore: Send + Sync {
     async fn delete_owned(&self, bucket_id: &str, owner_uid: u32) -> Result<Option<BucketDoc>>;
 
     /// Grant `principal` on the bucket if `owner_uid` owns it when the grant is
-    /// written, and if a new grant keeps it within `max_grants` (companion
+    /// written, and if a new grant keeps it within `max_shares` (companion
     /// §4.4). Add-or-replace, as [`put_grant`] does it.
+    ///
+    /// The owner's own grant is not a share and is not counted: it is what they
+    /// read their own bucket through, and counting it made a configured N mean
+    /// N-1 recipients.
     async fn share(
         &self,
         bucket_id: &str,
@@ -68,7 +72,7 @@ pub trait BucketStore: Send + Sync {
         principal: Principal,
         access: AccessLevel,
         share_as: Option<String>,
-        max_grants: usize,
+        max_shares: usize,
     ) -> Result<ShareWrite>;
 
     /// Withdraw `principal`'s grant if `owner_uid` owns the bucket when it is
@@ -116,7 +120,7 @@ impl BucketStore for OpenBaoAdmin {
         principal: Principal,
         access: AccessLevel,
         share_as: Option<String>,
-        max_grants: usize,
+        max_shares: usize,
     ) -> Result<ShareWrite> {
         // Decided inside the write, so a retried write decides again on what it
         // replaces.
@@ -127,7 +131,7 @@ impl BucketStore for OpenBaoAdmin {
                 return Ok(false);
             }
             let new = !bucket.acl.iter().any(|e| e.principal == principal);
-            if new && bucket.acl.len() >= max_grants {
+            if new && shares_on(bucket) >= max_shares {
                 outcome = ShareWrite::TooMany;
                 return Ok(false);
             }
@@ -189,4 +193,14 @@ impl AliasStore for OpenBaoAdmin {
     async fn remove(&self, uid: u32, bucket_id: &str) -> Result<bool> {
         self.remove_alias(uid, bucket_id).await
     }
+}
+
+/// How many shares a bucket carries: every grant but the owner's own, which is
+/// how they reach their own bucket rather than a share of it.
+pub fn shares_on(bucket: &BucketDoc) -> usize {
+    bucket
+        .acl
+        .iter()
+        .filter(|e| !matches!(e.principal, Principal::Uid { uid } if Some(uid) == bucket.owner_uid))
+        .count()
 }

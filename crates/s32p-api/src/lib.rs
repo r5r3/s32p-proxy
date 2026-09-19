@@ -57,7 +57,7 @@ pub use browse::{
 };
 pub use buckets::{
     BucketEntry, BucketsResponse, ConflictEntry, ConflictsResponse, RegisterRequest,
-    RegisteredBucket, UserRef,
+    RegisteredBucket, UnregisteredBucket, UserRef,
 };
 #[cfg(feature = "client")]
 pub use client::{Client, ClientError, Credentials, Trust, admin_base_url};

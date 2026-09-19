@@ -9,7 +9,7 @@ use anyhow::Result;
 use s32p_api::{
     AccessLevel, AliasResult, BucketsResponse, ConflictEntry, ConflictsResponse, IssuedKey,
     KeyView, KeysResponse, LoginResponse, NameSource, Principal, RegisteredBucket, RevokedShare,
-    ShareResult, SharesResponse, UserRef,
+    ShareResult, SharesResponse, UnregisteredBucket, UserRef,
 };
 use serde::Serialize;
 
@@ -185,7 +185,7 @@ pub fn shared(bucket: &str, result: &ShareResult) -> String {
         printable(&share.to.to_string()),
         access(share.access),
         printable(name),
-        when(result.visible_within_secs, "They see it", "Its members see it"),
+        when(result.visible_within_secs, "They see it", "Its members see it within"),
     )
 }
 
@@ -194,7 +194,7 @@ pub fn unshared(bucket: &str, revoked: &RevokedShare) -> String {
         "Withdrew the share of {} from {}. {}\n",
         printable(bucket),
         printable(&revoked.to.to_string()),
-        when(revoked.visible_within_secs, "It ends", "It ends for its members"),
+        when(revoked.visible_within_secs, "It ends", "It ends for its members within"),
     )
 }
 
@@ -207,29 +207,33 @@ pub fn registered(bucket: &RegisteredBucket) -> String {
     )
 }
 
-pub fn unregistered(bucket: &str) -> String {
+pub fn unregistered(bucket: &UnregisteredBucket) -> String {
     format!(
-        "Unregistered {}. People it was shared with lose it now, groups within a few minutes; \
-         the directory itself is untouched.\n",
-        printable(bucket)
+        "Unregistered {}. {} The directory itself is untouched.\n",
+        printable(&bucket.name),
+        when(
+            bucket.ends_within_secs,
+            "Nobody it was shared with reaches it any more as of",
+            "People it was shared with stop reaching it within",
+        ),
     )
 }
 
 pub fn aliased(result: &AliasResult) -> String {
-    let now = when(result.visible_within_secs, "Your keys see it", "Your keys see it");
+    let now = when(result.visible_within_secs, "Your keys see it", "Your keys see it within");
     match &result.name {
         Some(name) => format!("You now see that bucket as {}. {now}\n", printable(name)),
         None => format!("Removed your own name for it; it shows as shared again. {now}\n"),
     }
 }
 
-/// "… now", or "… within about N seconds" when the service could not make it so
-/// at once.
+/// "… now", or "… within N" when the service could not make it so at once —
+/// which it says itself; nothing here assumes it (5.6).
 fn when(secs: u32, now: &str, later: &str) -> String {
     if secs == 0 {
         format!("{now} now.")
     } else {
-        format!("{later} within {}.", duration(u64::from(secs)))
+        format!("{later} {}.", duration(u64::from(secs)))
     }
 }
 

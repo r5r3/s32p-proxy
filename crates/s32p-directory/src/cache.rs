@@ -43,7 +43,10 @@
 
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -90,6 +93,12 @@ type FlightSlots = Mutex<HashMap<String, Arc<Mutex<()>>>>;
 
 pub struct CachingDirectory<D: ?Sized> {
     inner:                 Arc<D>,
+    /// Bumped by every invalidation. A fill that started before one does not
+    /// insert what it fetched: it read the backend before the change that the
+    /// invalidation is about, and inserting it would hold the old answer for a
+    /// whole TTL — with `admind` having already told the caller their change is
+    /// in effect (`visible_within_secs: 0`).
+    generation:            AtomicU64,
     cfg:                   CacheConfig,
     users:                 RwLock<HashMap<String, Entry<Option<UserDoc>>>>,
     buckets:               RwLock<HashMap<String, Entry<Resolved>>>,
@@ -100,10 +109,30 @@ pub struct CachingDirectory<D: ?Sized> {
     browse_roots_inflight: FlightSlots,
 }
 
+impl<D: ?Sized> CachingDirectory<D> {
+    /// Whether a fill that started at `started_at` may still be inserted: it
+    /// may not once an invalidation has happened while it was in flight, since
+    /// what it fetched predates the change that invalidation was about.
+    fn still_current(&self, started_at: u64, key: &str, map: &'static str) -> bool {
+        let current = self.generation.load(Ordering::SeqCst);
+        if current == started_at {
+            return true;
+        }
+        tracing::debug!(
+            target: "s32p_directory::cache",
+            key,
+            map,
+            "a fill that started before an invalidation is not cached",
+        );
+        false
+    }
+}
+
 impl<D: Directory + ?Sized> CachingDirectory<D> {
     pub fn new(inner: Arc<D>, cfg: CacheConfig) -> Self {
         Self {
             inner,
+            generation: AtomicU64::new(0),
             cfg,
             users: RwLock::new(HashMap::new()),
             buckets: RwLock::new(HashMap::new()),
@@ -152,8 +181,11 @@ impl<D: Directory + ?Sized> Directory for CachingDirectory<D> {
             return Ok(hit);
         }
 
+        let started_at = self.generation.load(Ordering::SeqCst);
         let result = self.inner.user_by_access_key(access_key).await;
-        if let Ok(value) = &result {
+        if let Ok(value) = &result
+            && self.still_current(started_at, access_key, "users")
+        {
             let (ttl, outcome) = if value.is_some() {
                 (self.cfg.user_ttl, "positive")
             } else {
@@ -218,8 +250,11 @@ impl<D: Directory + ?Sized> Directory for CachingDirectory<D> {
             return Ok(hit);
         }
 
+        let started_at = self.generation.load(Ordering::SeqCst);
         let result = self.inner.buckets_for_access_key(access_key).await;
-        if let Ok(value) = &result {
+        if let Ok(value) = &result
+            && self.still_current(started_at, access_key, "buckets")
+        {
             // No distinct negative TTL: an empty view set is a valid positive
             // answer (e.g. a user with no granted buckets), and an unknown
             // access key already returns an empty `Resolved` in both backends
@@ -260,6 +295,7 @@ impl<D: Directory + ?Sized> Directory for CachingDirectory<D> {
     /// a key's mutation cannot change is left alone: the browse roots are held
     /// per uid and follow grants, not credentials.
     async fn invalidate_access_key(&self, access_key: &str) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         let user = self.users.write().await.remove(access_key).is_some();
         let buckets = self.buckets.write().await.remove(access_key).is_some();
         tracing::debug!(
@@ -283,6 +319,7 @@ impl<D: Directory + ?Sized> Directory for CachingDirectory<D> {
     /// a key whose user entry the cap evicted while its buckets stayed — keeps
     /// its answer until `buckets_ttl`, as it did before this call existed.
     async fn invalidate_uid(&self, uid: u32) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         let keys: Vec<String> = self
             .users
             .read()
@@ -326,9 +363,10 @@ impl<D: Directory + BrowseRootDirectory + ?Sized> BrowseRootDirectory for Cachin
         let result = match read_fresh(&self.browse_roots, &key).await {
             Some(hit) => Ok(hit),
             None => {
+                let started_at = self.generation.load(Ordering::SeqCst);
                 let result = self.inner.browse_roots_for_uid(uid).await;
                 match &result {
-                    Ok(value) => {
+                    Ok(value) if self.still_current(started_at, &key, "browse_roots") => {
                         let ttl = if value.is_some() {
                             self.cfg.buckets_ttl
                         } else {
@@ -350,6 +388,9 @@ impl<D: Directory + BrowseRootDirectory + ?Sized> BrowseRootDirectory for Cachin
                         )
                         .await;
                     }
+                    // Fetched before an invalidation: answered, not cached
+                    // (`still_current` says so in the log).
+                    Ok(_) => {}
                     Err(_) => tracing::debug!(
                         target: "s32p_directory::cache",
                         uid,
@@ -636,6 +677,71 @@ mod tests {
             (mock.user_calls.load(Ordering::SeqCst), mock.buckets_calls.load(Ordering::SeqCst)),
             (3, 2)
         );
+    }
+
+    /// A directory whose bucket resolution waits to be let through, so a fill
+    /// can be held in flight while the cache is invalidated.
+    struct Gated {
+        started: tokio::sync::Semaphore,
+        release: tokio::sync::Semaphore,
+        calls:   AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Directory for Gated {
+        async fn user_by_access_key(&self, k: &str) -> Result<Option<UserDoc>> {
+            Ok(Some(sample_user(k)))
+        }
+
+        async fn buckets_for_access_key(&self, _k: &str) -> Result<Resolved> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.started.add_permits(1);
+            let _ = self.release.acquire().await.expect("released");
+            Ok(Resolved {
+                views:    vec![sample_bucket("photos", AccessLevel::ReadWrite)],
+                shadowed: vec![],
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fill_that_started_before_an_invalidation_is_not_cached() {
+        // Otherwise the answer fetched before a share lands in the cache after
+        // it, and stands for a whole TTL — while `admind` has already told the
+        // sharer the recipient sees it now.
+        let gated = Arc::new(Gated {
+            started: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+            calls:   AtomicUsize::new(0),
+        });
+        let cache = Arc::new(CachingDirectory::new(
+            gated.clone(),
+            CacheConfig {
+                user_ttl:     Duration::from_secs(60),
+                buckets_ttl:  Duration::from_secs(60),
+                negative_ttl: Duration::from_secs(60),
+                max_entries:  4096,
+            },
+        ));
+        // The uid is known from the key's document, which is how the cache
+        // finds a person's keys.
+        cache.user_by_access_key("k1").await.unwrap();
+
+        let filling = tokio::spawn({
+            let cache = cache.clone();
+            async move { cache.buckets_for_access_key("k1").await.unwrap() }
+        });
+        let _ = gated.started.acquire().await.expect("the fill started");
+        cache.invalidate_uid(1000).await;
+        gated.release.add_permits(1);
+        filling.await.expect("the fill still answers its caller");
+        assert_eq!(gated.calls.load(Ordering::SeqCst), 1);
+
+        // The next read asks again rather than being served what was fetched
+        // before the invalidation.
+        gated.release.add_permits(1);
+        cache.buckets_for_access_key("k1").await.unwrap();
+        assert_eq!(gated.calls.load(Ordering::SeqCst), 2, "the stale fill was cached");
     }
 
     #[tokio::test]

@@ -314,10 +314,10 @@ fn change_bucket(
             let (bucket_id, name) = buckets::owned(&bucket, &seen)?;
             let password =
                 PasswordRequest { password: password_for(&format!("to unregister {name}"))? };
-            runtime
+            let gone = runtime
                 .block_on(client.unregister(&credentials, bucket_id, &password))
                 .map_err(refused)?;
-            render::unregistered(name)
+            if json { render::json(&gone)? } else { render::unregistered(&gone) }
         }
         BucketChange::Share { bucket, to, name, write } => {
             let (bucket_id, bucket_name) = buckets::owned(&bucket, &seen)?;
@@ -354,18 +354,23 @@ fn change_bucket(
                 .map_err(refused)?;
             if json { render::json(&revoked)? } else { render::unshared(bucket_name, &revoked) }
         }
-        BucketChange::Alias { bucket, name, remove } => {
+        BucketChange::Alias { bucket, remove: true, .. } => {
+            // Not resolved against the view: a share withdrawn since takes the
+            // bucket out of it, and that stale name is exactly the one to be
+            // able to drop. The service reads only the caller's own aliases, so
+            // the id is all it needs.
+            let bucket_id = buckets::shared_with_me(&bucket, &seen).unwrap_or(&bucket);
+            let result = runtime
+                .block_on(client.remove_alias(&credentials, bucket_id))
+                .map_err(refused)?;
+            if json { render::json(&result)? } else { render::aliased(&result) }
+        }
+        BucketChange::Alias { bucket, name, .. } => {
             let bucket_id = buckets::shared_with_me(&bucket, &seen)?;
-            let result = if remove {
-                runtime
-                    .block_on(client.remove_alias(&credentials, bucket_id))
-                    .map_err(refused)?
-            } else {
-                let name = buckets::bucket_name(name.as_deref().unwrap_or_default())?.to_string();
-                runtime
-                    .block_on(client.set_alias(&credentials, bucket_id, &AliasRequest { name }))
-                    .map_err(refused)?
-            };
+            let name = buckets::bucket_name(name.as_deref().unwrap_or_default())?.to_string();
+            let result = runtime
+                .block_on(client.set_alias(&credentials, bucket_id, &AliasRequest { name }))
+                .map_err(refused)?;
             if json { render::json(&result)? } else { render::aliased(&result) }
         }
     };
