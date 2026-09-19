@@ -91,10 +91,18 @@ pub struct NameIndexReport {
 }
 
 impl NameIndexReport {
-    /// Whether the index and the documents disagree at all — the exit-code
-    /// condition for the CLI, and what a monitoring check watches.
+    /// Whether the index and the documents disagree at all — what a monitoring
+    /// check watches.
     pub fn is_clean(&self) -> bool {
         self.missing.is_empty() && self.stale.is_empty() && self.duplicates.is_empty()
+    }
+
+    /// Whether anything is left for another pass: the exit-code condition for
+    /// the CLI. A write run repairs what it found, so what is left of it is a
+    /// claim too young to judge and a duplicate name, which no repair can
+    /// settle — which of the two buckets keeps the name is the owner's to say.
+    pub fn outstanding(&self, wrote: bool) -> bool {
+        if wrote { self.too_young > 0 || !self.duplicates.is_empty() } else { !self.is_clean() }
     }
 }
 
@@ -171,6 +179,15 @@ pub struct KeyIndexReport {
 impl KeyIndexReport {
     pub fn is_clean(&self) -> bool {
         self.missing.is_empty() && self.stale.is_empty()
+    }
+
+    /// Whether anything is left for another pass. What a run answers with, and
+    /// the two runs mean different things by it: a check run found something,
+    /// or a write run could not repair everything it was asked to — which is
+    /// only ever an entry too young to judge, since every other finding is
+    /// repaired or raised.
+    pub fn outstanding(&self, wrote: bool) -> bool {
+        if wrote { self.too_young > 0 } else { !self.is_clean() }
     }
 }
 
@@ -402,6 +419,13 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         self.client.kv2_list_opt(&self.kv_mount, rel_path).await
     }
 
+    /// The newest version at `rel_path`, deleted or not: what a check-and-set
+    /// write must name where a document was deleted but its metadata kept.
+    /// `0` where nothing was ever written.
+    async fn newest_version(&self, rel_path: &str) -> Result<u64> {
+        self.client.kv2_current_version(&self.kv_mount, rel_path).await
+    }
+
     /* ----------------------------- Index helpers ----------------------------- */
 
     async fn index_read(&self, rel_path: &str) -> Result<IndexDoc> {
@@ -422,12 +446,25 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         bucket_id: &str,
         present: bool,
     ) -> Result<bool> {
+        let mut deleted = false;
         for _ in 0..INDEX_ATTEMPTS {
-            let (mut idx, version) =
-                match self.client.kv2_read_with_meta::<IndexDoc>(&self.kv_mount, rel_path).await? {
-                    Some((idx, meta)) => (idx, meta.version),
-                    None => (IndexDoc::default(), 0),
-                };
+            // An index whose newest version is deleted reads as none but keeps
+            // its versions, so the `cas = 0` a first write names is refused
+            // there for as long as its metadata lives — which would block every
+            // write through this index, not just this one. Its newest version
+            // is what such a write has to name, and it is read **before** the
+            // document, never after: a write landing between the two is then
+            // either seen by the read or refused by the version, where the
+            // other order would write over it with an index computed without it.
+            // Asked only once `cas = 0` has been refused, so an index that is
+            // simply new costs no extra round trip.
+            let floor = if deleted { self.newest_version(rel_path).await? } else { 0 };
+            let read = self.client.kv2_read_with_meta::<IndexDoc>(&self.kv_mount, rel_path).await?;
+            deleted = read.is_none();
+            let (mut idx, version) = match read {
+                Some((idx, meta)) => (idx, meta.version),
+                None => (IndexDoc::default(), floor),
+            };
             if idx.bucket_ids.iter().any(|x| x == bucket_id) == present {
                 return Ok(false);
             }
@@ -506,12 +543,20 @@ path "{kv_mount}/metadata/{prefix}/*" {{
     /// version.
     async fn key_index_update(&self, uid: u32, access_key: &str, present: bool) -> Result<bool> {
         let path = self.layout.idx_uid_keys(uid);
+        let mut deleted = false;
         for _ in 0..KEY_INDEX_ATTEMPTS {
-            let (mut doc, version) =
-                match self.client.kv2_read_with_meta::<KeyIndexDoc>(&self.kv_mount, &path).await? {
-                    Some((doc, meta)) => (doc, meta.version),
-                    None => (KeyIndexDoc::default(), 0),
-                };
+            // A deleted index keeps its versions, and `cas = 0` is refused
+            // there: without this, one soft-deleted index would block every key
+            // write of its uid for good. The version is read before the
+            // document, and only once `cas = 0` has been refused
+            // (`bucket_index_update` says the rest).
+            let floor = if deleted { self.newest_version(&path).await? } else { 0 };
+            let read = self.client.kv2_read_with_meta::<KeyIndexDoc>(&self.kv_mount, &path).await?;
+            deleted = read.is_none();
+            let (mut doc, version) = match read {
+                Some((doc, meta)) => (doc, meta.version),
+                None => (KeyIndexDoc::default(), floor),
+            };
             if doc.access_keys.iter().any(|k| k == access_key) == present {
                 return Ok(false);
             }
@@ -642,7 +687,7 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         let path = self.layout.user(&access_key);
         // The newest version first, then the key: a key created between the two
         // reads is seen, never written over.
-        let newest = self.client.kv2_current_version(&self.kv_mount, &path).await?;
+        let newest = self.newest_version(&path).await?;
         let (previous, version) =
             match self.client.kv2_read_with_meta::<UserDoc>(&self.kv_mount, &path).await? {
                 Some((doc, meta)) => (Some(doc), meta.version),
@@ -702,9 +747,59 @@ path "{kv_mount}/metadata/{prefix}/*" {{
     }
 
     pub async fn delete_user(&self, access_key: &str, cleanup_acls: bool) -> Result<()> {
+        self.delete_user_where(access_key, cleanup_acls, None).await.map(|_| ())
+    }
+
+    /// [`Self::delete_user`] for a caller that read the key first, at `version`,
+    /// and decided on *that* document: `false`, with nothing deleted, if the key
+    /// has changed since.
+    ///
+    /// The decision is always about a document — this key is the caller's, this
+    /// key has been disabled long enough — and a key that changed in between may
+    /// be a different one: rotated, re-enabled, or handed to another uid by an
+    /// operator. Whoever made that change wrote a key that nobody asked to
+    /// delete.
+    pub async fn delete_user_at(
+        &self,
+        access_key: &str,
+        cleanup_acls: bool,
+        version: u64,
+    ) -> Result<bool> {
+        self.delete_user_where(access_key, cleanup_acls, Some(version)).await
+    }
+
+    /// Delete a key, optionally only while it is still at `version`. `false`
+    /// when it is not, and nothing was deleted.
+    ///
+    /// **What it means to fail.** The document is what a caller holds: once its
+    /// newest version is gone, the key is gone — it authenticates nothing,
+    /// `self` does not list it, and no error afterwards brings it back. What
+    /// comes after is index cleanup, which `reindex-keys` repairs, so it is
+    /// logged and not raised: a caller told "deleting the key failed" about a
+    /// key that is already deleted would retry something that cannot be done
+    /// twice. Before that point every failure is raised, and the message says
+    /// whether the secret was already replaced.
+    async fn delete_user_where(
+        &self,
+        access_key: &str,
+        cleanup_acls: bool,
+        version: Option<u64>,
+    ) -> Result<bool> {
         let ak = access_key.trim();
         if ak.is_empty() {
             return Err(anyhow!("access_key must not be empty"));
+        }
+
+        // Before anything is touched, the ACL cleanup included: a caller whose
+        // document is no longer the stored one asked about a key that is not
+        // there any more, and must take nothing with it. The write below is
+        // conditional in its own right, for a change that lands after this.
+        if let Some(read_at) = version {
+            let path = self.layout.user(ak);
+            let stored = self.client.kv2_read_with_meta::<UserDoc>(&self.kv_mount, &path).await?;
+            if stored.map(|(_, meta)| meta.version) != Some(read_at) {
+                return Ok(false);
+            }
         }
 
         if cleanup_acls {
@@ -731,6 +826,10 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         let path = self.layout.user(ak);
         let stored = self.client.kv2_read_with_meta::<UserDoc>(&self.kv_mount, &path).await?;
         if let Some((key, meta)) = &stored {
+            // The caller decided on the document it read, not on this one.
+            if version.is_some_and(|read_at| read_at != meta.version) {
+                return Ok(false);
+            }
             let unusable =
                 UserDoc { secret_key: s32p_support::keygen::secret_key(), ..key.clone() };
             if self
@@ -744,14 +843,40 @@ path "{kv_mount}/metadata/{prefix}/*" {{
                      again"
                 ));
             }
-            self.client.kv2_delete_latest(&self.kv_mount, &path).await?;
+            self.client.kv2_delete_latest(&self.kv_mount, &path).await.with_context(|| {
+                format!(
+                    "key {ak} can no longer be used — its secret has been replaced with one \
+                     nobody holds — but its document is still there; try again"
+                )
+            })?;
+        } else if version.is_some_and(|read_at| read_at != 0) {
+            // Deleted under the caller, by whoever else was asked to.
+            return Ok(false);
         }
-        self.kv_delete_metadata(&self.layout.idx_access_key(ak)).await?;
+        // From here the key is gone for everyone who might use it, and what is
+        // left is the indices. A failure is worth saying out loud and not worth
+        // raising: `s32p-ctl reindex-keys --write` is the repair.
+        if let Err(e) = self.kv_delete_metadata(&self.layout.idx_access_key(ak)).await {
+            tracing::warn!(
+                access_key = ak,
+                error = %format!("{e:#}"),
+                "a deleted key's grant index could not be removed; it names buckets that no \
+                 longer grant it, which the read path drops"
+            );
+        }
         // After the document, like every removal from the key index.
-        if let Some((stored, _)) = stored {
-            self.key_index_remove(stored.uid, ak).await?;
+        if let Some((stored, _)) = stored
+            && let Err(e) = self.key_index_remove(stored.uid, ak).await
+        {
+            tracing::warn!(
+                access_key = ak,
+                uid = stored.uid,
+                error = %format!("{e:#}"),
+                "a deleted key could not be taken out of its uid's key index; it counts towards \
+                 that person's key limit until `s32p-ctl reindex-keys --write` removes it"
+            );
         }
-        Ok(())
+        Ok(true)
     }
 
     pub async fn list_users(&self) -> Result<Vec<UserDoc>> {
@@ -825,7 +950,7 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         // The newest version first, then whether a key is there, as `write_user`
         // reads them. A name a key was deleted from keeps its versions
         // (`delete_user`), and a new key is written over the newest.
-        let newest = self.client.kv2_current_version(&self.kv_mount, &path).await?;
+        let newest = self.newest_version(&path).await?;
         if self.get_user(&key.access_key).await?.is_some() {
             return Ok(false);
         }
@@ -1953,9 +2078,13 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             if exists_now {
                 continue;
             }
-            if self.key_index_remove(entry.uid, &entry.access_key).await? {
-                report.entries_removed += 1;
+            // `false`: the key came back while the entry was being removed, and
+            // the entry with it (`key_index_remove`). It is not stale, and
+            // reporting it as removed would say the opposite of what happened.
+            if !self.key_index_remove(entry.uid, &entry.access_key).await? {
+                continue;
             }
+            report.entries_removed += 1;
             stale.push(entry);
         }
         report.stale = stale;
@@ -2376,5 +2505,44 @@ mod tests {
         let rows = [row(1000, &["alice"], Some(NOW))];
         let report = plan_key_index(&users, &rows, NOW, HOUR);
         assert_eq!(report.missing, [(1000, "alice-ci".to_string())]);
+    }
+
+    #[test]
+    fn a_repair_run_is_only_done_when_it_left_nothing_behind() {
+        let users = [key("alice", 1000)];
+        let rows = [row(1000, &["alice", "ghost"], Some(NOW - HOUR))];
+        let found = plan_key_index(&users, &rows, NOW, HOUR);
+        // A check run answers for what it found; a write run repaired it.
+        assert!(found.outstanding(false), "{found:?}");
+        assert!(!found.outstanding(true), "{found:?}");
+
+        let young = [row(1000, &["alice", "ghost"], Some(NOW))];
+        let left = plan_key_index(&users, &young, NOW, HOUR);
+        assert!(left.is_clean(), "nothing a check run would call wrong");
+        assert!(!left.outstanding(false));
+        // But a run asked to repair could not judge that entry, and saying
+        // nothing is left would be saying the index is known good.
+        assert!(left.outstanding(true), "{left:?}");
+    }
+
+    #[test]
+    fn a_name_repair_run_answers_for_the_duplicates_it_cannot_settle() {
+        let repaired = NameIndexReport {
+            missing: vec![(Some(1000), "data".into(), "b-1".into())],
+            claims_written: 1,
+            ..NameIndexReport::default()
+        };
+        assert!(repaired.outstanding(false), "a check run found something");
+        assert!(!repaired.outstanding(true), "a write run wrote it");
+
+        let duplicate = NameIndexReport {
+            duplicates: vec![(Some(1000), "data".into(), "b-2".into(), "b-1".into())],
+            ..NameIndexReport::default()
+        };
+        assert!(duplicate.outstanding(true), "which bucket keeps the name is the owner's to say");
+
+        let young = NameIndexReport { too_young: 1, ..NameIndexReport::default() };
+        assert!(young.outstanding(true), "a claim a repair run could not judge");
+        assert!(!young.outstanding(false), "a check run leaves it for the next one");
     }
 }

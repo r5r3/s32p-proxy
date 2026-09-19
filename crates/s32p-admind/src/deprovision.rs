@@ -316,13 +316,45 @@ impl Deprovision {
 
     /// Remove a disabled key whose grace has run out. Whether it was removed.
     async fn delete(&self, doc: &UserDoc, verdict: &'static str) -> bool {
-        if let Err(e) = self.keys.delete(&doc.access_key).await {
-            tracing::warn!(
+        // Re-read for the version, as disabling does, and delete only that
+        // document: a key re-enabled (`s32p-ctl user enable`) or rotated since
+        // the listing is not the one whose grace ran out.
+        let (current, version) = match self.keys.get(&doc.access_key).await {
+            Ok(Some(read)) => read,
+            Ok(None) => return false, // deleted under us; nothing to delete
+            Err(e) => {
+                tracing::warn!(
+                    access_key = %doc.access_key,
+                    error = %format!("{e:#}"),
+                    "could not read a key to delete it"
+                );
+                return false;
+            }
+        };
+        if !self.due(&current, verdict) {
+            tracing::info!(
                 access_key = %doc.access_key,
-                error = %format!("{e:#}"),
-                "could not delete a disabled key"
+                "a key stopped being due for deletion while the pass ran; leaving it"
             );
             return false;
+        }
+        match self.keys.delete_at(&doc.access_key, version).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::info!(
+                    access_key = %doc.access_key,
+                    "a key changed while it was being deleted; the next pass will see it"
+                );
+                return false;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    access_key = %doc.access_key,
+                    error = %format!("{e:#}"),
+                    "could not delete a disabled key"
+                );
+                return false;
+            }
         }
         tracing::warn!(
             access_key = %doc.access_key,
@@ -460,9 +492,57 @@ mod tests {
             }
         }
 
-        async fn delete(&self, access_key: &str) -> Result<()> {
-            self.keys.lock().unwrap().remove(access_key);
-            Ok(())
+        async fn delete_at(&self, access_key: &str, version: u64) -> Result<bool> {
+            let mut keys = self.keys.lock().unwrap();
+            match keys.get(access_key) {
+                Some((_, held)) if *held == version => {
+                    keys.remove(access_key);
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
+        }
+    }
+
+    /// `Memory`, with somebody re-enabling the key in the moment between the
+    /// sweep reading it and deleting it — `s32p-ctl user enable` landing there.
+    /// The read answers what was stored; by the time the delete arrives the
+    /// document is another one, at another version.
+    struct Reenabling(Arc<Memory>);
+
+    #[async_trait::async_trait]
+    impl KeyStore for Reenabling {
+        async fn all(&self) -> Result<Vec<UserDoc>> {
+            self.0.all().await
+        }
+
+        async fn keys_of(&self, uid: u32) -> Result<Vec<UserDoc>> {
+            self.0.keys_of(uid).await
+        }
+
+        async fn get(&self, access_key: &str) -> Result<Option<(UserDoc, u64)>> {
+            let read = self.0.get(access_key).await?;
+            if let Some((doc, version)) = &read {
+                let enabled = UserDoc { disabled_at: None, ..doc.clone() };
+                self.0
+                    .keys
+                    .lock()
+                    .unwrap()
+                    .insert(doc.access_key.clone(), (enabled, version + 1));
+            }
+            Ok(read)
+        }
+
+        async fn create(&self, key: &UserDoc) -> Result<bool> {
+            self.0.create(key).await
+        }
+
+        async fn replace(&self, key: &UserDoc, version: u64) -> Result<bool> {
+            self.0.replace(key, version).await
+        }
+
+        async fn delete_at(&self, access_key: &str, version: u64) -> Result<bool> {
+            self.0.delete_at(access_key, version).await
         }
     }
 
@@ -658,6 +738,28 @@ mod tests {
         young.sweep.pass().await.unwrap();
         assert_eq!(young.sweep.pass().await.unwrap().deleted, 0);
         assert_eq!(young.keys.names(), ["here", "recent"]);
+    }
+
+    #[tokio::test]
+    async fn a_key_re_enabled_while_the_pass_ran_is_not_deleted() {
+        let stale = now_unix() - 31 * DAY;
+        let store = Memory::with(&[key("old", 1, Some(stale)), key("here", 2, None)]);
+        let tokens = Arc::new(PortalTokens::new(&PortalTokenConfig::default()));
+        let sweep = Deprovision::new(
+            Arc::new(Reenabling(store.clone())),
+            tokens,
+            None,
+            resolving(&[("user-2", IdentityCheck::Ok)]),
+            cfg(),
+        );
+
+        sweep.pass().await.unwrap();
+        let second = sweep.pass().await.unwrap();
+        // The document the grace period was judged on is not the one stored
+        // now, and nobody asked for *that* one to be deleted.
+        assert_eq!(second.deleted, 0);
+        assert_eq!(store.names(), ["here", "old"]);
+        assert_eq!(store.get_key("old").unwrap().disabled_at, None, "and it stays enabled");
     }
 
     #[tokio::test]

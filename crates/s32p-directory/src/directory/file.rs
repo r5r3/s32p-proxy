@@ -49,6 +49,16 @@ impl DirectoryFileV1 {
             // grant. Rejects empty too.
             crate::directory::layout::validate_access_key(&u.access_key)
                 .with_context(|| format!("user {}", u.username))?;
+            // A kind nobody knows is kept where a *newer build* wrote it
+            // (`KeyKind`), but this file is written by hand: here it is a
+            // misspelling, and one that would quietly take the key out of its
+            // person's hands.
+            if let crate::KeyKind::Other(kind) = &u.kind {
+                return Err(anyhow!(
+                    "user {}: {kind:?} is not a key kind; write long_term or service",
+                    u.username
+                ));
+            }
         }
         for b in &self.buckets {
             crate::directory::layout::validate_bucket_id(&b.id)?;
@@ -134,6 +144,23 @@ mod tests {
             let err = parse_directory_yaml_str(&yaml)
                 .expect_err(&format!("bucket id {bad:?} must be refused"));
             assert!(format!("{err:#}").contains("invalid bucket id"), "{bad:?}: {err:#}");
+        }
+    }
+
+    #[test]
+    fn a_misspelled_key_kind_is_refused_where_a_person_wrote_it() {
+        // Kept where a newer build wrote it, so that the key keeps working; a
+        // typo in a hand-written file is a key its person silently cannot
+        // manage, and is said so here.
+        let yaml = "version: 1\nusers:\n  - access_key: alice\n    secret_key: s\n    \
+                    username: alice\n    uid: 1000\n    gid: 1000\n    kind: servcie\n\
+                    buckets: []\n";
+        let err = parse_directory_yaml_str(yaml).expect_err("a misspelled kind must be refused");
+        assert!(format!("{err:#}").contains(r#""servcie" is not a key kind"#), "{err:#}");
+
+        for good in ["long_term", "service"] {
+            let yaml = yaml.replace("servcie", good);
+            parse_directory_yaml_str(&yaml).unwrap_or_else(|e| panic!("{good}: {e:#}"));
         }
     }
 

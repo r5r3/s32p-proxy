@@ -89,8 +89,16 @@ impl UserDoc {
 }
 
 /// What a key is for.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+///
+/// **Open by design**: a kind this build does not know is kept as
+/// [`KeyKind::Other`] rather than refused. The field is part of `UserDoc`, so a
+/// kind a newer build writes would otherwise make the whole document
+/// unreadable — and a document that cannot be read is a key that cannot be
+/// used, on the S3 path as much as here. An unknown kind is *not* a person's
+/// key, which is the safe side of the one decision the field drives
+/// (`owned_by`): the key keeps working, and nobody but an operator may manage
+/// it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum KeyKind {
     /// A person's own key, which they may list, create, rotate and delete
     /// themselves (companion §10.6).
@@ -99,11 +107,41 @@ pub enum KeyKind {
     /// A service's credential, such as the web UI backend's. An operator's to
     /// manage: never listed or managed as one of a person's keys.
     Service,
+    /// A kind written by a build newer than this one, kept exactly as it was
+    /// read so that an older build rewriting the document — a rotation, a
+    /// scope — does not silently turn it into something else.
+    Other(String),
 }
 
 impl KeyKind {
     pub fn is_long_term(&self) -> bool {
         *self == KeyKind::LongTerm
+    }
+
+    /// As it is stored, which is also how it is read back.
+    pub fn as_str(&self) -> &str {
+        match self {
+            KeyKind::LongTerm => "long_term",
+            KeyKind::Service => "service",
+            KeyKind::Other(kind) => kind,
+        }
+    }
+}
+
+impl Serialize for KeyKind {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for KeyKind {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let kind = String::deserialize(d)?;
+        Ok(match kind.as_str() {
+            "long_term" => KeyKind::LongTerm,
+            "service" => KeyKind::Service,
+            _ => KeyKind::Other(kind),
+        })
     }
 }
 
@@ -304,7 +342,10 @@ mod tests {
     #[test]
     fn a_document_from_before_the_key_fields_is_an_undated_persons_key() {
         let doc: UserDoc = serde_json::from_str(BEFORE_THE_KEY_FIELDS).unwrap();
-        assert_eq!((doc.kind, doc.created_at, doc.rotated_at), (KeyKind::LongTerm, None, None));
+        assert_eq!(
+            (doc.kind.clone(), doc.created_at, doc.rotated_at),
+            (KeyKind::LongTerm, None, None)
+        );
         assert_eq!(doc.scope, None, "unscoped");
         assert_eq!(
             serde_json::to_string(&doc).unwrap(),
@@ -332,6 +373,21 @@ mod tests {
         assert_eq!(
             (back.kind, back.created_at, back.rotated_at),
             (KeyKind::Service, Some(1_700_000_000), Some(1_700_000_100))
+        );
+    }
+
+    #[test]
+    fn a_kind_this_build_does_not_know_is_kept_rather_than_refused() {
+        let json =
+            BEFORE_THE_KEY_FIELDS.replace(r#""uid":1000"#, r#""kind":"delegated","uid":1000"#);
+        // The whole document would be unreadable otherwise, and with it the key.
+        let doc: UserDoc = serde_json::from_str(&json).unwrap();
+        assert_eq!(doc.kind, KeyKind::Other("delegated".into()));
+        assert!(!doc.kind.is_long_term(), "and so not a key its uid may manage");
+        assert_eq!(
+            serde_json::to_value(&doc).unwrap()["kind"],
+            "delegated",
+            "written back as it was read, so an older build does not reclassify it"
         );
     }
 

@@ -280,6 +280,10 @@ struct AliasLsArgs {
 struct ReindexNamesArgs {
     /// Repair the index instead of only reporting: write the missing claims and
     /// remove the ones no bucket backs.
+    ///
+    /// Exits 2 either way while anything is outstanding: what a report run
+    /// found, and what a repair run left behind — a duplicate name, which only
+    /// its owner can settle, or a claim too young to judge.
     #[arg(long)]
     write: bool,
 
@@ -298,6 +302,10 @@ struct ReindexNamesArgs {
 struct ReindexKeysArgs {
     /// Repair the index instead of only reporting: add the missing entries and
     /// remove the ones no key backs.
+    ///
+    /// Exits 2 either way while anything is outstanding: what a report run
+    /// found, and what a repair run left behind — an entry it could not tell
+    /// from a key being created.
     #[arg(long)]
     write: bool,
 
@@ -761,7 +769,7 @@ fn keep_kind(user: &mut UserDoc, kind_given: bool, stored: Option<&UserDoc>) {
     if let Some(stored) = stored
         && !kind_given
     {
-        user.kind = stored.kind;
+        user.kind = stored.kind.clone();
     }
 }
 
@@ -2642,9 +2650,10 @@ async fn async_main() -> Result<()> {
                         println!("claims removed: {}", report.claims_removed);
                     }
 
-                    // On a write run the findings above were repaired, so only
-                    // the duplicates — which no repair can resolve — remain.
-                    unrepaired = !args.write && !report.is_clean();
+                    // On a write run the findings above were repaired; what
+                    // remains is a duplicate name, which no repair can settle,
+                    // and a claim too young to judge.
+                    unrepaired = report.outstanding(args.write);
                 }
                 Backend::Yaml if args.write => {
                     return Err(anyhow!(
@@ -2697,7 +2706,13 @@ async fn async_main() -> Result<()> {
                 println!("entries written: {}", report.entries_written);
                 println!("entries removed: {}", report.entries_removed);
             }
-            if !args.write && !report.is_clean() {
+            // A write run exits non-zero for what it left behind — an entry in
+            // an index written within the grace period, which it could not tell
+            // from a key being created. Anything else it found it repaired, or
+            // raised. Same convention as `user verify`: a non-zero exit is the
+            // monitoring hook, and a repair run that says nothing is left must
+            // mean it.
+            if report.outstanding(args.write) {
                 std::process::exit(2);
             }
         }

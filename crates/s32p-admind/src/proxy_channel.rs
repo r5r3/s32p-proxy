@@ -459,7 +459,7 @@ mod tests {
             Ok(true)
         }
 
-        async fn delete(&self, _access_key: &str) -> Result<()> {
+        async fn delete_at(&self, _access_key: &str, _version: u64) -> Result<bool> {
             unimplemented!("the poller deletes nothing")
         }
     }

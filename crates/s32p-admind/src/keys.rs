@@ -32,7 +32,12 @@ pub trait KeyStore: Send + Sync {
 
     /// Deletes a key — every version of it — with its index entry and any grant
     /// naming it, which would otherwise reach the next key given that name.
-    async fn delete(&self, access_key: &str) -> Result<()>;
+    /// Only while it is still at `version`, the one it was read at: `false` if
+    /// it changed, and nothing is deleted. Every caller decides on a document
+    /// it read — this key is the caller's, this key has been disabled long
+    /// enough — and a key rotated, re-enabled or handed over since is not the
+    /// one that decision was about.
+    async fn delete_at(&self, access_key: &str, version: u64) -> Result<bool>;
 }
 
 #[async_trait]
@@ -57,7 +62,7 @@ impl KeyStore for OpenBaoAdmin {
         self.replace_user_if_unchanged(key, version).await
     }
 
-    async fn delete(&self, access_key: &str) -> Result<()> {
-        self.delete_user(access_key, true).await
+    async fn delete_at(&self, access_key: &str, version: u64) -> Result<bool> {
+        self.delete_user_at(access_key, true, version).await
     }
 }

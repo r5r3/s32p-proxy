@@ -302,13 +302,20 @@ async fn remove(
     let mut event = Event::for_caller("credential.delete", peer.map(|p| p.0.0), &who);
     event.target = Some(access_key.clone());
     let checked = checked_key(&state, &who, &access_key, &body, place.as_deref(), &mut event);
-    let (key, _) = match checked.await {
+    let (key, version) = match checked.await {
         Ok(found) => found,
         Err(refused) => return refused,
     };
 
-    if let Err(e) = state.keys.delete(&key.access_key).await {
-        return failed(&event, "deleting the key failed", &e);
+    // Over the version the ownership check was made on: a key rotated, or handed
+    // to another uid by an operator, since then is not the one this caller was
+    // shown to own.
+    match state.keys.delete_at(&key.access_key, version).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return event.refuse(ErrorCode::ConcurrentChange, "the key changed since it was read");
+        }
+        Err(e) => return failed(&event, "deleting the key failed", &e),
     }
     state.forget(&key.access_key).await;
     event.succeed(StatusCode::NO_CONTENT);
@@ -562,9 +569,15 @@ mod tests {
             Ok(true)
         }
 
-        async fn delete(&self, access_key: &str) -> anyhow::Result<()> {
-            self.keys.lock().unwrap().remove(access_key);
-            Ok(())
+        async fn delete_at(&self, access_key: &str, version: u64) -> anyhow::Result<bool> {
+            let mut keys = self.keys.lock().unwrap();
+            if self.raced.load(Ordering::SeqCst)
+                || keys.get(access_key).map(|(_, v)| *v) != Some(version)
+            {
+                return Ok(false);
+            }
+            keys.remove(access_key);
+            Ok(true)
         }
     }
 
@@ -1153,6 +1166,21 @@ mod tests {
         }
         assert_eq!(keys.names(), ["alice-ci"]);
         assert_eq!(keys.key("alice-ci").unwrap().secret_key, "alice-ci-old-secret");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_deletion_that_loses_a_race_deletes_nothing() {
+        // The key the ownership check was made on is not the key stored now: an
+        // operator handed it to another uid, or rotated it, in between. Deleting
+        // it would delete a key nobody asked about.
+        let keys = Memory::with(&[key("alice-ci", ALICE, "alice", KeyKind::LongTerm)]);
+        keys.raced.store(true, Ordering::SeqCst);
+        let service = service(keys.clone());
+        let request =
+            signed("DELETE", &paths::credential("alice-ci"), &password(PASSWORD), &token(&service));
+        assert_eq!(answer(&service, request).await, code(ErrorCode::ConcurrentChange));
+        assert_eq!(keys.names(), ["alice-ci"]);
+        assert!(service.invalidated.seen().is_empty(), "and the proxy is told nothing");
     }
 
     #[tokio::test(start_paused = true)]

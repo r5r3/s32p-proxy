@@ -708,7 +708,9 @@ def test_a_fresh_claim_is_never_mistaken_for_a_leaked_one(claim_dir, openbao_ser
     _write_claim(openbao_server, claim_dir, OWNER, "in-flight", "c-not-yet-written")
 
     rc, out = claim_dir.reindex_names(write=True)  # default grace period
-    assert rc == 0, out
+    # And a repair run says it left something: a run that is asked to repair
+    # and answers 0 means the index is clean, which this one cannot promise.
+    assert rc == 2, out
     assert "claims removed: 0" in out
     assert "left alone" in out
 
@@ -759,6 +761,18 @@ def _kv_put(server, d, rel: str, data: dict) -> None:
     r.raise_for_status()
 
 
+def _kv_soft_delete(server, d, rel: str) -> None:
+    """Delete the newest version and keep the path's metadata — `bao kv delete`,
+    as against `_kv_drop`'s `bao kv metadata delete`. The document reads as
+    absent afterwards, and its versions live on."""
+    r = requests.delete(
+        _kv(server, d, "data", rel),
+        headers={"X-Vault-Token": server.root_token},
+        timeout=5,
+    )
+    r.raise_for_status()
+
+
 def _kv_drop(server, d, rel: str) -> None:
     r = requests.delete(
         _kv(server, d, "metadata", rel),
@@ -800,6 +814,39 @@ def test_a_key_is_indexed_under_its_uid_until_it_is_removed(claim_dir, openbao_s
 
     rc, out = claim_dir.reindex_keys()
     assert rc == 0, out
+
+
+def test_a_soft_deleted_key_index_does_not_block_that_uids_key_writes(
+    claim_dir, openbao_server
+):
+    """An index whose newest version is deleted reads as absent but keeps its
+    versions, so the `cas=0` a first write names is refused there — and every
+    key write of that uid with it, for good, since the index is written before
+    the document. The newest version is what such a write has to name."""
+    _key(claim_dir, "k-one", OWNER)
+    _kv_soft_delete(openbao_server, claim_dir, f"index/uid/{OWNER}")
+    assert _key_index(openbao_server, claim_dir, OWNER) is None
+
+    _key(claim_dir, "k-two", OWNER)
+    assert _key_index(openbao_server, claim_dir, OWNER) == ["k-two"]
+    # What the deleted version held is what `reindex-keys` is for.
+    rc, out = claim_dir.reindex_keys(write=True)
+    assert rc == 0, out
+    assert _key_index(openbao_server, claim_dir, OWNER) == ["k-one", "k-two"]
+
+
+def test_a_soft_deleted_grant_index_does_not_block_sharing(claim_dir, openbao_server):
+    """The same for a grant index: a share writes the recipient's index before
+    the bucket, so one deleted index would make every share to that recipient
+    fail."""
+    _bucket(claim_dir, "b-soft-one", "soft-one", owner_uid=OWNER)
+    _bucket(claim_dir, "b-soft-two", "soft-two", owner_uid=OWNER)
+    claim_dir.share("b-soft-one", uid=OTHER_OWNER)
+    _kv_soft_delete(openbao_server, claim_dir, f"index/uid_grant/{OTHER_OWNER}")
+
+    claim_dir.share("b-soft-two", uid=OTHER_OWNER)
+    doc = _kv_get(openbao_server, claim_dir, f"index/uid_grant/{OTHER_OWNER}")
+    assert doc["bucket_ids"] == ["b-soft-two"]
 
 
 def test_keys_added_at_once_are_all_indexed(claim_dir, openbao_server):
@@ -1027,10 +1074,19 @@ def test_a_fresh_index_entry_is_never_mistaken_for_a_leaked_one(
     )
 
     rc, out = claim_dir.reindex_keys(write=True)  # default grace period
-    assert rc == 0, out
+    # Left alone, and said so: a repair run exits 0 only when nothing is
+    # outstanding, or a monitoring hook that runs `--write` never fires.
+    assert rc == 2, out
     assert "entries removed: 0" in out
     assert "left alone" in out
     assert _key_index(openbao_server, claim_dir, OWNER) == ["k-in-flight"]
+
+    # Once the entry is old enough to judge, the same run repairs it and the
+    # index is clean — which is the only thing a 0 may mean.
+    rc, out = claim_dir.reindex_keys(write=True, min_age_secs=0)
+    assert rc == 0, out
+    assert "entries removed: 1" in out
+    assert _key_index(openbao_server, claim_dir, OWNER) == []
 
 
 def test_an_import_rebuilds_the_key_index(claim_dir, openbao_server, tmp_path):
