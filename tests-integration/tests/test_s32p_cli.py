@@ -627,9 +627,11 @@ def test_a_taken_share_name_is_found_out_and_another_offered_before_the_password
         assert first.returncode == 0, first.stderr
         taken = _change(world, tmp_path, "share", "spare", group, "--as", "cli-shared")
         assert taken.returncode == 1, taken.stdout
-        assert taken.stderr == (
-            f's32p: {group} already has a bucket named "cli-shared"; share it with --as '
-            "cli-shared-2\n"
+        # The name it offers is one of the free ones, drawn at random (5.6).
+        assert re.fullmatch(
+            rf's32p: {re.escape(group)} already has a bucket named "cli-shared"; '
+            r"share it with --as cli-shared-\d+\n",
+            taken.stderr,
         ), taken.stderr
     finally:
         _change(world, tmp_path, "unshare", "data", group)
@@ -649,6 +651,11 @@ def test_a_change_to_a_bucket_is_refused_before_the_password_is_read(world, tmp_
         (("share", "nope", f"group:{MY_GROUP}"), 'you own no bucket named "nope"'),
         (("share", "data", "uid:4242"), "may only be withdrawn"),
         (("share", "data", "team:x"), "is not a recipient"),
+        # A value that would not stay in its path segment: `?` started a query
+        # and the service withdrew `bob`'s grant instead (phase 5.6, finding 2).
+        (("unshare", "data", "bob?evil"), "is not a recipient"),
+        (("unshare", "data", "../../credentials"), "is not a recipient"),
+        (("share", "data", "group:bad group"), "is not a recipient"),
         (("share", "data", f"group:{MY_GROUP}", "--as", "Bad_Name"), "not a usable bucket name"),
         (("unregister", "from-them"), "is shared with you, not yours"),
         (("register", str(world.buckets), "data"), 'you already have a bucket named "data"'),

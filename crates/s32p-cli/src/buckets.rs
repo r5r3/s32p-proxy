@@ -61,10 +61,10 @@ pub fn shared_with_me<'a>(bucket: &str, seen: &'a BucketsResponse) -> Result<&'a
 /// a withdrawal, also `uid:<n>` and `key:<access key>`, as `s32p shares` lists
 /// grants somebody else wrote.
 pub fn recipient(to: &str) -> Result<Recipient> {
-    if !to.contains(':') {
-        return Ok(Recipient::User(to.to_string()));
-    }
-    to.parse().map_err(|_| {
+    // A bare name is spelled out and parsed, never built directly: the parse is
+    // what holds the value to a charset that stays inside one path segment.
+    let spelled = if to.contains(':') { to.to_string() } else { format!("user:{to}") };
+    spelled.parse().map_err(|_| {
         anyhow!("{to:?} is not a recipient: give user:<name> or group:<name>, or just a username")
     })
 }
@@ -172,6 +172,11 @@ mod tests {
         assert_eq!(recipient("group:physics").unwrap(), Recipient::Group("physics".into()));
         assert_eq!(recipient("uid:4242").unwrap(), Recipient::Uid(4242));
         assert!(recipient("team:x").is_err());
+        // A bare name is held to the same charset as a spelled-out one: these
+        // would otherwise leave their path segment.
+        for bad in ["bob?evil", "../../credentials", "a b", "a/b"] {
+            assert!(recipient(bad).is_err(), "{bad:?}");
+        }
         assert!(share_recipient("uid:4242").is_err(), "withdrawable, never shared with");
         assert!(share_recipient("group:physics").is_ok());
     }

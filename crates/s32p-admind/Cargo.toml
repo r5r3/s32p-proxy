@@ -7,6 +7,9 @@ authors.workspace = true
 description = "Admin HTTP service: bucket registration, sharing and credentials"
 
 [dependencies]
+# A share-name suggestion is drawn at random, so that which name it names does
+# not say which other names the recipient holds (`sharing`).
+rand = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 serde = { workspace = true }

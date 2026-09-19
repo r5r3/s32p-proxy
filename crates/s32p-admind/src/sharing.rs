@@ -19,9 +19,17 @@
 //! **What the answer says.** Free or taken, and at most one suggestion — never
 //! the recipient's names. That is the one bit per attempt §4.4 accepts, and the
 //! per-uid rate limit bounds the attempts.
+//!
+//! Which is why the suggestion is **drawn at random from the free names**, not
+//! the lowest free one. `data-3` as the first free suffix says that `data-2` is
+//! taken as well, and walking the suffixes reads out a page of the recipient's
+//! namespace from one request — far past the one bit. Drawn at random it says
+//! only that the name it names is free, which is what an attempt was already
+//! allowed to learn.
 
 use std::collections::HashSet;
 
+use rand::Rng;
 use s32p_directory::{Principal, Resolved, validate_bucket_name};
 
 /// The longest suffix a suggestion counts to. A name that is taken ninety-eight
@@ -95,18 +103,22 @@ fn answer(taken: &HashSet<&str>, name: &str) -> NameCheck {
     NameCheck::Taken { suggestion: suggest(taken, name) }
 }
 
-/// `name-2`, `name-3`, … — the first that is free and a valid bucket name. The
-/// stem is shortened to leave room for the suffix, and never ends in a
-/// character a bucket name may not end in.
+/// One of `name-2` … `name-99` that is free and a valid bucket name, **drawn at
+/// random** rather than the lowest — see the module docs. The stem is shortened
+/// to leave room for the suffix, and never ends in a character a bucket name may
+/// not end in. `None` when none of them is free.
 fn suggest(taken: &HashSet<&str>, name: &str) -> Option<String> {
-    (2..=MAX_SUFFIX).find_map(|n| {
-        let suffix = format!("-{n}");
-        let room = 63usize.saturating_sub(suffix.len());
-        let stem: String = name.chars().take(room).collect();
-        let candidate = format!("{}{suffix}", stem.trim_end_matches(['-', '.']));
-        (validate_bucket_name(&candidate).is_ok() && !taken.contains(candidate.as_str()))
-            .then_some(candidate)
-    })
+    let free: Vec<String> = (2..=MAX_SUFFIX)
+        .filter_map(|n| {
+            let suffix = format!("-{n}");
+            let room = 63usize.saturating_sub(suffix.len());
+            let stem: String = name.chars().take(room).collect();
+            let candidate = format!("{}{suffix}", stem.trim_end_matches(['-', '.']));
+            (validate_bucket_name(&candidate).is_ok() && !taken.contains(candidate.as_str()))
+                .then_some(candidate)
+        })
+        .collect();
+    free.get(rand::thread_rng().gen_range(0..free.len().max(1))).cloned()
 }
 
 #[cfg(test)]
@@ -124,6 +136,20 @@ mod tests {
             owner_uid:   None,
             name_source: NameSource::Owner,
         }
+    }
+
+    /// A suggestion is usable and does not name something the recipient has —
+    /// but *which* of the free names it is, is deliberately not asserted: it is
+    /// drawn at random so that it cannot be read as "everything below me is
+    /// taken".
+    fn free_suggestion(answer: &NameCheck, taken: &[&str], stem: &str) -> String {
+        let NameCheck::Taken { suggestion: Some(name) } = answer else {
+            panic!("a suggestion is expected: {answer:?}");
+        };
+        assert!(validate_bucket_name(name).is_ok(), "{name}");
+        assert!(!taken.contains(&name.as_str()), "{name} is one the recipient has");
+        assert!(name.starts_with(stem), "{name} is not a variation of {stem}");
+        name.clone()
     }
 
     fn seeing(views: &[(&str, &str)]) -> Resolved {
@@ -147,10 +173,7 @@ mod tests {
         let mut alice = seeing(&[("b-group", "data")]);
         alice.views[0].name_source =
             NameSource::Grant { principal: Principal::GroupName { name: "physics".into() } };
-        assert_eq!(
-            check_user_share(&alice, "b-new", "data"),
-            NameCheck::Taken { suggestion: Some("data-2".into()) }
-        );
+        free_suggestion(&check_user_share(&alice, "b-new", "data"), &["data"], "data-");
     }
 
     #[test]
@@ -162,11 +185,24 @@ mod tests {
     }
 
     #[test]
-    fn the_suggestion_skips_names_that_are_taken_too() {
+    fn a_suggestion_is_free_and_says_nothing_about_the_names_that_are_not() {
+        // The recipient holds `data`, `data-2` and `data-3`. The old answer was
+        // always `data-4`, which told the caller the two in between were taken —
+        // and walking the suffixes read out a page of somebody's namespace from
+        // one request. Now it is one of the free ones, drawn at random.
+        let taken = ["data", "data-2", "data-3"];
         let alice = seeing(&[("b-1", "data"), ("b-2", "data-2"), ("b-3", "data-3")]);
-        assert_eq!(
-            check_user_share(&alice, "b-new", "data"),
-            NameCheck::Taken { suggestion: Some("data-4".into()) }
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            seen.insert(free_suggestion(
+                &check_user_share(&alice, "b-new", "data"),
+                &taken,
+                "data-",
+            ));
+        }
+        assert!(
+            seen.len() > 1,
+            "a suggestion drawn at random must not always be the same name: {seen:?}"
         );
     }
 
@@ -178,12 +214,8 @@ mod tests {
         let long = format!("{}-{}", "a".repeat(60), "bc");
         assert_eq!(long.len(), 63);
         let alice = seeing(&[("b-1", &long)]);
-        let NameCheck::Taken { suggestion: Some(s) } = check_user_share(&alice, "b-new", &long)
-        else {
-            panic!("a suggestion is expected");
-        };
-        assert!(validate_bucket_name(&s).is_ok(), "{s}");
-        assert_eq!(s, format!("{}-2", "a".repeat(60)));
+        let s = free_suggestion(&check_user_share(&alice, "b-new", &long), &[&long], "a");
+        assert!(s.len() <= 63 && s.starts_with(&"a".repeat(60)), "{s}");
     }
 
     #[test]
@@ -205,10 +237,7 @@ mod tests {
         let physics =
             vec![("b-a".to_string(), "physics-data".to_string()), ("b-b".into(), "runs".into())];
         assert_eq!(check_group_share(&physics, "b-new", "results"), NameCheck::Free);
-        assert_eq!(
-            check_group_share(&physics, "b-new", "runs"),
-            NameCheck::Taken { suggestion: Some("runs-2".into()) }
-        );
+        free_suggestion(&check_group_share(&physics, "b-new", "runs"), &["runs"], "runs-");
         // Re-sharing one of them to the group is no conflict with itself.
         assert_eq!(check_group_share(&physics, "b-b", "runs"), NameCheck::Free);
     }

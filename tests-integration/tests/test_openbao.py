@@ -1272,3 +1272,33 @@ def test_aliases_set_at_once_by_one_person_all_land(claim_dir, openbao_server):
     for bid in buckets:
         claim_dir.alias_rm(OTHER_OWNER, bid)
     assert _kv_get(openbao_server, claim_dir, f"aliases/{OTHER_OWNER}") == {"names": {}}
+
+
+def test_a_share_and_an_unshare_of_one_person_never_lose_the_index(claim_dir, openbao_server):
+    """Phase 5.6, finding 1: the two writers touch one bucket *and* one grant
+    index. The share adds the entry before its document write and skips the
+    write when the entry is already there; the unshare takes it out after its
+    own, and looks at the bucket to decide whether to put it back. Interleaved,
+    that left the grant stored and the index not naming it — a share nobody
+    could see, which no pass repairs. The invariant: if the stored ACL grants the
+    uid, the uid's index names the bucket."""
+    for offset_ms in range(40):
+        bid = f"b-idx-{offset_ms}"
+        _bucket(claim_dir, bid, f"idx-{offset_ms}", owner_uid=OWNER)
+        claim_dir.share(bid, OTHER_OWNER)
+
+        def share(delay=offset_ms / 1000, bid=bid):
+            time.sleep(delay)
+            claim_dir.share(bid, OTHER_OWNER, access="read_write")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            added = pool.submit(share)
+            removed = pool.submit(claim_dir.unshare, bid, OTHER_OWNER)
+            added.result()
+            removed.result()
+
+        granted = OTHER_OWNER in _acl_uids(openbao_server, claim_dir, bid)
+        indexed = bid in _uid_grants(openbao_server, claim_dir, OTHER_OWNER)
+        assert not granted or indexed, (
+            f"offset {offset_ms} ms: the grant is stored and the index does not name it"
+        )

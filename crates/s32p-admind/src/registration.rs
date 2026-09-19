@@ -29,6 +29,14 @@
 //! buckets — in that order, since a name they already hold is not a quota
 //! problem and "you registered that already" is the answer that helps.
 //!
+//! An unregistration answers **whether the bucket is the caller's before the
+//! password** (5.6). It is `not_found` whether the bucket is somebody else's or
+//! does not exist, and the caller reads their own bucket ids from
+//! `GET /v1/buckets` anyway, so the order discloses nothing — while the other
+//! order let anyone holding a portal token spend that person's password
+//! allowance on invented bucket ids, and with it their ability to register,
+//! share or change a key.
+//!
 //! [`denied`] is asked twice: once on the path the request named, before the
 //! password, and once on the path the proof answered with. The two differ
 //! whenever a browse root is reached through a symbolic link, and `deny_paths`
@@ -304,21 +312,25 @@ async fn unregister(
         return event.refuse(ErrorCode::MalformedRequest, "not a password request");
     };
 
+    // Before the password, as every other refusal a route would make anyway
+    // (`authorize`): a bucket that is not theirs, and one that does not exist,
+    // are `not_found` alike, so answering it first discloses nothing — the
+    // caller reads their own bucket ids from `GET /v1/buckets` in any case.
+    // Answering it *after* the password let anyone holding a portal token spend
+    // that person's whole password allowance on bucket ids that do not exist,
+    // and with it their ability to register, share or change a key.
+    let bucket = match state.buckets.get(&bucket_id).await {
+        Ok(Some(bucket)) if bucket.owner_uid == Some(who.uid) => bucket,
+        Ok(_) => return event.refuse(ErrorCode::NotFound, "no such bucket of the caller's"),
+        Err(e) => return failed(&event, "reading the bucket failed", &e),
+    };
+
     let person =
         match authorize::recheck(login, &who, &password, place.as_deref(), &mut event).await {
             Ok(person) => person,
             Err(refused) => return refused,
         };
     drop(password);
-
-    // Whether the bucket is theirs is the caller's own business, so it is
-    // answered only once the password has been: a bucket that is not theirs,
-    // and one that does not exist, are `not_found` alike.
-    let bucket = match state.buckets.get(&bucket_id).await {
-        Ok(Some(bucket)) if bucket.owner_uid == Some(person.uid) => bucket,
-        Ok(_) => return event.refuse(ErrorCode::NotFound, "no such bucket of the caller's"),
-        Err(e) => return failed(&event, "reading the bucket failed", &e),
-    };
     // Owned again at the removal itself: a bucket handed to somebody else
     // since the read above is theirs now, and answered like any other.
     let removed = match state.buckets.delete_owned(&bucket.id, person.uid).await {
@@ -1102,6 +1114,34 @@ mod tests {
             (StatusCode::SERVICE_UNAVAILABLE, ErrorCode::BrowseUnavailable)
         );
         assert!(buckets.owned_by(ALICE).is_empty());
+    }
+
+    #[tokio::test]
+    async fn unregistering_what_is_not_the_callers_costs_no_password_attempt() {
+        // A portal token without the password could otherwise spend the whole
+        // per-uid password allowance on invented bucket ids, and with it the
+        // person's ability to register, share or change a key. The answer is the
+        // same `not_found` either way, so deciding it first discloses nothing.
+        let buckets = Memory::with(vec![BucketDoc {
+            id:         "b-theirs".into(),
+            name:       "theirs".into(),
+            data_path:  "/scratch/users/bob/runs".into(),
+            acl:        vec![],
+            owner_uid:  Some(BOB),
+            created_at: Some(1),
+        }]);
+        let service = service_with(buckets, None, RegistrationConfig::default());
+        let wrong = r#"{"password":"not the password"}"#;
+        for id in ["b-theirs", "b-nothing"] {
+            let (status, body) =
+                answer(&service, signed("DELETE", &paths::bucket(id), wrong, &token(&service)))
+                    .await;
+            assert_eq!(
+                (status, code(&body)),
+                (StatusCode::NOT_FOUND, ErrorCode::NotFound),
+                "{id}: answered after the password rather than before it"
+            );
+        }
     }
 
     #[tokio::test]

@@ -1198,10 +1198,13 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             .iter()
             .map(|e| (principal_key(&e.principal), e.principal.clone()))
             .collect();
-        for (key, principal) in &new_by_key {
-            if !old_by_key.contains_key(key) {
-                self.index_add_bucket(principal, &bucket.id).await?;
-            }
+        let added: Vec<&Principal> = new_by_key
+            .iter()
+            .filter(|(key, _)| !old_by_key.contains_key(*key))
+            .map(|(_, principal)| principal)
+            .collect();
+        for principal in &added {
+            self.index_add_bucket(principal, &bucket.id).await?;
         }
 
         // 3. The document.
@@ -1217,7 +1220,21 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             return Ok(CasOutcome::Conflict);
         }
 
-        // 4. Grants withdrawn, and the name given up.
+        // 4a. The grants this write added, made sure of **again**, now that the
+        // document naming them is the stored one.
+        //
+        // Before the write is not enough: the entry may already have been there,
+        // in which case step 2 wrote nothing — and a writer withdrawing that same
+        // principal can take it out between step 2 and here, then look at a
+        // document older than this one and decide not to put it back. The grant
+        // would be stored and never found, and no pass reconciles a grant index.
+        // A re-check costs one read where the entry is already present, which is
+        // the ordinary case.
+        for principal in &added {
+            self.index_add_bucket(principal, &bucket.id).await?;
+        }
+
+        // 4b. Grants withdrawn, and the name given up.
         for (key, principal) in &old_by_key {
             if !new_by_key.contains_key(key) {
                 self.index_remove_bucket(principal, &bucket.id).await?;

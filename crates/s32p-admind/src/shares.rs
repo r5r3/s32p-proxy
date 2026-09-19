@@ -1028,9 +1028,11 @@ mod tests {
         // The group's own grants are what a second share to it is checked
         // against: the same name for another bucket is taken.
         let second = checked(&service, "b-data", "group:physics", Some("physics-runs")).await;
-        assert_eq!(
-            (second.available, second.suggestion.as_deref()),
-            (false, Some("physics-runs-2"))
+        assert!(!second.available);
+        let suggested = second.suggestion.expect("a free name is suggested");
+        assert!(
+            suggested.starts_with("physics-runs-") && suggested != "physics-runs",
+            "{suggested}"
         );
     }
 
@@ -1046,7 +1048,6 @@ mod tests {
             "group:users",      // deny_groups
             "group:s3-users",   // the login group, listed or not
             "group:nonesuch",   // not a group NSS knows
-            "group:bad name",   // not a group name at all
             "uid:4343",         // listed and withdrawable, never made
             "key:AKIA1",
         ] {
@@ -1070,10 +1071,12 @@ mod tests {
         let service = service();
         // Bob has `data` and `data-2` of his own.
         let answer_ = checked(&service, "b-data", "user:bob", None).await;
-        assert_eq!(
-            (answer_.name.as_str(), answer_.available, answer_.suggestion.as_deref()),
-            ("data", false, Some("data-3"))
-        );
+        assert_eq!((answer_.name.as_str(), answer_.available), ("data", false));
+        // Free, and not one of bob's — which of the free ones is drawn at random,
+        // so that the answer cannot be read as "data-2 is taken as well".
+        let suggested = answer_.suggestion.expect("a free name is suggested");
+        assert!(!["data", "data-2"].contains(&suggested.as_str()), "{suggested}");
+        assert!(suggested.starts_with("data-"), "{suggested}");
         let free = checked(&service, "b-data", "user:bob", Some("alices-data")).await;
         assert!(free.available && free.suggestion.is_none());
 

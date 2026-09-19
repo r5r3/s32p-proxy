@@ -7,7 +7,10 @@
 
 use std::{fmt, str::FromStr};
 
-use s32p_directory::AccessLevel;
+use s32p_directory::{
+    AccessLevel,
+    directory::layout::{validate_access_key, validate_group_name},
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Whom a share is for, as a request and a response spell it:
@@ -58,19 +61,27 @@ impl std::error::Error for NotARecipient {}
 impl FromStr for Recipient {
     type Err = NotARecipient;
 
-    /// The kind, a colon, and a value that is not empty and holds no `/`, so a
-    /// recipient is always one path segment. The value's own rules — what a
-    /// username or a group may be — are the service's to apply.
+    /// The kind, a colon, and a value held to the charset its kind allows —
+    /// a username or an access key to [`validate_access_key`], a group to
+    /// [`validate_group_name`], a uid to the digits of a `u32`.
+    ///
+    /// **The charset is what keeps a recipient one path segment**, and it is
+    /// checked here, in the contract, rather than left to the service: a
+    /// recipient goes into a URL path (`DELETE …/shares/{recipient}`) and a
+    /// query (`…/shares/check?to=…`), both of them signed. A value holding `?`
+    /// would end the path and leave the service acting on the part before it —
+    /// withdrawing somebody else's grant — and one holding `/` or `..` would
+    /// address another route or break the signature outright. None of those
+    /// characters can be in a username, a group or a key, so refusing them
+    /// costs nothing real.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let (kind, value) = s.split_once(':').ok_or(NotARecipient)?;
-        if value.is_empty() || value.contains('/') {
-            return Err(NotARecipient);
-        }
+        let named = |ok: bool, r| if ok { Ok(r) } else { Err(NotARecipient) };
         match kind {
-            "user" => Ok(Self::User(value.to_string())),
-            "group" => Ok(Self::Group(value.to_string())),
+            "user" => named(validate_access_key(value).is_ok(), Self::User(value.to_string())),
+            "group" => named(validate_group_name(value).is_ok(), Self::Group(value.to_string())),
             "uid" => value.parse().map(Self::Uid).map_err(|_| NotARecipient),
-            "key" => Ok(Self::Key(value.to_string())),
+            "key" => named(validate_access_key(value).is_ok(), Self::Key(value.to_string())),
             _ => Err(NotARecipient),
         }
     }
@@ -231,8 +242,31 @@ mod tests {
 
     #[test]
     fn anything_else_is_not_a_recipient() {
-        for bad in ["alice", "user:", "user:a/b", "uid:alice", "team:x", ":alice", ""] {
+        for bad in [
+            "alice",
+            "user:",
+            "user:a/b",
+            "uid:alice",
+            "team:x",
+            ":alice",
+            "",
+            // A value that would not stay in its path segment or its query
+            // parameter: the `?` case withdrew another person's grant.
+            "user:bob?evil",
+            "user:../../credentials",
+            "user:a b",
+            "user:a%2Fb",
+            "user:a#b",
+            "user:a&b=c",
+            "group:lab x",
+            "group:a/b",
+            "key:AKIA?x",
+        ] {
             assert!(bad.parse::<Recipient>().is_err(), "{bad:?}");
+        }
+        // The spellings a real site uses are still recipients.
+        for good in ["user:robert.redl", "user:first_last", "group:domain-users", "key:ALICEKEY"] {
+            assert!(good.parse::<Recipient>().is_ok(), "{good}");
         }
         assert!(serde_json::from_str::<Recipient>(r#""someone""#).is_err());
     }

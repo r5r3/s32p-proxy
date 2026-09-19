@@ -303,11 +303,11 @@ def test_a_name_the_recipient_uses_is_taken_and_another_is_suggested(world):
         f"/v1/buckets/{BUCKET_ID}/shares/check?to=user%3A{ME.pw_name}&name={ALREADY}",
     )
     assert r.status_code == 200, r.text
-    assert r.json() == {
-        "name": ALREADY,
-        "available": False,
-        "suggestion": f"{ALREADY}-2",
-    }
+    answer = r.json()
+    # Which free name it suggests is drawn at random, so that the answer cannot
+    # be read as "the ones below it are taken either" (phase 5.6).
+    assert (answer["name"], answer["available"]) == (ALREADY, False), answer
+    assert answer["suggestion"].startswith(f"{ALREADY}-"), answer
 
     r = _send(
         world,
