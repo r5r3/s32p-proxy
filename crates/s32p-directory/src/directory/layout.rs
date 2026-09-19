@@ -63,6 +63,28 @@ pub const OPERATOR_NAMESPACE: &str = "_operator";
 /// `validate_bucket_link_name` remains as an independent path-safety backstop
 /// at the symlink-construction step, since the name's source (a hand-editable
 /// directory backend) is a separate trust boundary.
+/// A bucket **id**: what a route addresses a bucket by
+/// (`/v1/buckets/{bucket_id}/…`) and what its KV document is keyed on. A uuid
+/// as registration generates one, or an operator's own id.
+///
+/// Held to `[A-Za-z0-9._-]`, at most 128 characters, and never beginning with a
+/// dot — so it stays one path segment in a URL and one segment of a KV path,
+/// and cannot be `.` or `..`. Nothing checked it before: `bucket add
+/// --bucket-id "a/b"` was stored and every route built from it was then
+/// malformed (phase 5.8).
+pub fn validate_bucket_id(id: &str) -> Result<()> {
+    if id.is_empty() || id.len() > 128 {
+        bail!("invalid bucket id {id:?}: must be 1–128 characters");
+    }
+    if id.starts_with('.') {
+        bail!("invalid bucket id {id:?}: must not begin with a dot");
+    }
+    if !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
+        bail!("invalid bucket id {id:?}: must be letters, digits, '.', '_' and '-'");
+    }
+    Ok(())
+}
+
 pub fn validate_bucket_name(name: &str) -> Result<()> {
     if !BUCKET_NAME_RE.is_match(name) {
         bail!(
@@ -527,6 +549,18 @@ fn oldest(a: Option<i64>, b: Option<i64>) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_bucket_id_stays_one_path_segment() {
+        for ok in ["b-1", "8f2c9e1a-0b3d-4f5e-8a7b-6c5d4e3f2a1b", "bkt.data_2"] {
+            assert!(validate_bucket_id(ok).is_ok(), "{ok}");
+        }
+        // Each of these addressed another route, broke a signature, or was not
+        // a KV path segment at all.
+        for bad in ["", "a/b", "..", ".hidden", "a b", "a?b", "a%2Fb", &"x".repeat(129)] {
+            assert!(validate_bucket_id(bad).is_err(), "{bad:?}");
+        }
+    }
     use super::*;
     use crate::directory::types::AccessLevel;
 

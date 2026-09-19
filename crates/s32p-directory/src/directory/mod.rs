@@ -19,7 +19,7 @@ pub use file::{
 pub use layout::{
     DirectoryLayout, IndexDoc, KeyIndexDoc, check_owned_names_unique, inherit_acl_created_at,
     normalize_acl, owned_name_conflicts, principal_key, validate_access_key, validate_acl,
-    validate_bucket_name, validate_principal,
+    validate_bucket_id, validate_bucket_name, validate_principal,
 };
 pub use resolve::{
     Caller, Candidate, Grant, NameRank, NameSource, Resolved, Shadowed, effective_grant,

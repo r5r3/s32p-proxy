@@ -12,8 +12,8 @@ use s32p_directory::{
         },
         layout::{
             DirectoryLayout, IndexDoc, KeyIndexDoc, NameClaimDoc, OPERATOR_NAMESPACE,
-            check_owned_names_unique, normalize_acl, principal_key, validate_bucket_name,
-            validate_group_name,
+            check_owned_names_unique, normalize_acl, principal_key, validate_bucket_id,
+            validate_bucket_name, validate_group_name,
         },
     },
     now_unix,
@@ -934,7 +934,26 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             .await?
             .is_some_and(|b| b.name == name && b.owner_uid == owner_uid)
         {
-            self.claim_name(owner_uid, name, bucket_id).await?;
+            // Somebody may have taken the name in between. Nothing here can
+            // undo that — the other bucket holds it now — but a claim that did
+            // not land must not pass in silence: `reindex-names` reports the
+            // duplicate, and this line says when it appeared.
+            match self.claim_name(owner_uid, name, bucket_id).await? {
+                NameClaim::Claimed | NameClaim::AlreadyOurs => {}
+                NameClaim::HeldByOther(holder) => tracing::warn!(
+                    name,
+                    bucket_id,
+                    holder = holder.as_str(),
+                    "the name of a bucket was taken by another bucket while it was being given \
+                     up and claimed again; `reindex-names` reports the duplicate"
+                ),
+                NameClaim::Vanished => tracing::warn!(
+                    name,
+                    bucket_id,
+                    "the claim on a bucket's own name could not be made again; \
+                     `reindex-names --write` restores it"
+                ),
+            }
         }
         Ok(())
     }
@@ -1085,6 +1104,10 @@ path "{kv_mount}/metadata/{prefix}/*" {{
     /// write actually replaced, never from an older one read before a
     /// concurrent change.
     pub async fn upsert_bucket(&self, bucket: BucketDoc) -> Result<()> {
+        // Before the first read: the id is a KV path segment, and the client's
+        // own guard would otherwise refuse it first, with a message about KV
+        // paths rather than about the id the operator typed.
+        validate_bucket_id(bucket.id.trim())?;
         let path = self.layout.bucket(bucket.id.trim());
         for _ in 0..BUCKET_WRITE_ATTEMPTS {
             let stored = self.client.kv2_read_with_meta::<BucketDoc>(&self.kv_mount, &path).await?;
@@ -1181,6 +1204,7 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         }
 
         bucket.id = bucket.id.trim().to_string();
+        validate_bucket_id(&bucket.id)?;
         bucket.name = bucket.name.trim().to_string();
         bucket.data_path = bucket.data_path.trim().to_string();
         s32p_directory::validate_bucket_name(&bucket.name)

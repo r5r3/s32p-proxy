@@ -124,14 +124,25 @@ impl LoginState {
     /// not root and not in `never_login`, in `required_group`. Everything
     /// [`check`] asks except the password. `Ok(None)` for any of those failing,
     /// without saying which. On the blocking pool, as NSS may stall.
+    ///
+    /// **The lookup happens first**, for a barred name as for any other. It is
+    /// wasted work for `root`, and it is what keeps the refusal uniform in time
+    /// as well as in code: returning early for the barred ones made them answer
+    /// in a fraction of the time, which read out `auth.never_login` to anyone
+    /// who could time two requests (5.8). Login itself still refuses a barred
+    /// name *before* the provider — no password of theirs is ever tried — which
+    /// is a different rule from this one.
     pub(crate) async fn could_log_in(&self, username: &str) -> anyhow::Result<Option<Person>> {
-        if username.trim().is_empty() || self.barred(username) {
+        if username.trim().is_empty() {
             return Ok(None);
         }
         let (accounts, lookup) = (self.accounts, username.to_string());
         let person = tokio::task::spawn_blocking(move || accounts(&lookup)).await??;
         Ok(person.filter(|p| {
-            p.uid != 0 && !self.barred(&p.username) && p.groups.contains(&self.required_group)
+            p.uid != 0
+                && !self.barred(username)
+                && !self.barred(&p.username)
+                && p.groups.contains(&self.required_group)
         }))
     }
 }

@@ -51,6 +51,7 @@ impl DirectoryFileV1 {
                 .with_context(|| format!("user {}", u.username))?;
         }
         for b in &self.buckets {
+            crate::directory::layout::validate_bucket_id(&b.id)?;
             crate::directory::layout::validate_bucket_name(&b.name)
                 .with_context(|| format!("bucket id {}", b.id))?;
             crate::directory::layout::validate_acl(&b.acl)
@@ -120,6 +121,21 @@ mod tests {
     use super::*;
 
     const MINIMAL: &str = "version: 1\nusers: []\nbuckets: []\n";
+
+    #[test]
+    fn a_bucket_id_that_is_not_one_path_segment_is_refused() {
+        // Stored, every route built from it was malformed, and a `..` in it
+        // broke the request's signature (phase 5.8).
+        for bad in ["a/b", "..", ".hidden", "a b"] {
+            let yaml = format!(
+                "version: 1\nusers: []\nbuckets:\n  - id: \"{bad}\"\n    name: data\n    \
+                 data_path: /d\n    acl: []\n"
+            );
+            let err = parse_directory_yaml_str(&yaml)
+                .expect_err(&format!("bucket id {bad:?} must be refused"));
+            assert!(format!("{err:#}").contains("invalid bucket id"), "{bad:?}: {err:#}");
+        }
+    }
 
     #[test]
     fn a_document_without_aliases_loads_and_renders_without_the_key() {

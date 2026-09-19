@@ -1302,3 +1302,20 @@ def test_a_share_and_an_unshare_of_one_person_never_lose_the_index(claim_dir, op
         assert not granted or indexed, (
             f"offset {offset_ms} ms: the grant is stored and the index does not name it"
         )
+
+
+def test_a_bucket_id_that_would_not_be_one_path_segment_is_refused(claim_dir):
+    """Phase 5.8: nothing checked a bucket id, though every route addresses a
+    bucket by it — `/v1/buckets/{id}/shares`. An id holding a slash was stored
+    and then matched no route at all; one holding `..` broke the signature."""
+    for bad in ["a/b", "..", ".hidden", "a b"]:
+        with pytest.raises(CtlError) as refused:
+            claim_dir.add_bucket(
+                Bucket(
+                    name="idcheck",
+                    data_path=claim_dir.test_root / "buckets" / "idcheck",
+                    grants=(Grant("uid", str(OWNER), "read_only"),),
+                    bucket_id=bad,
+                )
+            )
+        assert "invalid bucket id" in refused.value.stderr, (bad, refused.value.stderr)

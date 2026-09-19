@@ -6,6 +6,10 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use libc::{c_char, gid_t};
 
+/// How often the group list is read when it grew between the size probe and
+/// the read.
+const GROUP_LIST_ATTEMPTS: usize = 4;
+
 pub fn groups_for_user(username: &str, primary_gid: u32) -> Result<Vec<String>> {
     let c_user = CString::new(username).context("username contains NUL")?;
 
@@ -19,21 +23,35 @@ pub fn groups_for_user(username: &str, primary_gid: u32) -> Result<Vec<String>> 
         return Ok(vec![]);
     }
 
-    // 2) Call again with allocated buffer
-    let mut groups: Vec<gid_t> = vec![0; ngroups as usize];
-    let mut ngroups2 = ngroups;
-    let rc = unsafe {
-        libc::getgrouplist(
-            c_user.as_ptr(),
-            primary_gid as gid_t,
-            groups.as_mut_ptr(),
-            &mut ngroups2,
-        )
-    };
-    if rc < 0 {
-        return Err(anyhow!("getgrouplist failed for user {}", username));
+    // 2) Call again with an allocated buffer, and again if the set grew in
+    // between — a cache refresh or a live `usermod` is not a reason to fail a
+    // login or an ACL evaluation, which is what returning an error here did.
+    let mut groups: Vec<gid_t> = Vec::new();
+    let mut room = ngroups;
+    let mut filled = 0;
+    for _ in 0..GROUP_LIST_ATTEMPTS {
+        groups = vec![0; room.max(1) as usize];
+        let mut n = room;
+        let rc = unsafe {
+            libc::getgrouplist(c_user.as_ptr(), primary_gid as gid_t, groups.as_mut_ptr(), &mut n)
+        };
+        if rc >= 0 {
+            filled = n;
+            break;
+        }
+        // Too small: `n` is how many there are now.
+        if n <= room {
+            return Err(anyhow!("getgrouplist failed for user {}", username));
+        }
+        room = n;
     }
-    groups.truncate(ngroups2 as usize);
+    if filled == 0 {
+        return Err(anyhow!(
+            "the groups of user {} kept growing while they were being read",
+            username
+        ));
+    }
+    groups.truncate(filled as usize);
 
     // 3) Map gids to group names
     let mut names = Vec::with_capacity(groups.len());
