@@ -60,7 +60,7 @@ pub use buckets::{
     RegisteredBucket, UnregisteredBucket, UserRef,
 };
 #[cfg(feature = "client")]
-pub use client::{Client, ClientError, Credentials, Trust, admin_base_url};
+pub use client::{Client, ClientError, Credentials, POOL_IDLE_TIMEOUT, Trust, admin_base_url};
 pub use credentials::{
     CreateKeyRequest, IssuedKey, KeyView, KeysResponse, PasswordRequest, ScopeRequest,
 };

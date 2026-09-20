@@ -41,6 +41,23 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// has its own bound, `auth::BODY_READ_TIMEOUT`.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// This clock is also what closes an idle connection a client is holding, so it
+/// bounds how long a client may keep one in its pool. `s32p-api`'s pool drops
+/// a connection first (`POOL_IDLE_TIMEOUT`), which is what keeps a request
+/// from being sent down a connection this service has already closed.
+///
+/// It matters because the commands that carry a password read first and post
+/// afterwards, with a person typing in between: `s32p keys rotate` lists the
+/// caller's keys, prompts, and posts. Reusing the connection then failed with
+/// rustls' "peer closed connection without sending TLS close_notify", and
+/// reqwest does not retry a request with a body — so a slow typist could not
+/// rotate a key at all.
+#[cfg(test)]
+const _: () = assert!(
+    s32p_api::POOL_IDLE_TIMEOUT.as_secs() < HEADER_READ_TIMEOUT.as_secs(),
+    "a client's pool must give a connection up before this service closes it"
+);
+
 /// Connections served at once, handshakes included.
 ///
 /// Below systemd's default soft descriptor limit of 1024, so a flood reaches

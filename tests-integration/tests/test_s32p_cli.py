@@ -22,6 +22,7 @@ import pwd
 import re
 import stat
 import subprocess
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -451,6 +452,39 @@ def _signs(world, access_key: str, secret: str) -> bool:
         "--config", str(world.site), "--access-key", access_key, "buckets", stdin=secret + "\n"
     )
     return run.returncode == 0
+
+
+@pytest.mark.slow
+def test_a_password_typed_slowly_does_not_break_the_request_that_follows_it(
+    world, tmp_path
+):
+    """Every command that carries a password reads first and posts afterwards —
+    `rotate` lists the caller's keys, prompts, then posts — with a person
+    typing in between. The service closes an idle connection after ten seconds
+    (`admind`'s HEADER_READ_TIMEOUT), so a client that kept one in its pool
+    sent the post down a connection that was already gone, and reqwest does not
+    retry a request with a body: the prompt broke the request that came after
+    it, and no key could be rotated by anyone who types slowly.
+    """
+    assert _login(world, tmp_path).returncode == 0
+    name = f"{world.me.pw_name}-slow"
+    assert _keys(world, tmp_path, "create", "slow", stdin=PASSWORD + "\n").returncode == 0
+
+    # Long enough that the service has closed the connection the listing used.
+    proc = subprocess.Popen(
+        [str(s32p_binary()), "--config", str(world.site), "keys", "rotate", name],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "HOME": str(tmp_path)},
+    )
+    time.sleep(13)
+    out, err = proc.communicate(PASSWORD + "\n", timeout=60)
+    assert proc.returncode == 0, f"{out}\n{err}"
+    assert out.startswith(f"New secret for key {name}.\n"), out
+
+    assert _keys(world, tmp_path, "rm", name, stdin=PASSWORD + "\n").returncode == 0
 
 
 def test_a_key_is_created_scoped_rotated_and_deleted_with_a_login(world, tmp_path):

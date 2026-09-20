@@ -144,6 +144,14 @@ impl std::error::Error for ClientError {
     }
 }
 
+/// How long a connection may sit idle in the pool before this client drops it
+/// rather than reuse it. See [`Client::new`].
+///
+/// Public so that the service can hold the two ends to their relationship: it
+/// has to stay **below** `admind`'s own idle timeout, and that is a fact about
+/// the pair, not about either one.
+pub const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// A client for one `admind`.
 ///
 /// The credential belongs to each call, not to the client. The web UI backend
@@ -171,6 +179,18 @@ impl Client {
             // for reaching the internet, not this.
             .no_proxy()
             .min_tls_version(reqwest::tls::Version::TLS_1_2)
+            // Shorter than the service's own idle timeout (`admind`'s
+            // `HEADER_READ_TIMEOUT`, ten seconds), so a connection it has
+            // closed is never the one this client picks up again.
+            //
+            // The commands that carry a password read first and post
+            // afterwards — `keys rotate` lists the caller's keys, then prompts
+            // — and a person takes longer to type a password than the service
+            // waits. Without this, the post reuses a connection the service
+            // closed while they were typing, and reqwest does not retry a
+            // request with a body: the person's own password prompt is what
+            // breaks the request that follows it.
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(30));
         if let Trust::OnlyCa(pem) = trust {
