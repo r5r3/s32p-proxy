@@ -917,16 +917,22 @@ pins Node so two machines build it the same way:
 pixi run build          # frontend, then cargo build
 pixi run webui-dev      # the Vite dev server, against a running backend
 pixi run release        # refuses to ship a binary without a built frontend
-pixi run check          # the two rules below, and they can fail
+pixi run check          # the rules below, and they can fail
 ```
 
-`pixi run check` is `check-theme` and `check-i18n`. The first rejects a colour
-or a typeface written anywhere but the token file, and a palette that covers
-light but not dark — including a site's own theme, if you point it at one:
+`pixi run check` is `check-theme`, `check-i18n`, `check-types` and
+`check-logic`. The first rejects a colour or a typeface written anywhere but
+the token file, and a palette that covers light but not dark — including a
+site's own theme, if you point it at one:
 `pixi run check-theme -- /etc/s32p-webui/theme`. The second holds both
-translation catalogues to the same set of keys, the same interpolations, and to
-every error code the admin API can answer with. Neither needs the frontend to
-exist yet; both say so and pass until it does.
+translation catalogues to the same set of keys, the same interpolations and
+plural forms, and to every error code the admin API can answer with. Neither
+needs the frontend to exist yet; both say so and pass until it does.
+
+`check-types` is `svelte-check`. `check-logic` runs the frontend's `.test.ts`
+files with Node's own test runner and its native type stripping — no test
+framework and no dependency — over the modules that are decisions rather than
+markup.
 
 ---
 

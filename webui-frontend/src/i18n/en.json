@@ -72,9 +72,6 @@
     "own_bucket": "This bucket is already yours. Rename it instead of sharing it with yourself."
   },
   "keys": {
-    "none": "You have no access key yet. An S3 client needs one to reach your files.",
-    "some": "{count, plural, one {You have # access key.} other {You have # access keys.}}",
-    "create": "Create an access key",
     "prompt": {
       "createHeading": "Create an access key",
       "explain": "Issuing a secret asks for your password again, so that a credential is never handed out to a screen somebody walked away from.",
@@ -140,6 +137,38 @@
     "deleteHeading": "Delete {key}?",
     "deleteWarning": "Any client using this key stops working within 30 seconds. This cannot be undone — a replacement key gets a new secret.",
     "save": "Save",
-    "cancel": "Cancel"
+    "cancel": "Cancel",
+    "none": "You have no access key yet. An S3 client needs one to reach your files."
+  },
+  "start": {
+    "heading": "Getting started",
+    "settled": "You are set up: you have an access key, a bucket of your own, and something has used the key.",
+    "notYet": "Not in the portal yet. On a login node:",
+    "permissions": "Your Unix permissions still apply. Everything an S3 client does happens as you, so nothing becomes readable that was not readable before.",
+    "state": {
+      "done": "Done",
+      "todo": "To do",
+      "optional": "Optional"
+    },
+    "key": {
+      "title": "Create an access key",
+      "body": "An S3 client signs every request with a key. Yours is made here, and its secret is shown once, at that moment.",
+      "action": "Create an access key"
+    },
+    "bucket": {
+      "title": "Register a directory as a bucket",
+      "body": "Choose a directory you own and give it a bucket name. That name is how S3 clients address it.",
+      "files": "Your files stay exactly where they are. Registering a directory does not copy or move anything — it makes what is already there reachable over S3."
+    },
+    "client": {
+      "title": "Connect a client",
+      "body": "Configure rclone, the aws CLI or any other S3 client with your key. This step completes itself once a request has used it.",
+      "where": "Point the client at {endpoint}, region {region}.",
+      "noEndpoint": "This portal has not been told the address of the S3 service. Ask your operator for it."
+    },
+    "share": {
+      "title": "Share a bucket with a colleague",
+      "body": "A share is addressed to a person or a group, and it copies nothing either — they reach the same files, as themselves."
+    }
   }
 }

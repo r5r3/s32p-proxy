@@ -153,7 +153,7 @@
     <p class="problem" role="alert">{trouble}</p>
   {:else if held !== null}
     {#if held.keys.length === 0}
-      <p>{t("keys.none")}</p>
+      <p>{t("profile.none")}</p>
     {:else}
       <p class="muted">{t("profile.count", { held: held.keys.length, max: held.max_keys })}</p>
     {/if}

@@ -36,7 +36,12 @@ check-i18n  = "node scripts/check-i18n.mjs"    # design §6.3
 # `svelte-check`: the frontend's own types, including the API shapes the pages
 # read. Needs the packages installed, which the other two do not.
 check-types = { cmd = "npm run check", cwd = "webui-frontend", depends-on = ["webui-install"] }
-check       = { depends-on = ["check-theme", "check-i18n", "check-types"] }
+# The frontend's own rules, executed. Node's built-in runner and its native
+# type stripping, so this needs no test framework and no dependency: it covers
+# the `.ts` modules that are decisions rather than markup — the getting-started
+# checklist first (design §7.6).
+check-logic = { cmd = "node --test 'src/**/*.test.ts'", cwd = "webui-frontend" }
+check       = { depends-on = ["check-theme", "check-i18n", "check-types", "check-logic"] }
 
 [dependencies]
 nodejs = ">=26,<27"

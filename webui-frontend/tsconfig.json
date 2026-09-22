@@ -12,6 +12,14 @@
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true,
     "verbatimModuleSyntax": true,
+    // `node --test` runs the `.test.ts` files directly, with Node's own type
+    // stripping, and Node resolves a module by the name on disk — so those
+    // imports carry the extension. Nothing is emitted from here (svelte-check
+    // and Vite do the compiling), so allowing it costs nothing.
+    "allowImportingTsExtensions": true,
+    // Nothing here emits: Vite compiles the bundle and this configuration is
+    // only ever used to check types.
+    "noEmit": true,
     "types": ["node", "vite/client"]
   },
   "include": ["src/**/*.ts", "src/**/*.svelte", "vite.config.ts"]

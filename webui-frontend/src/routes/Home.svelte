@@ -1,32 +1,42 @@
 <!-- `/` is the login form while there is no session, and the portal once there
-     is. What is behind the login is still short: whether this person has an S3
-     credential at all (§7.5), which is step 1 of the getting-started checklist
-     and the one step phase 2 makes live. The checklist proper, and *My
-     buckets* behind it, arrive in phase 3. -->
+     is. Behind the login it is the getting-started checklist (§7.6), which is
+     computed from state and disappears once it has done its job — in phase 3
+     *My buckets* takes this place and the checklist becomes its empty state,
+     which is the arrangement §7.6 asks for. -->
 <script lang="ts">
   import Card from "../lib/Card.svelte";
+  import GettingStarted from "../lib/GettingStarted.svelte";
+  import { type BucketsResponse, listBuckets } from "../lib/buckets";
   import { t } from "../lib/i18n.svelte";
   import { type KeysResponse, listKeys } from "../lib/keys";
   import { intercept } from "../lib/router.svelte";
   import { session } from "../lib/session.svelte";
+  import { settled, steps } from "../lib/start";
   import Login from "./Login.svelte";
 
-  let held = $state<KeysResponse | null>(null);
+  let keys = $state<KeysResponse | null>(null);
+  let buckets = $state<BucketsResponse | null>(null);
+  let loaded = $state(false);
 
-  // One call for the page (§7.0), and only once there is somebody to make it
-  // for.
+  // Two calls for the page, one per kind of thing, and never one per row
+  // (§7.0). They are the same two the checklist is derived from: do you have a
+  // key, and do you own a bucket.
   $effect(() => {
     if (session.user === null) {
-      held = null;
+      loaded = false;
       return;
     }
     void load();
   });
 
   async function load(): Promise<void> {
-    const answer = await listKeys();
-    if (answer.ok) held = answer.value;
+    const [mine, seen] = await Promise.all([listKeys(), listBuckets()]);
+    if (mine.ok) keys = mine.value;
+    if (seen.ok) buckets = seen.value;
+    loaded = true;
   }
+
+  const list = $derived(steps(keys, buckets));
 </script>
 
 {#if !session.known}
@@ -35,19 +45,19 @@
 {:else if session.user === null}
   <Login />
 {:else}
-  <Card>
+  <Card wide>
     <h1>{session.user.username}</h1>
 
-    {#if held !== null}
-      <p>
-        {held.keys.length === 0 ? t("keys.none") : t("keys.some", { count: held.keys.length })}
-      </p>
-      <!-- Never created automatically at login: the moment a key is made is the
-           only moment its secret is visible, and that moment does not arrive on
-           a screen somebody is clicking past (§7.5). -->
-      <a class="action" href="/profile" onclick={intercept}>
-        {held.keys.length === 0 ? t("keys.create") : t("nav.keys")}
-      </a>
+    {#if loaded}
+      {#if settled(list)}
+        <!-- The checklist is gone, as §7.6 says it should be. Until phase 3
+             fills this page with *My buckets*, a sentence and the way on: an
+             empty page reads as a failure, not as success. -->
+        <p>{t("start.settled")}</p>
+        <a class="action" href="/profile" onclick={intercept}>{t("nav.keys")}</a>
+      {:else}
+        <GettingStarted steps={list} />
+      {/if}
     {/if}
   </Card>
 {/if}

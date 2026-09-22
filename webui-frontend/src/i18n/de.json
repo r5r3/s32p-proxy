@@ -72,9 +72,6 @@
     "own_bucket": "Dieser Bucket gehört bereits Ihnen. Benennen Sie ihn um, statt ihn mit sich selbst zu teilen."
   },
   "keys": {
-    "none": "Sie haben noch keinen Zugangsschlüssel. Ein S3-Client braucht einen, um Ihre Dateien zu erreichen.",
-    "some": "{count, plural, one {Sie haben # Zugangsschlüssel.} other {Sie haben # Zugangsschlüssel.}}",
-    "create": "Zugangsschlüssel erstellen",
     "prompt": {
       "createHeading": "Zugangsschlüssel erstellen",
       "explain": "Für die Ausgabe eines Geheimnisses wird Ihr Passwort erneut abgefragt, damit eine Zugangsberechtigung nie an einen unbeaufsichtigten Bildschirm geht.",
@@ -140,6 +137,38 @@
     "deleteHeading": "{key} löschen?",
     "deleteWarning": "Jeder Client, der diesen Schlüssel verwendet, funktioniert innerhalb von 30 Sekunden nicht mehr. Das lässt sich nicht rückgängig machen — ein Ersatzschlüssel bekommt ein neues Geheimnis.",
     "save": "Speichern",
-    "cancel": "Abbrechen"
+    "cancel": "Abbrechen",
+    "none": "Sie haben noch keinen Zugangsschlüssel. Ein S3-Client braucht einen, um Ihre Dateien zu erreichen."
+  },
+  "start": {
+    "heading": "Erste Schritte",
+    "settled": "Sie sind eingerichtet: Sie haben einen Zugangsschlüssel, einen eigenen Bucket, und der Schlüssel wurde bereits benutzt.",
+    "notYet": "Im Portal noch nicht möglich. Auf einem Login-Knoten:",
+    "permissions": "Ihre Unix-Rechte gelten weiterhin. Alles, was ein S3-Client tut, geschieht als Sie — es wird also nichts lesbar, was vorher nicht lesbar war.",
+    "state": {
+      "done": "Erledigt",
+      "todo": "Offen",
+      "optional": "Optional"
+    },
+    "key": {
+      "title": "Zugangsschlüssel erstellen",
+      "body": "Ein S3-Client signiert jede Anfrage mit einem Schlüssel. Ihrer wird hier erstellt, und sein Geheimnis wird genau in diesem Moment einmal angezeigt.",
+      "action": "Zugangsschlüssel erstellen"
+    },
+    "bucket": {
+      "title": "Ein Verzeichnis als Bucket registrieren",
+      "body": "Wählen Sie ein Verzeichnis, das Ihnen gehört, und geben Sie ihm einen Bucket-Namen. Unter diesem Namen sprechen S3-Clients es an.",
+      "files": "Ihre Dateien bleiben genau dort, wo sie sind. Das Registrieren eines Verzeichnisses kopiert und verschiebt nichts — es macht das, was ohnehin schon da ist, über S3 erreichbar."
+    },
+    "client": {
+      "title": "Einen Client verbinden",
+      "body": "Richten Sie rclone, die aws-CLI oder einen anderen S3-Client mit Ihrem Schlüssel ein. Dieser Schritt erledigt sich selbst, sobald eine Anfrage ihn benutzt hat.",
+      "where": "Richten Sie den Client auf {endpoint}, Region {region}.",
+      "noEndpoint": "Diesem Portal wurde die Adresse des S3-Dienstes nicht mitgeteilt. Fragen Sie Ihren Betreiber danach."
+    },
+    "share": {
+      "title": "Einen Bucket mit einer Kollegin teilen",
+      "body": "Eine Freigabe richtet sich an eine Person oder eine Gruppe und kopiert ebenfalls nichts — die Dateien werden als diese Person erreicht."
+    }
   }
 }
