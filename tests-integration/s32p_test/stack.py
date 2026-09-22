@@ -191,6 +191,11 @@ class Stack:
     #: must never be in version control, and a directory that is not under the
     #: checkout cannot be committed by accident.
     theme_dir: Path | None = None
+    #: Merged into the generated `webui.yaml`, top level by top level. For a
+    #: test that needs a setting the dev stack has no reason to change — the
+    #: edge rate limit's ceiling, say, which is 30 a minute and would take a
+    #: test a minute to reach.
+    webui_config: dict | None = None
 
     def __post_init__(self) -> None:
         if self.level not in LEVELS:
@@ -462,6 +467,7 @@ class Stack:
             ca_file=self.ca,
             access_key_file=access_key_file,
             secret_key_file=secret_key_file,
+            extra_config=self.webui_config,
         )
         self.webui_proc.start()
 

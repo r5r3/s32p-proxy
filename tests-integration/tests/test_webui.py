@@ -36,8 +36,15 @@ def browser(stack: Stack) -> requests.Session:
     return session
 
 
+#: `__Host-` is a rule the browser enforces on whoever sets a cookie: `Secure`,
+#: `Path=/`, no `Domain`. It is what stops a neighbouring host under the same
+#: domain planting either of these (design §8).
+SESSION_COOKIE = "__Host-s32p_session"
+CSRF_COOKIE = "__Host-s32p_csrf"
+
+
 def csrf_of(session: requests.Session) -> dict[str, str]:
-    return {"x-csrf-token": session.cookies.get("s32p_csrf", "")}
+    return {"x-csrf-token": session.cookies.get(CSRF_COOKIE, "")}
 
 
 def url(stack: Stack, path: str) -> str:
@@ -53,7 +60,7 @@ def test_a_person_signs_in_through_the_portal_and_out_again(stack):
     anonymous = session.get(url(stack, "/api/session"))
     assert anonymous.status_code == 401
     assert anonymous.json()["error"] == "invalid_credentials"
-    assert session.cookies.get("s32p_csrf"), "the login form needs a token to echo"
+    assert session.cookies.get(CSRF_COOKIE), "the login form needs a token to echo"
 
     signed_in = session.post(
         url(stack, "/api/login"),
@@ -65,7 +72,7 @@ def test_a_person_signs_in_through_the_portal_and_out_again(stack):
 
     # The cookie the browser now holds says nothing and cannot be read by the
     # page: the portal token stays in the backend (§3.3).
-    cookie = next(c for c in session.cookies if c.name == "s32p_session")
+    cookie = next(c for c in session.cookies if c.name == SESSION_COOKIE)
     assert cookie.secure and cookie.has_nonstandard_attr("HttpOnly")
     assert "Strict" in signed_in.headers["set-cookie"]
     assert stack.password not in signed_in.text
@@ -75,8 +82,34 @@ def test_a_person_signs_in_through_the_portal_and_out_again(stack):
 
     out = session.post(url(stack, "/api/logout"), headers=csrf_of(session))
     assert out.status_code == 204
-    assert session.cookies.get("s32p_session") is None, "the browser is left holding nothing"
+    assert session.cookies.get(SESSION_COOKIE) is None, "the browser is left holding nothing"
     assert session.get(url(stack, "/api/session")).status_code == 401
+
+
+def test_signing_in_again_after_signing_out_needs_no_reload(stack):
+    """The form somebody sees after signing out is the same page it was before,
+    with the same cookies — the SPA does not reload on a sign-out.
+
+    So the sign-out has to leave a CSRF token behind. Clearing it along with
+    the session left the form nothing to echo, and the login that followed was
+    refused as malformed on a correct password.
+    """
+    session = browser(stack)
+    session.get(url(stack, "/api/session"))
+    credentials = {"username": stack.me.pw_name, "password": stack.password}
+
+    first = session.post(url(stack, "/api/login"), json=credentials, headers=csrf_of(session))
+    assert first.status_code == 200, first.text
+
+    out = session.post(url(stack, "/api/logout"), headers=csrf_of(session))
+    assert out.status_code == 204
+    assert session.cookies.get(SESSION_COOKIE) is None, "the session is over"
+    assert session.cookies.get(CSRF_COOKIE), "and the next form has something to echo"
+
+    again = session.post(url(stack, "/api/login"), json=credentials, headers=csrf_of(session))
+    assert again.status_code == 200, again.text
+
+    session.post(url(stack, "/api/logout"), headers=csrf_of(session))
 
 
 def test_the_identifier_a_browser_arrives_with_is_never_the_one_it_leaves_with(stack):
@@ -85,7 +118,7 @@ def test_the_identifier_a_browser_arrives_with_is_never_the_one_it_leaves_with(s
     session = browser(stack)
     session.get(url(stack, "/api/session"))
     planted = "planted" + "0" * 57
-    session.cookies.set("s32p_session", planted, domain="127.0.0.1")
+    session.cookies.set(SESSION_COOKIE, planted, domain="127.0.0.1")
 
     signed_in = session.post(
         url(stack, "/api/login"),
@@ -93,11 +126,11 @@ def test_the_identifier_a_browser_arrives_with_is_never_the_one_it_leaves_with(s
         headers=csrf_of(session),
     )
     assert signed_in.status_code == 200, signed_in.text
-    assert session.cookies.get("s32p_session") != planted
+    assert session.cookies.get(SESSION_COOKIE) != planted
 
     # And the planted one resolves to nothing, in a browser that kept it.
     other = browser(stack)
-    other.cookies.set("s32p_session", planted, domain="127.0.0.1")
+    other.cookies.set(SESSION_COOKIE, planted, domain="127.0.0.1")
     assert other.get(url(stack, "/api/session")).status_code == 401
 
     session.post(url(stack, "/api/logout"), headers=csrf_of(session))
@@ -115,7 +148,7 @@ def test_a_login_without_the_csrf_token_is_refused_before_it_is_read(stack):
     )
     assert forged.status_code == 400
     assert forged.json()["error"] == "malformed_request"
-    assert session.cookies.get("s32p_session") is None
+    assert session.cookies.get(SESSION_COOKIE) is None
 
 
 def test_a_wrong_password_is_one_answer_and_leaves_no_session(stack):
@@ -129,7 +162,7 @@ def test_a_wrong_password_is_one_answer_and_leaves_no_session(stack):
     )
     assert refused.status_code == 401
     assert refused.json()["error"] == "invalid_credentials"
-    assert session.cookies.get("s32p_session") is None
+    assert session.cookies.get(SESSION_COOKIE) is None
 
     unknown = session.post(
         url(stack, "/api/login"),
@@ -151,6 +184,15 @@ def test_every_answer_carries_the_headers_section_8_asks_for(stack):
     assert page.headers["x-content-type-options"] == "nosniff"
     assert page.headers["referrer-policy"] == "no-referrer"
     assert "max-age=" in page.headers["strict-transport-security"]
+    # The portal speaks for its own host, not for its neighbours on the domain.
+    assert "includeSubDomains" not in page.headers["strict-transport-security"]
+
+    # Isolation: nothing that opened the portal can reach into it, and nothing
+    # it serves is a subresource of another site. §3.5's show-once secret is
+    # the page these exist for.
+    assert page.headers["cross-origin-opener-policy"] == "same-origin"
+    assert page.headers["cross-origin-resource-policy"] == "same-origin"
+    assert "camera=()" in page.headers["permissions-policy"]
 
 
 def test_a_bookmarked_page_is_the_spa_and_an_unknown_api_route_is_not(stack):
@@ -237,3 +279,43 @@ def test_the_site_stylesheet_is_the_last_one_in_the_document(stack):
         pytest.skip("this build carries no frontend")
     assert "/assets/" in page, "the built document links the bundle's stylesheet"
     assert page.index("/theme/theme.css") > page.rindex("/assets/")
+
+
+@pytest.fixture(scope="module")
+def throttled(tmp_path_factory):
+    """A portal whose per-source ceiling is low enough to reach in a test.
+
+    The default is thirty logins a minute, which is a minute of waiting to
+    prove one `Retry-After`; three is the same rule with the numbers made
+    small.
+    """
+    with Stack(
+        root=tmp_path_factory.mktemp("throttled") / "stack",
+        level="login",
+        webui_config={"login": {"edge_rate_limit": {"per_source": {"per_minute": 3}}}},
+    ) as stack:
+        yield stack
+
+
+def test_a_source_over_its_ceiling_is_refused_with_a_retry_after(throttled):
+    """The per-source half of the edge limit (design §9): about the sender and
+    not about any account, so it refuses rather than delays — and says for how
+    long."""
+    session = browser(throttled)
+    session.get(url(throttled, "/api/session"))
+    credentials = {"username": throttled.me.pw_name, "password": throttled.password}
+
+    def attempt():
+        return session.post(
+            url(throttled, "/api/login"), json=credentials, headers=csrf_of(session)
+        )
+
+    for n in range(3):
+        assert attempt().status_code == 200, f"attempt {n + 1} is inside the ceiling"
+
+    # The fourth carries the same correct password and is still refused, which
+    # is what makes this the edge limit and not `admind`'s answer.
+    refused = attempt()
+    assert refused.status_code == 429
+    assert refused.json()["error"] == "too_many_attempts"
+    assert 1 <= int(refused.headers["retry-after"]) <= 60

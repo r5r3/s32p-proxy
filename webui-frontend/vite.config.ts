@@ -35,6 +35,11 @@ function themeStylesheetLast(): Plugin {
 //
 // rather than turning verification off. There is no flag here for that, for
 // the same reason there is none in the product (design §9).
+//
+// The session and CSRF cookies carry the `__Host-` prefix, which a browser only
+// honours for a cookie set over a secure connection. The dev server is plain
+// http on localhost, and browsers treat localhost as trustworthy — so this
+// works, and it works for that reason and not by accident.
 const backend = process.env.S32P_WEBUI_DEV_BACKEND ?? "https://127.0.0.1:8443";
 
 export default defineConfig({

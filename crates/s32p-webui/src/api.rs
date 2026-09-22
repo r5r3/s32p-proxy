@@ -26,10 +26,20 @@ use crate::{
 };
 
 /// The session identifier. Opaque, `HttpOnly`: the page never reads it.
-pub const SESSION_COOKIE: &str = "s32p_session";
+///
+/// The `__Host-` prefix is a rule the browser enforces on whoever sets the
+/// cookie: `Secure`, `Path=/`, and **no `Domain`** — so it belongs to this
+/// origin and to no other. On a site where the portal is one host among many
+/// under the same registrable domain, that is the difference between a cookie
+/// only this service can write and one any neighbour can plant or overwrite.
+/// The attributes below already satisfied the rule; the name is what makes the
+/// browser keep everybody else to it.
+pub const SESSION_COOKIE: &str = "__Host-s32p_session";
 /// The CSRF token's copy the page *does* read, to echo in [`CSRF_HEADER`].
-/// Not `HttpOnly` by design — that is what "double submit" means.
-pub const CSRF_COOKIE: &str = "s32p_csrf";
+/// Not `HttpOnly` by design — that is what "double submit" means. `__Host-`
+/// for the reason above, and here it is the point: the whole mechanism rests
+/// on nobody but this origin being able to set this cookie.
+pub const CSRF_COOKIE: &str = "__Host-s32p_csrf";
 pub const CSRF_HEADER: &str = "x-csrf-token";
 
 /// A login body is two short strings; anything larger is not one.
@@ -208,7 +218,9 @@ async fn logout(State(state): State<WebState>, headers: HeaderMap) -> Response {
         // the browser is holding.
         return signed_out();
     };
-    let Some(session) = state.sessions.touch(&id) else {
+    // Read without counting it as use: a request that is about to fail its
+    // CSRF check must not have extended the session it failed to end.
+    let Some(session) = state.sessions.peek(&id) else {
         return signed_out();
     };
     // The token this ends is named by the session, so the check is against the
@@ -260,11 +272,18 @@ async fn whoami(State(state): State<WebState>, headers: HeaderMap) -> Response {
     }
 }
 
-/// `204`, and a browser holding nothing.
+/// `204`, the session gone — and a **fresh** CSRF token for the form that
+/// comes next.
+///
+/// Clearing that token as well would leave the page with nothing to echo, and
+/// the login it renders a moment later would be refused as malformed. The
+/// token is not a secret and is not tied to the session that ended: it is one
+/// half of a double submit, and the half that matters is that only this origin
+/// can read it.
 fn signed_out() -> Response {
     let mut response = StatusCode::NO_CONTENT.into_response();
     clear_cookie(&mut response, SESSION_COOKIE);
-    clear_cookie(&mut response, CSRF_COOKIE);
+    set_cookie(&mut response, CSRF_COOKIE, &crate::session::opaque_token(), Attributes::READABLE);
     response
 }
 
@@ -381,7 +400,7 @@ mod tests {
     fn a_cookie_is_read_out_of_a_jar_with_others_in_it() {
         let headers = headers(&[(
             "cookie",
-            "lang=de; s32p_session=abc123; s32p_csrf=deadbeef",
+            "lang=de; __Host-s32p_session=abc123; __Host-s32p_csrf=deadbeef",
         )]);
         assert_eq!(cookie(&headers, SESSION_COOKIE).as_deref(), Some("abc123"));
         assert_eq!(cookie(&headers, CSRF_COOKIE).as_deref(), Some("deadbeef"));
@@ -390,19 +409,19 @@ mod tests {
 
     #[test]
     fn the_csrf_check_needs_both_halves_and_they_must_agree() {
-        let both = headers(&[("cookie", "s32p_csrf=token"), ("x-csrf-token", "token")]);
+        let both = headers(&[("cookie", "__Host-s32p_csrf=token"), ("x-csrf-token", "token")]);
         assert!(csrf_matches_cookie(&both));
 
         let header_only = headers(&[("x-csrf-token", "token")]);
         assert!(!csrf_matches_cookie(&header_only), "a header alone proves nothing");
 
-        let cookie_only = headers(&[("cookie", "s32p_csrf=token")]);
+        let cookie_only = headers(&[("cookie", "__Host-s32p_csrf=token")]);
         assert!(!csrf_matches_cookie(&cookie_only), "a cookie alone is what a forged form sends");
 
-        let mismatch = headers(&[("cookie", "s32p_csrf=token"), ("x-csrf-token", "other")]);
+        let mismatch = headers(&[("cookie", "__Host-s32p_csrf=token"), ("x-csrf-token", "other")]);
         assert!(!csrf_matches_cookie(&mismatch));
 
-        let empty = headers(&[("cookie", "s32p_csrf="), ("x-csrf-token", "")]);
+        let empty = headers(&[("cookie", "__Host-s32p_csrf="), ("x-csrf-token", "")]);
         assert!(!csrf_matches_cookie(&empty), "two empty strings are not a match");
     }
 
@@ -460,16 +479,46 @@ mod tests {
     }
 
     #[test]
-    fn signing_out_clears_what_the_browser_holds() {
+    fn signing_out_ends_the_session_and_leaves_a_token_for_the_next_login() {
         let response = signed_out();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        let cleared: Vec<String> = response
+        let set: Vec<String> = response
             .headers()
             .get_all(header::SET_COOKIE)
             .iter()
             .map(|v| v.to_str().expect("ascii").to_string())
             .collect();
-        assert_eq!(cleared.len(), 2);
-        assert!(cleared.iter().all(|c| c.contains("Max-Age=0")), "{cleared:?}");
+        assert_eq!(set.len(), 2);
+
+        let session = set.iter().find(|c| c.starts_with(SESSION_COOKIE)).expect("the session");
+        assert!(session.contains("Max-Age=0"), "the session is over: {session}");
+
+        // …and the login form that comes next has something to echo. Clearing
+        // this one too is what made signing in again fail without a reload.
+        let csrf = set.iter().find(|c| c.starts_with(CSRF_COOKIE)).expect("the csrf token");
+        assert!(!csrf.contains("Max-Age=0"), "a new token, not a cleared one: {csrf}");
+        let value = csrf
+            .split_once('=')
+            .expect("a value")
+            .1
+            .split(';')
+            .next()
+            .expect("a value");
+        assert_eq!(value.len(), 64, "256 bits in hex: {csrf}");
+    }
+
+    #[test]
+    fn both_cookies_are_host_locked() {
+        // `__Host-` is only honoured with `Secure`, `Path=/` and no `Domain`.
+        let mut response = StatusCode::OK.into_response();
+        set_cookie(&mut response, SESSION_COOKIE, "abc", Attributes::SESSION);
+        clear_cookie(&mut response, CSRF_COOKIE);
+        for value in response.headers().get_all(header::SET_COOKIE) {
+            let cookie = value.to_str().expect("ascii");
+            assert!(cookie.starts_with("__Host-"), "{cookie}");
+            assert!(cookie.contains("; Secure"), "{cookie}");
+            assert!(cookie.contains("; Path=/;"), "{cookie}");
+            assert!(!cookie.contains("Domain="), "{cookie}");
+        }
     }
 }

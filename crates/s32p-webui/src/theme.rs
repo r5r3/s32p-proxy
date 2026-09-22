@@ -162,9 +162,23 @@ impl Theme {
         };
         if let Some(dir) = &self.dir
             && let Some(file) = confined(dir, &relative)
-            && let Ok(bytes) = tokio::fs::read(&file).await
         {
-            return respond(bytes, content_type);
+            match tokio::fs::read(&file).await {
+                Ok(bytes) => return respond(bytes, content_type),
+                // It was there a moment ago, when `confined` stat-ed it.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    // Without this line, a theme file the service cannot read —
+                    // copied in as root, or with the wrong mode — looks exactly
+                    // like a theme that was never configured: the built-in file
+                    // is served and nothing says why.
+                    tracing::warn!(
+                        file = %file.display(),
+                        error = %e,
+                        "the site's theme file could not be read; serving the built-in one"
+                    );
+                }
+            }
         }
         match DefaultTheme::get(&relative) {
             Some(file) => respond(file.data.into_owned(), content_type),

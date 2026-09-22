@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use ipnet::IpNet;
 use serde::Deserialize;
 
@@ -195,7 +195,14 @@ impl Config {
         if self.session.idle_timeout_mins == 0 || self.session.absolute_max_hours == 0 {
             bail!("session.idle_timeout_mins and session.absolute_max_hours must not be zero");
         }
-        if self.session.idle_timeout_mins * 60 > self.session.absolute_max_hours * 3600 {
+        // Checked, not plain, arithmetic: a number of minutes near `u64::MAX`
+        // parses as YAML perfectly well, and would otherwise panic in a debug
+        // build and wrap in a release one — where the wrapped value can pass
+        // the comparison below and become a timeout nobody configured.
+        let idle = seconds(self.session.idle_timeout_mins, 60, "session.idle_timeout_mins")?;
+        let absolute =
+            seconds(self.session.absolute_max_hours, 3600, "session.absolute_max_hours")?;
+        if idle > absolute {
             bail!(
                 "session.idle_timeout_mins ({}) is longer than session.absolute_max_hours ({}), \
                  so the idle timeout could never end a session",
@@ -213,13 +220,20 @@ impl Config {
         Ok(())
     }
 
+    /// The two timeouts as durations. Saturating, because `check` has already
+    /// refused every value that could not be multiplied out.
     pub fn idle_timeout(&self) -> Duration {
-        Duration::from_secs(self.session.idle_timeout_mins * 60)
+        Duration::from_secs(self.session.idle_timeout_mins.saturating_mul(60))
     }
 
     pub fn absolute_max(&self) -> Duration {
-        Duration::from_secs(self.session.absolute_max_hours * 3600)
+        Duration::from_secs(self.session.absolute_max_hours.saturating_mul(3600))
     }
+}
+
+/// `value` units of `per` seconds each, or why that is not a length of time.
+fn seconds(value: u64, per: u64, what: &str) -> Result<u64> {
+    value.checked_mul(per).ok_or_else(|| anyhow!("{what} ({value}) is not a length of time"))
 }
 
 impl AdminApi {
@@ -297,10 +311,8 @@ admin_api:
 
     #[test]
     fn a_misspelled_field_is_refused_rather_than_ignored() {
-        let yaml = MINIMAL.replace("idle", "idle").replace(
-            "admin_api:",
-            "session:\n  idle_timeout_minutes: 30\nadmin_api:",
-        );
+        let yaml = MINIMAL
+            .replace("admin_api:", "session:\n  idle_timeout_minutes: 30\nadmin_api:");
         let why = parse(&yaml).expect_err("`idle_timeout_minutes` is not a field");
         assert!(format!("{why:#}").contains("idle_timeout_minutes"), "{why:#}");
     }
@@ -330,6 +342,17 @@ admin_api:
         let config = parse(&half).expect("it parses");
         let why = config.admin_api.credentials().expect_err("half a credential is a mistake");
         assert!(format!("{why:#}").contains("secret_key_file"), "{why:#}");
+    }
+
+    #[test]
+    fn a_timeout_too_large_to_be_one_is_refused_rather_than_wrapped() {
+        let yaml = MINIMAL.replace(
+            "admin_api:",
+            "session:\n  idle_timeout_mins: 1\n  absolute_max_hours: 18446744073709551615\n\
+             admin_api:",
+        );
+        let why = parse(&yaml).expect_err("that many hours is not a number of seconds");
+        assert!(format!("{why:#}").contains("absolute_max_hours"), "{why:#}");
     }
 
     #[test]

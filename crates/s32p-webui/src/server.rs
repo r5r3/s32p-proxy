@@ -73,12 +73,34 @@ async fn security_headers(
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     // Unconditional, because this service has no plaintext listener: the only
     // way to reach it is the way this header describes.
+    //
+    // **Without `includeSubDomains`, deliberately.** The portal is one host on
+    // a site's domain, and this header would speak for all of its neighbours —
+    // including any that are still http. That is the site's decision to make
+    // in its own preload entry, not one to take from here.
     headers.insert(
         header::STRICT_TRANSPORT_SECURITY,
         HeaderValue::from_static("max-age=31536000"),
     );
+    // A document from this origin shares no browsing-context group with
+    // whatever opened it, so a page that opens the portal cannot reach into it
+    // through `window.opener`. §3.5's show-once secret is the page this is for.
+    headers.insert(CROSS_ORIGIN_OPENER_POLICY, HeaderValue::from_static("same-origin"));
+    // Nothing this service serves is a subresource of another site — not the
+    // SPA, not the theme.
+    headers.insert(CROSS_ORIGIN_RESOURCE_POLICY, HeaderValue::from_static("same-origin"));
+    // The portal needs no camera, no microphone, no location and no payment
+    // instrument. Saying so is how a dependency that quietly starts wanting one
+    // becomes visible.
+    headers.insert(PERMISSIONS_POLICY, HeaderValue::from_static(PERMISSIONS));
     response
 }
+
+const CROSS_ORIGIN_OPENER_POLICY: &str = "cross-origin-opener-policy";
+const CROSS_ORIGIN_RESOURCE_POLICY: &str = "cross-origin-resource-policy";
+const PERMISSIONS_POLICY: &str = "permissions-policy";
+const PERMISSIONS: &str =
+    "camera=(), microphone=(), geolocation=(), payment=(), usb=(), display-capture=()";
 
 /// One line per request: who asked, for what, and what they got.
 ///
@@ -239,5 +261,28 @@ mod tests {
         }
         assert!(!CSP.contains("unsafe-inline"), "no inline script or style: {CSP}");
         assert!(!CSP.contains("http"), "nothing external at all: {CSP}");
+    }
+
+    #[tokio::test]
+    async fn every_answer_carries_the_isolation_headers_too() {
+        use tower::ServiceExt;
+
+        let app = Router::new()
+            .route("/", axum::routing::get(|| async { "an answer" }))
+            .layer(axum::middleware::from_fn(security_headers));
+        let response = app
+            .oneshot(
+                Request::builder().uri("/").body(axum::body::Body::empty()).expect("a request"),
+            )
+            .await
+            .expect("an answer");
+        let headers = response.headers();
+        assert_eq!(headers[CROSS_ORIGIN_OPENER_POLICY], "same-origin");
+        assert_eq!(headers[CROSS_ORIGIN_RESOURCE_POLICY], "same-origin");
+        assert_eq!(headers[PERMISSIONS_POLICY], PERMISSIONS);
+        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+        // The portal speaks for its own host and not for its neighbours.
+        let hsts = headers[header::STRICT_TRANSPORT_SECURITY].to_str().expect("ascii");
+        assert!(!hsts.contains("includeSubDomains"), "{hsts}");
     }
 }

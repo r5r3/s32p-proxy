@@ -5,6 +5,8 @@
 // server. The backend answers a code — `invalid_recipient`, `too_many_keys` —
 // and the prose lives here, in both languages, checked by `pixi run check-i18n`.
 
+import { readCookie } from "./cookies";
+
 import de from "../i18n/de.json";
 import en from "../i18n/en.json";
 
@@ -36,14 +38,6 @@ function resolve(): Locale {
 
 function isLocale(value: string | null): value is Locale {
   return value !== null && (LOCALES as readonly string[]).includes(value);
-}
-
-function readCookie(name: string): string | null {
-  for (const part of document.cookie.split(";")) {
-    const [key, ...rest] = part.trim().split("=");
-    if (key === name) return decodeURIComponent(rest.join("="));
-  }
-  return null;
 }
 
 /**
@@ -92,7 +86,11 @@ function lookup(catalogue: unknown, key: string): unknown {
 }
 
 function interpolate(text: string, vars: Record<string, string | number>, locale: Locale): string {
-  const plural = /\{\s*(\w+)\s*,\s*plural\s*,\s*(.+?)\s*\}/g;
+  // The forms are `one {# second} other {# seconds}`, so the body of a plural
+  // contains braces of its own and cannot be matched lazily up to the first
+  // `}` — that stops inside the first form and leaves the ICU text on screen.
+  // One level of nesting is all this syntax has, and all this matches.
+  const plural = /\{\s*(\w+)\s*,\s*plural\s*,\s*((?:[^{}]|\{[^{}]*\})*?)\s*\}/g;
   const withPlurals = text.replace(plural, (whole, name: string, forms: string) => {
     const count = vars[name];
     if (typeof count !== "number") return whole;

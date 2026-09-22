@@ -61,6 +61,13 @@ pub struct Sessions {
 #[derive(Debug)]
 pub struct Full;
 
+/// Whether a read of a session restarts its idle timer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use {
+    Counts,
+    DoesNot,
+}
+
 impl Sessions {
     pub fn new(idle: Duration, absolute: Duration) -> Self {
         Self { entries: Mutex::new(HashMap::new()), idle, absolute }
@@ -105,6 +112,19 @@ impl Sessions {
     /// The session `id` names, if it is live — and it is now that much less
     /// idle.
     pub fn touch(&self, id: &str) -> Option<Session> {
+        self.get(id, Use::Counts)
+    }
+
+    /// The session `id` names, without counting as use.
+    ///
+    /// For a request that still has to prove it may act: a logout whose CSRF
+    /// check is about to fail must not have refreshed the session it failed to
+    /// end.
+    pub fn peek(&self, id: &str) -> Option<Session> {
+        self.get(id, Use::DoesNot)
+    }
+
+    fn get(&self, id: &str, counts: Use) -> Option<Session> {
         let now = Instant::now();
         let mut entries = self.entries.lock().expect("the session store is never poisoned");
         let entry = entries.get_mut(id)?;
@@ -112,7 +132,9 @@ impl Sessions {
             entries.remove(id);
             return None;
         }
-        entry.seen = now;
+        if counts == Use::Counts {
+            entry.seen = now;
+        }
         Some(entry.session.clone())
     }
 
@@ -235,6 +257,22 @@ mod tests {
         assert_eq!(sessions.sweep(), 1);
         assert!(sessions.touch(&old).is_none());
         assert!(sessions.touch(&fresh).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn looking_at_a_session_does_not_keep_it_alive() {
+        let sessions = Sessions::new(Duration::from_secs(60), Duration::from_secs(3600));
+        let id = sessions.begin(None, "robert".into(), token()).expect("room").id;
+
+        // Looked at five times over fifty seconds, which `touch` would have
+        // turned into fifty more…
+        for _ in 0..5 {
+            tokio::time::advance(Duration::from_secs(10)).await;
+            assert!(sessions.peek(&id).is_some(), "still inside the idle timeout");
+        }
+        // …and sixty seconds after it began, it is over.
+        tokio::time::advance(Duration::from_secs(11)).await;
+        assert!(sessions.peek(&id).is_none(), "peeking is not use");
     }
 
     #[tokio::test]

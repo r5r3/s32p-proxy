@@ -38,5 +38,9 @@ export async function endSession(): Promise<void> {
     });
   } finally {
     session.user = null;
+    // And then ask, rather than assert. It costs one request and it is how the
+    // page stops guessing: if the logout did not happen, the login form is not
+    // what this browser should be looking at.
+    await refresh();
   }
 }

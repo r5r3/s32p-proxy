@@ -12,6 +12,9 @@
 //   3. Every error code the API can answer has a string in both. The list
 //      comes from `ErrorCode::ALL` by way of the `error-codes` example, so a
 //      new code fails here rather than showing a user its wire form.
+//   4. Every plural is one the SPA's renderer can read. A form it cannot parse
+//      is not a missing word — it puts `{seconds, plural, one {…` on the
+//      screen, which is the kind of thing that ships.
 //
 // Untranslated on purpose (§6.3): access key IDs, bucket names, the S3 and
 // `rclone` snippets, the bucket-name rule. Those are literals, and a catalogue
@@ -37,6 +40,40 @@ function flatten(value, prefix = "") {
       for (const [deep, leaf] of flatten(inner, path)) out.set(deep, leaf);
     } else {
       out.set(path, inner);
+    }
+  }
+  return out;
+}
+
+/** The plural constructs in a string, matched exactly as `i18n.svelte.ts`
+ *  matches them — one level of nesting, which is all this ICU subset has. */
+const PLURAL = /\{\s*(\w+)\s*,\s*plural\s*,\s*((?:[^{}]|\{[^{}]*\})*?)\s*\}/g;
+/** One form inside such a construct: `one {# second}`. */
+const FORM = /(?:^|\s)([A-Za-z]+)\s*\{([^}]*)\}/g;
+/** What `Intl.PluralRules` can select. The renderer falls back to `other`. */
+const CATEGORIES = new Set(["zero", "one", "two", "few", "many", "other"]);
+
+/** Whether the SPA could render this string's plurals, and not only find them. */
+function pluralProblems(where, key, text) {
+  const out = [];
+  if (typeof text !== "string") return out;
+  const parsed = [...text.matchAll(PLURAL)];
+  const written = (text.match(/,\s*plural\s*,/g) ?? []).length;
+  if (parsed.length !== written) {
+    // The renderer leaves what it cannot parse in place, so this reaches a
+    // user as ICU source rather than as a sentence.
+    out.push(`${where}: ${key} has a plural the renderer cannot parse`);
+    return out;
+  }
+  for (const [, name, forms] of parsed) {
+    const categories = [...forms.matchAll(FORM)].map(([, category]) => category);
+    if (!categories.includes("other")) {
+      out.push(`${where}: ${key} has {${name}, plural, …} with no "other" form to fall back to`);
+    }
+    for (const category of categories) {
+      if (!CATEGORIES.has(category)) {
+        out.push(`${where}: ${key} has a plural form "${category}", which is not a plural category`);
+      }
     }
   }
   return out;
@@ -93,6 +130,8 @@ function main() {
         problems.push(`${shortPath(catalogue(locale))}: ${key} is missing`);
       } else if (typeof text !== "string" || text.trim() === "") {
         problems.push(`${shortPath(catalogue(locale))}: ${key} is empty`);
+      } else {
+        problems.push(...pluralProblems(shortPath(catalogue(locale)), key, text));
       }
     }
     if (LOCALES.every((locale) => typeof loaded.get(locale).get(key) === "string")) {
