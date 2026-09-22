@@ -4,7 +4,7 @@
 // share — these are the same fields `s32p keys` prints, so the portal and a
 // login node can never disagree about a key.
 
-import { type Answer, getJson, postJson } from "./api";
+import { type Answer, deleteJson, getJson, postJson, putJson } from "./api";
 
 export type KeyView = {
   access_key: string;
@@ -39,4 +39,25 @@ export function createKey(suffix: string | null, password: string): Promise<Answ
 
 export function rotateKey(accessKey: string, password: string): Promise<Answer<IssuedKey>> {
   return postJson<IssuedKey>(`/api/keys/${encodeURIComponent(accessKey)}/rotate`, { password });
+}
+
+export function deleteKey(accessKey: string, password: string): Promise<Answer<null>> {
+  return deleteJson<null>(`/api/keys/${encodeURIComponent(accessKey)}`, { password });
+}
+
+/**
+ * Confine a key to `bucketIds`, or give it everything back with `null`.
+ *
+ * No password: narrowing a key somebody already holds gains them nothing
+ * (design §3.6). The field must be sent either way — a body that forgot it
+ * must not unscope a key, which is why this takes `null` rather than
+ * `undefined`.
+ */
+export function setScope(
+  accessKey: string,
+  bucketIds: string[] | null,
+): Promise<Answer<KeyView>> {
+  return putJson<KeyView>(`/api/keys/${encodeURIComponent(accessKey)}/scope`, {
+    bucket_ids: bucketIds,
+  });
 }

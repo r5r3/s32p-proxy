@@ -15,9 +15,6 @@
     "rejected": "Wrong user name or password.",
     "hint": "Use the account you log in to the cluster with."
   },
-  "home": {
-    "signOut": "Sign out"
-  },
   "notEntitled": {
     "heading": "Not available for your account",
     "signedInAs": "You signed in successfully as {username}.",
@@ -103,5 +100,46 @@
     "goneHeading": "That secret is gone",
     "goneBody": "A secret exists in one answer, the one that issued it, and this page no longer holds it — reloading cannot bring it back. Rotate the key for a new secret, or create another key.",
     "back": "Back to your keys"
+  },
+  "nav": {
+    "keys": "Your keys",
+    "signOut": "Sign out"
+  },
+  "profile": {
+    "heading": "Your access keys",
+    "loading": "Looking…",
+    "count": "{held} of at most {max} keys.",
+    "full": "You hold as many keys as you may. Delete one to make room for another.",
+    "created": "Created",
+    "rotated": "New secret",
+    "lastUsed": "Last used",
+    "lastUsedHint": "Last use is written at most once an hour, so it can be up to an hour behind.",
+    "reaches": "Reaches",
+    "allBuckets": "All your buckets",
+    "noBuckets": "No buckets",
+    "status": {
+      "active": "Active",
+      "disabled": "Disabled"
+    },
+    "disabledNote": "S3 refuses this key. An operator disabled it, or the sweep that runs while an account is being closed did; ask yours.",
+    "create": "Create another key",
+    "createHeading": "Create another access key",
+    "createExplain": "A second key lets you move clients over one at a time. Giving an existing key a new secret instead changes it for every client at once.",
+    "suffix": "Name ending (optional)",
+    "suffixHint": "The key will be called {example}.",
+    "rotate": "New secret",
+    "rotateHeading": "A new secret for {key}?",
+    "rotateWarning": "Every client using this key must be updated. The old secret stops working within 30 seconds.",
+    "scope": "Change what it reaches",
+    "scopeHeading": "What {key} reaches",
+    "scopeExplain": "A key that reaches all your buckets also reaches ones shared with you later, without you doing anything. Narrow a key you hand to a pipeline or to a colleague's machine.",
+    "scopeAll": "All my buckets",
+    "scopeChosen": "Only the buckets I choose",
+    "noBucketsToScope": "You have no buckets yet, so there is nothing to narrow this key to.",
+    "delete": "Delete",
+    "deleteHeading": "Delete {key}?",
+    "deleteWarning": "Any client using this key stops working within 30 seconds. This cannot be undone — a replacement key gets a new secret.",
+    "save": "Save",
+    "cancel": "Cancel"
   }
 }

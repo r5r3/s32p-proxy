@@ -4,24 +4,32 @@
      explains itself in one line, so the second prompt after a fresh login does
      not read as a bug. -->
 <script lang="ts">
+  import type { Snippet } from "svelte";
+
   import { t } from "./i18n.svelte";
 
   let {
     heading,
+    warning = null,
     busy = false,
     problem = null,
+    children,
     onconfirm,
     oncancel,
   }: {
     heading: string;
+    /** What this act costs, said before the button does anything (§3.6). */
+    warning?: string | null;
     busy?: boolean;
     problem?: string | null;
+    /** Anything the act needs besides the password — a name for a new key. */
+    children?: Snippet;
     onconfirm: (password: string) => void;
     oncancel: () => void;
   } = $props();
 
   let password = $state("");
-  let dialog: HTMLDialogElement | undefined = $state();
+  let dialog = $state<HTMLDialogElement | undefined>();
 
   // `showModal` rather than an `open` attribute: the focus trap, the escape
   // key and the inert background are the browser's to get right, not ours.
@@ -43,7 +51,12 @@
 <dialog bind:this={dialog} oncancel={oncancel} aria-labelledby="password-prompt-heading">
   <form onsubmit={submit}>
     <h2 id="password-prompt-heading">{heading}</h2>
+    {#if warning !== null}
+      <p class="warning">{warning}</p>
+    {/if}
     <p class="why">{t("keys.prompt.explain")}</p>
+
+    {#if children}{@render children()}{/if}
 
     <label for="prompt-password">{t("keys.prompt.password")}</label>
     <!-- svelte-ignore a11y_autofocus -- a modal asking one thing focuses it -->
@@ -111,6 +124,13 @@
     font: inherit;
     padding: var(--space-2) var(--space-3);
     width: 100%;
+  }
+
+  .warning {
+    background: var(--color-danger-quiet);
+    border-radius: var(--radius-sm);
+    color: var(--color-danger);
+    padding: var(--space-2) var(--space-3);
   }
 
   .problem {

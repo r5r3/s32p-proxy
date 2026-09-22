@@ -15,9 +15,6 @@
     "rejected": "Benutzername oder Passwort ist falsch.",
     "hint": "Verwenden Sie das Konto, mit dem Sie sich am Cluster anmelden."
   },
-  "home": {
-    "signOut": "Abmelden"
-  },
   "notEntitled": {
     "heading": "Für Ihr Konto nicht verfügbar",
     "signedInAs": "Sie haben sich erfolgreich als {username} angemeldet.",
@@ -103,5 +100,46 @@
     "goneHeading": "Dieses Geheimnis ist fort",
     "goneBody": "Ein Geheimnis existiert in genau einer Antwort — in der, die es ausgegeben hat — und diese Seite hält es nicht mehr. Neu laden bringt es nicht zurück. Erneuern Sie den Schlüssel für ein neues Geheimnis, oder erstellen Sie einen weiteren.",
     "back": "Zurück zu Ihren Schlüsseln"
+  },
+  "nav": {
+    "keys": "Ihre Schlüssel",
+    "signOut": "Abmelden"
+  },
+  "profile": {
+    "heading": "Ihre Zugangsschlüssel",
+    "loading": "Einen Moment …",
+    "count": "{held} von höchstens {max} Schlüsseln.",
+    "full": "Sie haben so viele Schlüssel, wie Sie haben dürfen. Löschen Sie einen, um Platz für einen weiteren zu schaffen.",
+    "created": "Erstellt",
+    "rotated": "Neues Geheimnis",
+    "lastUsed": "Zuletzt benutzt",
+    "lastUsedHint": "Die letzte Benutzung wird höchstens einmal pro Stunde festgehalten und kann daher bis zu einer Stunde zurückliegen.",
+    "reaches": "Erreicht",
+    "allBuckets": "Alle Ihre Buckets",
+    "noBuckets": "Keine Buckets",
+    "status": {
+      "active": "Aktiv",
+      "disabled": "Deaktiviert"
+    },
+    "disabledNote": "S3 weist diesen Schlüssel ab. Ein Betreiber hat ihn deaktiviert, oder der Lauf, der bei der Schließung eines Kontos stattfindet; fragen Sie Ihren Betreiber.",
+    "create": "Weiteren Schlüssel erstellen",
+    "createHeading": "Weiteren Zugangsschlüssel erstellen",
+    "createExplain": "Mit einem zweiten Schlüssel können Sie Ihre Clients nacheinander umstellen. Einem vorhandenen Schlüssel ein neues Geheimnis zu geben ändert ihn dagegen für alle Clients auf einmal.",
+    "suffix": "Namenszusatz (optional)",
+    "suffixHint": "Der Schlüssel wird {example} heißen.",
+    "rotate": "Neues Geheimnis",
+    "rotateHeading": "Ein neues Geheimnis für {key}?",
+    "rotateWarning": "Jeder Client, der diesen Schlüssel verwendet, muss aktualisiert werden. Das alte Geheimnis wird innerhalb von 30 Sekunden ungültig.",
+    "scope": "Reichweite ändern",
+    "scopeHeading": "Was {key} erreicht",
+    "scopeExplain": "Ein Schlüssel, der alle Ihre Buckets erreicht, erreicht auch später mit Ihnen geteilte — ohne Ihr Zutun. Schränken Sie einen Schlüssel ein, den Sie einer Pipeline oder dem Rechner einer Kollegin geben.",
+    "scopeAll": "Alle meine Buckets",
+    "scopeChosen": "Nur die Buckets, die ich auswähle",
+    "noBucketsToScope": "Sie haben noch keine Buckets, daher gibt es nichts, worauf dieser Schlüssel eingeschränkt werden könnte.",
+    "delete": "Löschen",
+    "deleteHeading": "{key} löschen?",
+    "deleteWarning": "Jeder Client, der diesen Schlüssel verwendet, funktioniert innerhalb von 30 Sekunden nicht mehr. Das lässt sich nicht rückgängig machen — ein Ersatzschlüssel bekommt ein neues Geheimnis.",
+    "save": "Speichern",
+    "cancel": "Abbrechen"
   }
 }

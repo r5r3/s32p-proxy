@@ -72,6 +72,9 @@
 
   /* Long German compounds need the room; prose stops being readable past it. */
   --measure: 62ch;
+  /* For a page that is a list rather than a paragraph, where the limit is the
+   * screen and not the eye. */
+  --measure-wide: 56rem;
 }
 
 @media (prefers-color-scheme: dark) {

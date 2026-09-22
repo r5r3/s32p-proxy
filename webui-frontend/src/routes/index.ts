@@ -8,10 +8,12 @@ import type { Route } from "../lib/router.svelte";
 
 import Home from "./Home.svelte";
 import NotEntitled from "./NotEntitled.svelte";
+import Profile from "./Profile.svelte";
 import Secret from "./Secret.svelte";
 
 export const routes: Route[] = [
   { path: "/", component: Home },
+  { path: "/profile", component: Profile },
   { path: "/not-entitled", component: NotEntitled },
   // The address carries the access key ID, never the secret (§7.4).
   { path: "/keys/:key/secret", component: Secret },

@@ -474,3 +474,68 @@ def test_a_browser_that_is_not_signed_in_reaches_no_key(portal):
         answer = getattr(anonymous, method)(url(portal, path), json={"password": "x"})
         assert answer.status_code == 401, f"{method} {path}: {answer.text}"
         assert answer.json()["error"] == "invalid_credentials"
+
+
+@pytest.mark.requires_openbao
+def test_the_portal_lists_the_buckets_a_scope_is_chosen_from(portal):
+    """`/api/buckets` arrives in phase 2 for one reason: a key is confined to
+    bucket *ids*, and nobody chooses from a list of ids (§3.6)."""
+    session = _signed_in(portal)
+
+    listed = session.get(url(portal, "/api/buckets"))
+    assert listed.status_code == 200, listed.text
+    assert listed.headers["cache-control"] == "no-store"
+    body = listed.json()
+    assert isinstance(body["buckets"], list) and isinstance(body["conflicts"], list)
+    # The dev stack seeds something on every page, so there is a name to show.
+    assert any(bucket["name"] for bucket in body["buckets"]), body
+
+    anonymous = browser(portal)
+    refused = anonymous.get(url(portal, "/api/buckets"))
+    assert refused.status_code == 401 and refused.json()["error"] == "invalid_credentials"
+
+
+@pytest.mark.requires_openbao
+def test_a_key_is_confined_to_a_bucket_and_given_everything_back(portal):
+    """Scope carries no password — narrowing a key you already hold gains you
+    nothing — but it is still a portal-token route, because `null` widens."""
+    session = _signed_in(portal)
+    name = f"{portal.me.pw_name}-scoped"
+    created = session.post(
+        url(portal, "/api/keys"),
+        json={"suffix": "scoped", "password": portal.password},
+        headers=csrf_of(session),
+    )
+    assert created.status_code == 201, created.text
+
+    try:
+        first = session.get(url(portal, "/api/buckets")).json()["buckets"][0]["bucket_id"]
+
+        narrowed = session.put(
+            url(portal, f"/api/keys/{name}/scope"),
+            json={"bucket_ids": [first]},
+            headers=csrf_of(session),
+        )
+        assert narrowed.status_code == 200, narrowed.text
+        assert narrowed.json()["scope"] == [first]
+
+        # A body that forgot the field must not unscope the key.
+        forgot = session.put(
+            url(portal, f"/api/keys/{name}/scope"), json={}, headers=csrf_of(session)
+        )
+        assert forgot.status_code == 400, forgot.text
+        listed = session.get(url(portal, "/api/keys")).json()["keys"]
+        assert [k for k in listed if k["access_key"] == name][0]["scope"] == [first]
+
+        widened = session.put(
+            url(portal, f"/api/keys/{name}/scope"),
+            json={"bucket_ids": None},
+            headers=csrf_of(session),
+        )
+        assert widened.status_code == 200 and "scope" not in widened.json()
+    finally:
+        session.delete(
+            url(portal, f"/api/keys/{name}"),
+            json={"password": portal.password},
+            headers=csrf_of(session),
+        )

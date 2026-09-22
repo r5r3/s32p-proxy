@@ -9,6 +9,7 @@
 //! bucket metadata of people who are signed in, and on nothing else (§2).
 
 mod api;
+mod buckets;
 mod config;
 mod keys;
 mod ratelimit;
