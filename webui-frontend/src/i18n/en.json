@@ -216,7 +216,9 @@
       "noRootHere": "registering is not allowed here",
       "notYours": "not yours",
       "alreadyRegistered": "already registered"
-    }
+    },
+    "looking": "Looking…",
+    "lookOnly": "you may look here, not register"
   },
   "register": {
     "heading": "Register {directory} as a bucket",

@@ -8,6 +8,7 @@
 import { CSRF_HEADER, csrfToken } from "./csrf";
 import { forget } from "./issued.svelte";
 import { forgetAll } from "./store.svelte";
+import { forgetTree } from "./tree.svelte";
 
 export type Session = { username: string } | null;
 
@@ -50,6 +51,7 @@ export async function endSession(): Promise<void> {
     // signing in on the same tab must not see the first one's, even for the
     // frame before their own arrives.
     forgetAll();
+    forgetTree();
     // And then ask, rather than assert. It costs one request and it is how the
     // page stops guessing: if the logout did not happen, the login form is not
     // what this browser should be looking at.

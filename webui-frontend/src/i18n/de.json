@@ -216,7 +216,9 @@
       "noRootHere": "hier ist Registrieren nicht erlaubt",
       "notYours": "gehört Ihnen nicht",
       "alreadyRegistered": "bereits registriert"
-    }
+    },
+    "looking": "Einen Moment …",
+    "lookOnly": "hier dürfen Sie schauen, nicht registrieren"
   },
   "register": {
     "heading": "{directory} als Bucket registrieren",

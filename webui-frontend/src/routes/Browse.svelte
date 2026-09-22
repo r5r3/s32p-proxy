@@ -1,41 +1,44 @@
-<!-- Browse and register (design §7.1).
+<!-- Browse and register (design §7.1), as a tree.
+
+     **The roots are on the screen from the start.** `GET /v1/browse` answers
+     them whatever else was asked, so showing them costs nothing — and a page
+     that opens on "pick one of these" is a page that has already told somebody
+     where they may look.
 
      Two behaviours the companion document constrains, and both are here:
 
      - **No search box.** A recursive walk to find a directory is a Lustre
-       incident. *Jump to path* instead — one `stat`, and it is also what
-       somebody who already knows their path reaches for first.
-     - **A directory too large to list is not an error toast.** The refusal is
-       said in place, with the jump-to-path box still on the screen, because
-       typing the path of the subdirectory they wanted is the way out.
+       incident. *Jump to path* instead — one `stat`, resolved by the service,
+       and the tree opens down to where it landed.
+     - **A directory too large to list is not an error toast.** The refusal
+       appears at that node, the rest of the tree stays good, and the
+       jump-to-path box is on the screen to type the subdirectory that was
+       actually wanted.
 
-     Each row says whether it can be registered and, when it cannot, why —
-     inline, so that "why is this greyed out" is not a ticket. -->
+     One call per expansion, never one per row (§7.0). -->
 <script lang="ts">
   import Card from "../lib/Card.svelte";
   import PasswordPrompt from "../lib/PasswordPrompt.svelte";
-  import {
-    type BrowseEntry,
-    type BrowseListing,
-    type BrowseQuery,
-    type BrowseRoot,
-    browse,
-    register,
-  } from "../lib/browse";
+  import TreeNode from "../lib/TreeNode.svelte";
+  import { register } from "../lib/browse";
   import { nameProblem, suggest } from "../lib/bucketName";
-  import { day } from "../lib/format";
   import { t } from "../lib/i18n.svelte";
-  import { registerable } from "../lib/registerable";
   import { session } from "../lib/session.svelte";
   import { s3Site } from "../lib/site.svelte";
   import { load, store } from "../lib/store.svelte";
+  import {
+    closeNode,
+    isOpen,
+    loadRoots,
+    openNode,
+    refreshTree,
+    reveal,
+    tree,
+  } from "../lib/tree.svelte";
 
-  let roots = $state<BrowseRoot[]>([]);
-  let listing = $state<BrowseListing | null>(null);
-  let entries = $state<BrowseEntry[]>([]);
-  let looking = $state(true);
-  let trouble = $state<string | null>(null);
   let jump = $state("");
+  let jumping = $state(false);
+  let jumpProblem = $state<string | null>(null);
 
   let asking = $state<{ path: string; from: string } | null>(null);
   let name = $state("");
@@ -47,8 +50,8 @@
   const s3 = $derived(s3Site());
   /** Every path this person's own buckets already serve, for "already
    *  registered". A hint: a path stored under a different spelling — a root
-   *  reached through a symbolic link — will not match, and `admind` refuses
-   *  the duplicate anyway. */
+   *  reached through a symbolic link is the ordinary case — will not match,
+   *  and `admind` refuses the duplicate anyway. */
   const registered = $derived(
     new Set(
       (store.buckets?.buckets ?? [])
@@ -60,42 +63,16 @@
   $effect(() => {
     if (session.user === null) return;
     void load();
-    void look({});
+    if (!tree.known) void loadRoots();
   });
 
-  async function look(query: BrowseQuery, append = false): Promise<void> {
-    looking = true;
-    const answer = await browse(query);
-    looking = false;
-    if (!answer.ok) {
-      trouble = answer.failure.message;
-      return;
-    }
-    trouble = null;
-    roots = answer.value.roots;
-    const found = answer.value.listing ?? null;
-    listing = found;
-    entries = append ? [...entries, ...(found?.entries ?? [])] : (found?.entries ?? []);
-  }
-
-  function into(entry: BrowseEntry): void {
-    if (listing === null) return;
-    const path = listing.path === "" ? entry.name : `${listing.path}/${entry.name}`;
-    void look({ root: listing.root, path });
-  }
-
-  /** The breadcrumb: the root, then each segment of the path within it. */
-  const crumbs = $derived(
-    listing === null
-      ? []
-      : listing.path
-          .split("/")
-          .filter((segment) => segment !== "")
-          .map((segment, at, all) => ({ segment, path: all.slice(0, at + 1).join("/") })),
-  );
-
-  function open(entry: BrowseEntry): void {
-    if (entry.meta?.is_dir === true) into(entry);
+  async function goTo(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    const where = jump.trim();
+    if (where === "") return;
+    jumping = true;
+    jumpProblem = await reveal(where);
+    jumping = false;
   }
 
   function ask(path: string, from: string): void {
@@ -129,7 +106,12 @@
 </script>
 
 <Card wide>
-  <h1>{t("browse.heading")}</h1>
+  <div class="head">
+    <h1>{t("browse.heading")}</h1>
+    <button type="button" onclick={() => void refreshTree()} disabled={tree.loadingRoots}>
+      {tree.loadingRoots ? t("buckets.refreshing") : t("buckets.refresh")}
+    </button>
+  </div>
 
   {#if made !== null}
     <p class="made" role="status">
@@ -140,116 +122,51 @@
     </p>
   {/if}
 
-  <!-- Always on the screen, refusal or not: it is the way out of a directory
-       too large to list, and the first thing somebody who knows their path
-       will use. -->
-  <form
-    class="jump"
-    onsubmit={(event) => {
-      event.preventDefault();
-      if (jump.trim() !== "") void look({ path: jump.trim() });
-    }}
-  >
+  <form class="jump" onsubmit={goTo}>
     <label for="jump">{t("browse.jump")}</label>
     <div class="row">
       <input id="jump" bind:value={jump} placeholder="/scratch/users/you" spellcheck="false" />
-      <button type="submit" disabled={looking}>{t("browse.go")}</button>
+      <button type="submit" disabled={jumping}>{t("browse.go")}</button>
     </div>
+    {#if jumpProblem !== null}
+      <p class="problem" role="alert">{jumpProblem}</p>
+    {/if}
   </form>
 
-  {#if trouble !== null}
-    <p class="problem" role="alert">{trouble}</p>
-  {/if}
-
-  {#if roots.length === 0 && !looking}
+  {#if tree.trouble !== null}
+    <p class="problem" role="alert">{tree.trouble}</p>
+  {:else if tree.known && tree.roots.length === 0}
     <p class="muted">{t("browse.noRoots")}</p>
   {/if}
 
-  <nav class="where">
-    {#each roots as root (root.name)}
-      <button
-        type="button"
-        class="crumb"
-        class:here={listing?.root === root.name && listing?.path === ""}
-        onclick={() => void look({ root: root.name })}
-      >
-        {root.name}
-      </button>
-    {/each}
-  </nav>
-
-  {#if listing !== null}
-    {@const here = listing}
-    <p class="path">
-      <code>{here.data_path}</code>
-    </p>
-
-    {#if crumbs.length > 0}
-      <nav class="where">
-        <button type="button" class="crumb" onclick={() => void look({ root: here.root })}>
-          {here.root}
-        </button>
-        {#each crumbs as crumb (crumb.path)}
+  <ul class="roots">
+    {#each tree.roots as root (root.name)}
+      {@const open = isOpen(root.name, "")}
+      <li>
+        <div class="row">
           <button
             type="button"
-            class="crumb"
-            onclick={() => void look({ root: here.root, path: crumb.path })}
+            class="twist"
+            aria-expanded={open}
+            onclick={() => (open ? closeNode(root.name, "") : void openNode(root.name, ""))}
           >
-            {crumb.segment}
+            <span aria-hidden="true">{open ? "▾" : "▸"}</span>
+            {root.name}
           </button>
-        {/each}
-      </nav>
-    {/if}
+          <code class="path">{root.path}</code>
+          {#if root.grant === "browse"}
+            <!-- Said once, on the root, rather than on every directory under
+                 it: this is where the answer comes from. -->
+            <span class="why">{t("browse.lookOnly")}</span>
+          {/if}
+        </div>
 
-    <ul class="entries">
-      {#each entries as entry (entry.name)}
-        {@const verdict = registerable(entry, here, username, registered)}
-        <li>
-          <div class="entry">
-            {#if entry.meta?.is_dir === true}
-              <button type="button" class="link" onclick={() => open(entry)}>{entry.name}/</button>
-            {:else}
-              <span class="plain">{entry.name}</span>
-            {/if}
-
-            {#if entry.meta !== undefined}
-              <span class="muted">
-                {entry.meta.owner ?? t("browse.uid", { uid: entry.meta.uid })}
-                · {day(entry.meta.mtime)}
-              </span>
-            {:else}
-              <span class="muted">{t("browse.unreadable")}</span>
-            {/if}
-
-            {#if verdict.can}
-              <button type="button" class="action" onclick={() => ask(verdict.path, entry.name)}>
-                {t("browse.register")}
-              </button>
-            {:else if verdict.why !== "notADirectory"}
-              <!-- The reason, in place. The alternative is a greyed-out button
-                   and a ticket asking why. -->
-              <span class="why">{t(`browse.why.${verdict.why}`)}</span>
-            {/if}
-          </div>
-        </li>
-      {/each}
-    </ul>
-
-    {#if entries.length === 0 && !looking}
-      <p class="muted">{t("browse.empty")}</p>
-    {/if}
-
-    {#if here.next !== undefined}
-      {@const after = here.next}
-      <button
-        type="button"
-        onclick={() => void look({ root: here.root, path: here.path, after }, true)}
-        disabled={looking}
-      >
-        {t("browse.more")}
-      </button>
-    {/if}
-  {/if}
+        {#if open}
+          <TreeNode {root} path="" {username} {registered} onregister={ask} />
+        {/if}
+      </li>
+    {/each}
+  </ul>
 </Card>
 
 {#if asking !== null}
@@ -273,7 +190,8 @@
 {/if}
 
 <style>
-  .muted {
+  .muted,
+  .why {
     color: var(--color-text-muted);
     font-size: var(--text-sm);
   }
@@ -282,6 +200,7 @@
     background: var(--color-danger-quiet);
     border-radius: var(--radius-sm);
     color: var(--color-danger);
+    margin: var(--space-2) 0 0;
     padding: var(--space-2) var(--space-3);
   }
 
@@ -292,8 +211,26 @@
     padding: var(--space-3);
   }
 
+  .head {
+    align-items: baseline;
+    display: flex;
+    gap: var(--space-4);
+    justify-content: space-between;
+  }
+
+  .head button {
+    background: none;
+    border: 1px solid var(--color-border-strong);
+    border-radius: var(--radius-sm);
+    color: var(--color-text);
+    cursor: pointer;
+    font: inherit;
+    font-size: var(--text-sm);
+    padding: var(--space-1) var(--space-3);
+  }
+
   .jump {
-    margin-bottom: var(--space-4);
+    margin-bottom: var(--space-5);
   }
 
   .jump label {
@@ -304,8 +241,10 @@
   }
 
   .row {
+    align-items: baseline;
     display: flex;
-    gap: var(--space-2);
+    flex-wrap: wrap;
+    gap: var(--space-3);
   }
 
   input {
@@ -318,92 +257,46 @@
     width: 100%;
   }
 
-  .where {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-2);
-    margin-bottom: var(--space-3);
-  }
-
-  .path {
-    color: var(--color-text-muted);
-    font-size: var(--text-sm);
-    margin: 0 0 var(--space-2);
-    overflow-wrap: anywhere;
-  }
-
-  .entries {
+  .roots {
     list-style: none;
     margin: 0;
     padding: 0;
   }
 
-  li {
+  .roots > li {
     border-top: 1px solid var(--color-border);
-    padding: var(--space-2) 0;
+    padding: var(--space-3) 0;
   }
 
-  .entry {
-    align-items: baseline;
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-3);
+  .twist {
+    background: none;
+    border: none;
+    color: var(--color-accent);
+    cursor: pointer;
+    font: inherit;
+    font-weight: 600;
+    padding: 0;
+    text-align: left;
   }
 
-  .plain {
-    color: var(--color-text-muted);
+  .twist:hover {
+    text-decoration: underline;
   }
 
-  .why {
+  .path {
     color: var(--color-text-muted);
     font-size: var(--text-sm);
+    overflow-wrap: anywhere;
   }
 
-  button {
+  button[type="submit"] {
     background: none;
     border: 1px solid var(--color-border-strong);
     border-radius: var(--radius-sm);
     color: var(--color-text);
     cursor: pointer;
     font: inherit;
-    font-size: var(--text-sm);
-    padding: var(--space-1) var(--space-3);
-  }
-
-  button:hover:not(:disabled) {
-    background: var(--color-surface-sunken);
-  }
-
-  button:disabled {
-    cursor: progress;
-    opacity: 0.7;
-  }
-
-  .link,
-  .crumb {
-    border: none;
-    color: var(--color-accent);
-    font-size: var(--text-base);
-    padding: 0;
-    text-decoration: underline;
-  }
-
-  .crumb {
-    border: 1px solid var(--color-border);
-    border-radius: var(--radius-sm);
-    font-size: var(--text-sm);
-    padding: var(--space-1) var(--space-3);
-    text-decoration: none;
-  }
-
-  .here {
-    background: var(--color-accent-quiet);
-  }
-
-  .action {
-    border-color: var(--color-accent);
-    color: var(--color-accent);
-    margin-left: auto;
+    padding: var(--space-2) var(--space-4);
   }
 
   label {
