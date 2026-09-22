@@ -1,0 +1,46 @@
+[package]
+name = "s32p-webui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "The self-service portal: serves the SPA, relays logins to s32p-admind, and holds the session"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+# The log timestamp's local offset, as every other service here formats it.
+time = { workspace = true }
+
+axum = { workspace = true }
+http = { workspace = true }
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true }
+ipnet = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio-rustls = { workspace = true }
+tower = { workspace = true }
+
+# Session identifiers and CSRF tokens, from the OS generator.
+rand = { workspace = true }
+
+# The built frontend, compiled into the binary. `debug-embed` so that a debug
+# build serves what a release build serves: the alternative reads `dist/` from
+# the path it was built at, which is a difference that only ever shows up in
+# the deployment nobody tested.
+rust-embed = { version = "8", features = ["debug-embed"] }
+
+# The admin API contract and its client: this is the process that talks to
+# `admind` on the browser's behalf.
+s32p-api = { path = "../s32p-api", features = ["client"] }
+s32p-support = { path = "../s32p-support" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

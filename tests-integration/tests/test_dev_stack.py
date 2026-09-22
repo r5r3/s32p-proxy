@@ -57,6 +57,19 @@ def test_the_login_level_runs_admind_and_nothing_else(tmp_path):
         assert summary["openbao"] is None
         assert "S32P_ADMIN_URL=" in stack.webui_env.read_text()
 
+        # …and the portal is up beside it, which is the thing somebody opens.
+        assert summary["webui_url"] == stack.webui_proc.base_url
+        page = requests.get(summary["webui_url"], verify=str(stack.ca), timeout=30)
+        assert page.headers["content-type"].startswith("text/html")
+
+
+def test_the_services_can_be_run_without_the_portal(tmp_path):
+    """`--no-webui`, for a run that only wants what is behind it."""
+    with Stack(root=tmp_path / "stack", level="login", webui=False) as stack:
+        assert stack.webui_proc is None
+        assert json.loads(stack.summary_path.read_text())["webui_url"] is None
+        assert "web UI      " not in stack.describe()
+
 
 @pytest.mark.requires_openbao
 def test_the_directory_level_has_something_on_every_page(tmp_path):

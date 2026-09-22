@@ -32,23 +32,43 @@ a no-op rebuild is fast enough that the dependency is always on.
 ## Running the system, not the tests
 
 ```bash
-pixi run stack                      # OpenBao + proxy + admind, seeded, until Ctrl-C
-pixi run stack -- --level login     # admind alone; no `bao` needed, ~3 seconds
+pixi run stack                      # OpenBao + proxy + admind + portal, seeded, until Ctrl-C
+pixi run stack -- --level login     # admind + portal; no `bao` needed, ~3 seconds
+pixi run stack -- --no-webui        # only the services behind the portal
 pixi run stack -- --dir /tmp/mine   # where it lives (default /tmp/s32p-dev-$USER)
 ```
 
 `s32p_test/stack.py` composes the same pieces the fixtures do and keeps them
 up, so the system somebody develops the web UI against is the system the suite
-exercises. It prints the admind URL and CA, the login it made for you, the S3
-key and the web UI backend's service credential, and writes three files into
-its directory: `client.yaml` (for `s32p --config`), `webui.env`, and
-`stack.json`.
+exercises. It prints the portal's URL — the thing to open — the admind URL and
+CA, the login it made for you, the S3 key and the web UI backend's service
+credential, and writes three files into its directory: `client.yaml` (for
+`s32p --config`), `webui.env`, and `stack.json`.
 
-Three levels: `login` (admind alone — the login form and the pages behind it),
-`directory` (+ OpenBao, seeded with buckets, a share, a name conflict and a
-browse root), `full` (+ the proxy, its workers and the channel — S3 and
-browsing really work). `tests/test_dev_stack.py` starts the first two, so the
-harness cannot rot unnoticed.
+Three levels: `login` (admind and the portal — the login form and the pages
+behind it), `directory` (+ OpenBao, seeded with buckets, a share, a name
+conflict and a browse root), `full` (+ the proxy, its workers and the channel —
+S3 and browsing really work). `tests/test_dev_stack.py` starts the first two,
+and `tests/test_webui.py` signs in through the portal, so neither the harness
+nor the login path can rot unnoticed.
+
+Two things about the portal specifically. Its certificate comes from the CA the
+stack generates per run, so a browser warns the first time — the CA file is
+printed, for whoever would rather trust it than click through. And the SPA is
+embedded in the binary at build time: run `pixi run webui-build` (in the
+repository root) before `pixi run stack`, or every page answers with a note
+saying the frontend is not built. Working on the frontend itself is the one
+case for two terminals: leave the stack running and put `pixi run webui-dev` in
+front of it, which proxies `/api` and `/theme` to the portal the stack started.
+
+For a frontend dev server pointed at a running stack, take the portal's URL
+from `stack.json` (`webui_url`):
+
+```bash
+export S32P_WEBUI_DEV_BACKEND=$(jq -r .webui_url /tmp/s32p-dev-$USER/stack.json)
+export NODE_EXTRA_CA_CERTS=/tmp/s32p-dev-$USER/tls/ca.pem   # the stack's own CA
+pixi run webui-dev
+```
 
 **Who can log in.** By default the static provider, holding one user — you,
 with a password the stack makes up and prints. Put a site LDAP in

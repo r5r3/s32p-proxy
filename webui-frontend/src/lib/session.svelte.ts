@@ -5,6 +5,8 @@
 // opaque `HttpOnly` cookie. So this is not a token store — it is the answer to
 // "is there a session, and whose", which the backend gives at `/api/session`.
 
+import { CSRF_HEADER, csrfToken } from "./csrf";
+
 export type Session = { username: string } | null;
 
 export const session = $state<{ user: Session; known: boolean }>({ user: null, known: false });
@@ -29,7 +31,11 @@ export async function refresh(): Promise<void> {
 
 export async function endSession(): Promise<void> {
   try {
-    await fetch("/api/logout", { method: "POST", credentials: "same-origin" });
+    await fetch("/api/logout", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { [CSRF_HEADER]: csrfToken() },
+    });
   } finally {
     session.user = null;
   }

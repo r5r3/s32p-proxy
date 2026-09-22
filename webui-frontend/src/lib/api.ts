@@ -4,6 +4,7 @@
 // (design §6.1). It posts to `s32p-webui`, which holds the portal token in the
 // server-side session and signs on the page's behalf (§3.1, §4.1).
 
+import { CSRF_HEADER, csrfToken } from "./csrf";
 import { t } from "./i18n.svelte";
 
 /** What the backend answers with when something went wrong. */
@@ -25,7 +26,7 @@ export async function postJson<T>(path: string, body: unknown): Promise<Answer<T
   try {
     answer = await fetch(path, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", [CSRF_HEADER]: csrfToken() },
       body: JSON.stringify(body),
       // The session cookie, and nothing else: `SameSite=Strict` already, but
       // being explicit here is what keeps a future cross-origin dev setup from
@@ -43,12 +44,18 @@ async function failure(answer: Response): Promise<Failure> {
   const code = body !== null && typeof body.error === "string" ? body.error : null;
   const header = answer.headers.get("retry-after");
   const retryAfter = header !== null && /^\d+$/.test(header) ? Number(header) : null;
-  return {
-    code,
-    status: answer.status,
-    message: code === null ? t("problem.unexpected") : t(`error.${code}`, { seconds: retryAfter ?? 0 }),
-    retryAfter,
-  };
+  // `too_many_attempts` and `too_many_requests` name a number of seconds, and
+  // the service only sometimes knows it — a refusal relayed from `admind`
+  // arrives without its `Retry-After`. Without the number, a sentence that
+  // does not promise one.
+  const waiting = code === "too_many_attempts" || code === "too_many_requests";
+  const message =
+    code === null
+      ? t("problem.unexpected")
+      : waiting && retryAfter === null
+        ? t("problem.retryLater")
+        : t(`error.${code}`, { seconds: retryAfter ?? 0 });
+  return { code, status: answer.status, message, retryAfter };
 }
 
 async function json(answer: Response): Promise<unknown> {

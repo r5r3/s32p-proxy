@@ -336,6 +336,23 @@ impl Client {
         decode(status, &body)
     }
 
+    /// `POST /v1/auth/login`, signed with `agent`'s own credential.
+    ///
+    /// The web UI backend relays a login on somebody else's behalf, and signs
+    /// the relay with its service credential so the audit trail tells a portal
+    /// login from a `s32p login` without resorting to source addresses (web UI
+    /// design §4.1). The signature is descriptive only: it is the password
+    /// that authorises, and [`Self::login`] — unsigned — is just as valid.
+    pub async fn login_as(
+        &self,
+        login: &LoginRequest,
+        agent: &Credentials,
+    ) -> Result<LoginResponse, ClientError> {
+        let request = self.with_password(agent, Method::POST, paths::LOGIN, login)?;
+        let (status, body) = self.send(request).await?;
+        decode(status, &body)
+    }
+
     /// `POST /v1/auth/logout`: end the portal token that signs the request.
     pub async fn logout(&self, token: &Credentials) -> Result<(), ClientError> {
         let request = self.signed(token, Method::POST, paths::LOGOUT, Vec::new())?;

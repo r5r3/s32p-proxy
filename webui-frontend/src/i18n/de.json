@@ -14,7 +14,8 @@
   },
   "notEntitled": {
     "heading": "Für Ihr Konto nicht verfügbar",
-    "body": "Benutzername und Passwort sind richtig. Dieser Dienst steht Ihrem Konto nicht offen.",
+    "signedInAs": "Sie haben sich erfolgreich als {username} angemeldet.",
+    "body": "Der S3-Zugang ist für Ihr Konto nicht freigeschaltet.",
     "hint": "Fragen Sie beim Betrieb Ihres Speichers nach, was für die Nutzung nötig ist.",
     "back": "Zurück zur Anmeldung"
   },
@@ -30,7 +31,8 @@
   },
   "problem": {
     "network": "Das Portal war nicht erreichbar. Prüfen Sie Ihre Verbindung und versuchen Sie es erneut.",
-    "unexpected": "Etwas ist schiefgegangen. Bitte versuchen Sie es erneut."
+    "unexpected": "Etwas ist schiefgegangen. Bitte versuchen Sie es erneut.",
+    "retryLater": "Zu viele Versuche. Bitte warten Sie einen Moment und versuchen Sie es erneut."
   },
   "error": {
     "invalid_credentials": "Ihre Sitzung ist nicht mehr gültig. Bitte melden Sie sich erneut an.",

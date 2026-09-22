@@ -9,6 +9,7 @@ members = [
   "crates/s32p-directory",
   "crates/s32p-proxy",
   "crates/s32p-support",
+  "crates/s32p-webui",
   "crates/s32p-admin",
   "crates/s32p-ctl",
   "crates/s32p-gateway",

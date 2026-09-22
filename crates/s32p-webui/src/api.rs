@@ -1,0 +1,441 @@
+//! The three routes the browser calls: sign in, sign out, and who am I.
+//!
+//! Everything else the SPA will do (phases 2–5) goes through the same shape —
+//! the session names a portal token, and that token signs a call to `admind`.
+//! Nothing here composes a sentence: an answer carries a code and the SPA owns
+//! the prose (design §6.3).
+
+use std::{net::IpAddr, sync::Arc, time::Duration};
+
+use axum::{
+    Json, Router,
+    extract::State,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use http::{HeaderMap, HeaderValue, StatusCode, header};
+use ipnet::IpNet;
+use s32p_api::{ApiError, Client, ClientError, Credentials, ErrorCode, LoginRequest};
+use serde::Deserialize;
+
+use crate::{
+    ratelimit::{Edge, Verdict},
+    server::PeerAddr,
+    session::Sessions,
+};
+
+/// The session identifier. Opaque, `HttpOnly`: the page never reads it.
+pub const SESSION_COOKIE: &str = "s32p_session";
+/// The CSRF token's copy the page *does* read, to echo in [`CSRF_HEADER`].
+/// Not `HttpOnly` by design — that is what "double submit" means.
+pub const CSRF_COOKIE: &str = "s32p_csrf";
+pub const CSRF_HEADER: &str = "x-csrf-token";
+
+/// A login body is two short strings; anything larger is not one.
+const MAX_BODY_BYTES: usize = 4 * 1024;
+
+#[derive(Clone)]
+pub struct WebState {
+    /// One client for the process, not one per request (§9): it pools the
+    /// connections to `admind`, and a new one per call would pay a TCP and a
+    /// TLS handshake every time.
+    pub client:          Arc<Client>,
+    /// This service's own credential, when it has one. It signs the login
+    /// relay, so the audit trail tells a portal login from a `s32p login`
+    /// (§4.1) — a signature that describes rather than authorises, which is
+    /// why serving without one is allowed.
+    pub service:         Option<Credentials>,
+    pub sessions:        Arc<Sessions>,
+    pub edge:            Arc<Edge>,
+    pub trusted_proxies: Arc<Vec<IpNet>>,
+}
+
+pub fn routes(state: WebState) -> Router {
+    Router::new()
+        .route("/api/login", post(login))
+        .route("/api/logout", post(logout))
+        .route("/api/session", get(whoami))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .with_state(state)
+}
+
+/// The one request body in this product that carries a password.
+///
+/// No `Debug`, on purpose: there is no formatting of this type that could put
+/// the password in a log line, because there is no formatting of this type.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoginBody {
+    username: String,
+    password: String,
+}
+
+#[derive(serde::Serialize)]
+struct Who<'a> {
+    username: &'a str,
+}
+
+/// `POST /api/login` — the relay (§4.1).
+///
+/// This service renders the form and hands the credentials to `admind`, which
+/// performs the bind. The password is relayed inside this one request and
+/// dropped: not logged, not stored in the session, never on disk.
+async fn login(
+    State(state): State<WebState>,
+    peer: Option<axum::Extension<PeerAddr>>,
+    headers: HeaderMap,
+    body: Result<Json<LoginBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    // Before anything is read: a request that cannot prove it came from our own
+    // page does not get to spend a login attempt.
+    if !csrf_matches_cookie(&headers) {
+        return refuse(ErrorCode::MalformedRequest);
+    }
+    let Ok(Json(body)) = body else {
+        return refuse(ErrorCode::MalformedRequest);
+    };
+
+    if let Some(address) = client_address(&headers, &state, peer.map(|p| p.0))
+        && let Verdict::Refuse { retry_after_secs } = state.edge.admit_source(address)
+    {
+        return refuse_with_retry(ErrorCode::TooManyAttempts, retry_after_secs);
+    }
+
+    // An empty password is an anonymous LDAP bind at the other end, which
+    // `admind` closes (companion §8.5) — and this one never leaves the
+    // building. The same answer as a wrong one, because it is one.
+    if body.username.trim().is_empty() || body.password.is_empty() {
+        return refuse(ErrorCode::InvalidCredentials);
+    }
+
+    // The username's turn. A delay, never a refusal: a block keyed on a
+    // username is a lockout anybody could trigger against anybody.
+    let wait = state.edge.delay_for(&body.username);
+    if wait > Duration::ZERO {
+        tokio::time::sleep(wait).await;
+    }
+
+    let request = LoginRequest { username: body.username.clone(), password: body.password };
+    let relayed = match &state.service {
+        Some(service) => state.client.login_as(&request, service).await,
+        None => state.client.login(&request).await,
+    };
+    let token = match relayed {
+        Ok(token) => token,
+        Err(ClientError::Api(e)) => {
+            if e.error == ErrorCode::InvalidCredentials {
+                state.edge.note_failure(&body.username);
+            }
+            // Relayed as it came: `not_entitled` in particular is the §7.8
+            // page and not a login error, and only `admind` can tell the two
+            // apart.
+            return refuse(e.error);
+        }
+        Err(e) => {
+            // The cause belongs in the log, where an operator can act on it —
+            // not in an answer to a browser.
+            tracing::error!(error = %format_args!("{e:#}"), "the admin API could not be reached");
+            return refuse(ErrorCode::Internal);
+        }
+    };
+
+    state.edge.note_success(&body.username);
+
+    // The identifier the browser arrives with is never the one it leaves with
+    // (§8), and the old entry goes with it.
+    let previous = cookie(&headers, SESSION_COOKIE);
+    let issued = match state.sessions.begin(
+        previous.as_deref(),
+        token.username.clone(),
+        Credentials::from(&token),
+    ) {
+        Ok(issued) => issued,
+        Err(_full) => {
+            tracing::error!(live = state.sessions.live(), "the session store is full");
+            return refuse(ErrorCode::Overloaded);
+        }
+    };
+
+    tracing::info!(user = %token.username, "signed in");
+    let mut response = (StatusCode::OK, Json(Who { username: &token.username })).into_response();
+    set_cookie(&mut response, SESSION_COOKIE, &issued.id, Attributes::SESSION);
+    set_cookie(&mut response, CSRF_COOKIE, &issued.csrf, Attributes::READABLE);
+    response
+}
+
+/// `POST /api/logout` — end the session here, and the token at `admind` (§3.3).
+///
+/// **Idempotent.** A `401` from `admind` means the token was already gone —
+/// after a restart it always is — and that is a successful logout. The one
+/// thing this must never do is leave somebody signed in because the token it
+/// wanted to revoke had expired.
+async fn logout(State(state): State<WebState>, headers: HeaderMap) -> Response {
+    let Some(id) = cookie(&headers, SESSION_COOKIE) else {
+        // Nothing to end. Still a successful logout, and still clears whatever
+        // the browser is holding.
+        return signed_out();
+    };
+    let Some(session) = state.sessions.touch(&id) else {
+        return signed_out();
+    };
+    // The token this ends is named by the session, so the check is against the
+    // session's own CSRF token and not merely against a cookie.
+    if !constant_time_eq(header_value(&headers, CSRF_HEADER).as_bytes(), session.csrf.as_bytes()) {
+        return refuse(ErrorCode::MalformedRequest);
+    }
+
+    let session = state.sessions.end(&id).unwrap_or(session);
+    match state.client.logout(&session.token).await {
+        Ok(()) => {}
+        Err(ClientError::Api(e)) if e.error == ErrorCode::InvalidCredentials => {
+            tracing::debug!(user = %session.username, "the portal token had already expired");
+        }
+        Err(e) => {
+            // The local session is gone either way; the token expires on its
+            // own idle timeout at `admind`.
+            tracing::warn!(
+                user = %session.username,
+                error = %format_args!("{e:#}"),
+                "could not revoke the portal token; it will expire on its own"
+            );
+        }
+    }
+    tracing::info!(user = %session.username, "signed out");
+    signed_out()
+}
+
+/// `GET /api/session` — who this browser is, if anybody.
+///
+/// Also where a browser with no CSRF token gets one, because the SPA asks this
+/// before it shows the login form.
+async fn whoami(State(state): State<WebState>, headers: HeaderMap) -> Response {
+    let live = cookie(&headers, SESSION_COOKIE).and_then(|id| state.sessions.touch(&id));
+    match live {
+        Some(session) => {
+            let mut response =
+                (StatusCode::OK, Json(Who { username: &session.username })).into_response();
+            set_cookie(&mut response, CSRF_COOKIE, &session.csrf, Attributes::READABLE);
+            response
+        }
+        None => {
+            let mut response = refuse(ErrorCode::InvalidCredentials);
+            if cookie(&headers, CSRF_COOKIE).is_none() {
+                set_cookie(&mut response, CSRF_COOKIE, &crate::session::opaque_token(), Attributes::READABLE);
+            }
+            response
+        }
+    }
+}
+
+/// `204`, and a browser holding nothing.
+fn signed_out() -> Response {
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    clear_cookie(&mut response, SESSION_COOKIE);
+    clear_cookie(&mut response, CSRF_COOKIE);
+    response
+}
+
+/// An error in the wire shape `admind` uses, so the SPA maps one catalogue of
+/// codes and not two.
+pub fn refuse(code: ErrorCode) -> Response {
+    (code.http_status(), Json(ApiError::new(code))).into_response()
+}
+
+fn refuse_with_retry(code: ErrorCode, seconds: u64) -> Response {
+    let mut response = refuse(code);
+    if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
+}
+
+/// Which address a login is counted against.
+///
+/// The peer, as the accept loop saw it — never a header, which is why it
+/// arrives as a request extension a client cannot set. The one exception is
+/// the peer being a proxy the operator has named in `trusted_proxies`: then
+/// the last entry of `X-Forwarded-For` is the address that proxy accepted (§8).
+fn client_address(headers: &HeaderMap, state: &WebState, peer: Option<PeerAddr>) -> Option<IpAddr> {
+    let peer = peer?.0.ip();
+    if !state.trusted_proxies.iter().any(|net| net.contains(&peer)) {
+        return Some(peer);
+    }
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit(',').next())
+        .and_then(|v| v.trim().parse::<IpAddr>().ok())
+        .or(Some(peer))
+}
+
+/// The value of `name` in the request's `Cookie` header.
+fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    let jar = headers.get(header::COOKIE)?.to_str().ok()?;
+    jar.split(';').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key.trim() == name).then(|| value.trim().to_string())
+    })
+}
+
+fn header_value(headers: &HeaderMap, name: &str) -> String {
+    headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string()
+}
+
+/// The double-submit check for a request with no session yet: the header must
+/// carry what the cookie carries.
+fn csrf_matches_cookie(headers: &HeaderMap) -> bool {
+    let Some(from_cookie) = cookie(headers, CSRF_COOKIE) else {
+        return false;
+    };
+    !from_cookie.is_empty()
+        && constant_time_eq(header_value(headers, CSRF_HEADER).as_bytes(), from_cookie.as_bytes())
+}
+
+/// Equality that does not return early.
+///
+/// These are tokens an attacker may guess at; comparing them with `==` leaks
+/// how long the common prefix was.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// What a cookie is set with. `Secure` is unconditional: this service has no
+/// plaintext listener (see `config`), so a cookie that is not `Secure` would
+/// only ever be one that travels further than it should.
+struct Attributes {
+    http_only: bool,
+}
+
+impl Attributes {
+    const SESSION: Self = Self { http_only: true };
+    const READABLE: Self = Self { http_only: false };
+}
+
+fn set_cookie(response: &mut Response, name: &str, value: &str, attributes: Attributes) {
+    let http_only = if attributes.http_only { "; HttpOnly" } else { "" };
+    let cookie = format!("{name}={value}; Path=/; Secure; SameSite=Strict{http_only}");
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().append(header::SET_COOKIE, value);
+    }
+}
+
+fn clear_cookie(response: &mut Response, name: &str) {
+    let cookie = format!("{name}=; Path=/; Secure; SameSite=Strict; Max-Age=0");
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().append(header::SET_COOKIE, value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.append(
+                http::HeaderName::from_bytes(name.as_bytes()).expect("a header name"),
+                HeaderValue::from_str(value).expect("a header value"),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn a_cookie_is_read_out_of_a_jar_with_others_in_it() {
+        let headers = headers(&[(
+            "cookie",
+            "lang=de; s32p_session=abc123; s32p_csrf=deadbeef",
+        )]);
+        assert_eq!(cookie(&headers, SESSION_COOKIE).as_deref(), Some("abc123"));
+        assert_eq!(cookie(&headers, CSRF_COOKIE).as_deref(), Some("deadbeef"));
+        assert_eq!(cookie(&headers, "nothing"), None);
+    }
+
+    #[test]
+    fn the_csrf_check_needs_both_halves_and_they_must_agree() {
+        let both = headers(&[("cookie", "s32p_csrf=token"), ("x-csrf-token", "token")]);
+        assert!(csrf_matches_cookie(&both));
+
+        let header_only = headers(&[("x-csrf-token", "token")]);
+        assert!(!csrf_matches_cookie(&header_only), "a header alone proves nothing");
+
+        let cookie_only = headers(&[("cookie", "s32p_csrf=token")]);
+        assert!(!csrf_matches_cookie(&cookie_only), "a cookie alone is what a forged form sends");
+
+        let mismatch = headers(&[("cookie", "s32p_csrf=token"), ("x-csrf-token", "other")]);
+        assert!(!csrf_matches_cookie(&mismatch));
+
+        let empty = headers(&[("cookie", "s32p_csrf="), ("x-csrf-token", "")]);
+        assert!(!csrf_matches_cookie(&empty), "two empty strings are not a match");
+    }
+
+    #[test]
+    fn a_forwarded_for_is_believed_from_a_trusted_proxy_and_from_nobody_else() {
+        let state = |trusted: &str| WebState {
+            client:          Arc::new(
+                Client::new("https://admin.example.org", s32p_api::Trust::SystemRoots)
+                    .expect("a client"),
+            ),
+            service:         Some(Credentials::new("a", "b")),
+            sessions:        Arc::new(Sessions::new(
+                Duration::from_secs(60),
+                Duration::from_secs(600),
+            )),
+            edge:            Arc::new(Edge::new(&crate::config::EdgeRateLimit::default())),
+            trusted_proxies: Arc::new(vec![trusted.parse::<IpNet>().expect("a network")]),
+        };
+        let request = headers(&[("x-forwarded-for", "203.0.113.4, 198.51.100.7")]);
+        let peer = Some(PeerAddr("10.0.0.9:4444".parse().expect("an address")));
+
+        assert_eq!(
+            client_address(&request, &state("10.0.0.0/24"), peer),
+            Some("198.51.100.7".parse().expect("an address")),
+            "the last entry is the address the trusted proxy itself accepted"
+        );
+        assert_eq!(
+            client_address(&request, &state("192.0.2.0/24"), peer),
+            Some("10.0.0.9".parse().expect("an address")),
+            "from an untrusted peer the header is not read at all"
+        );
+    }
+
+    #[test]
+    fn the_session_cookie_is_not_readable_by_the_page_and_the_csrf_one_is() {
+        let mut response = StatusCode::OK.into_response();
+        set_cookie(&mut response, SESSION_COOKIE, "abc", Attributes::SESSION);
+        set_cookie(&mut response, CSRF_COOKIE, "def", Attributes::READABLE);
+        let set: Vec<String> = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().expect("ascii").to_string())
+            .collect();
+
+        let session = set.iter().find(|c| c.starts_with(SESSION_COOKIE)).expect("the session");
+        assert!(session.contains("HttpOnly"), "{session}");
+        assert!(session.contains("Secure"), "{session}");
+        assert!(session.contains("SameSite=Strict"), "{session}");
+
+        let csrf = set.iter().find(|c| c.starts_with(CSRF_COOKIE)).expect("the csrf token");
+        assert!(!csrf.contains("HttpOnly"), "the page has to read this one: {csrf}");
+        assert!(csrf.contains("Secure") && csrf.contains("SameSite=Strict"), "{csrf}");
+    }
+
+    #[test]
+    fn signing_out_clears_what_the_browser_holds() {
+        let response = signed_out();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let cleared: Vec<String> = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().expect("ascii").to_string())
+            .collect();
+        assert_eq!(cleared.len(), 2);
+        assert!(cleared.iter().all(|c| c.contains("Max-Age=0")), "{cleared:?}");
+    }
+}

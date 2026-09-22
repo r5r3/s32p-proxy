@@ -4,11 +4,17 @@
 <script lang="ts">
   import Card from "../lib/Card.svelte";
   import { t } from "../lib/i18n.svelte";
+  import { pending } from "../lib/pending.svelte";
   import { intercept } from "../lib/router.svelte";
 </script>
 
 <Card>
   <h1>{t("notEntitled.heading")}</h1>
+  <!-- Their password was right, and the page says so first: somebody who is
+       told only "no" retypes it three times and opens a ticket. -->
+  {#if pending.username !== ""}
+    <p>{t("notEntitled.signedInAs", { username: pending.username })}</p>
+  {/if}
   <p>{t("notEntitled.body")}</p>
   <!-- Replaced by the site's `entitlement_hint` from theme.toml once runtime
        theming lands; until then the built-in sentence, which is the fallback

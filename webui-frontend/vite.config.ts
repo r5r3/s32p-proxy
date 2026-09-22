@@ -6,7 +6,15 @@ import { defineConfig } from "vite";
 // forwards the two paths the backend owns — the API and the theme — to a
 // running backend, so the dev server behaves like the deployed product rather
 // than like a special case that has to be worked around in the code.
-const backend = process.env.S32P_WEBUI_DEV_BACKEND ?? "http://127.0.0.1:8088";
+//
+// The backend is https and has no plaintext listener, so its certificate is
+// verified here as well: against a dev stack, whose CA is its own, export
+//
+//     NODE_EXTRA_CA_CERTS=/tmp/s32p-dev-$USER/tls/ca.pem
+//
+// rather than turning verification off. There is no flag here for that, for
+// the same reason there is none in the product (design §9).
+const backend = process.env.S32P_WEBUI_DEV_BACKEND ?? "https://127.0.0.1:8443";
 
 export default defineConfig({
   plugins: [svelte()],

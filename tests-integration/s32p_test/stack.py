@@ -49,6 +49,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import requests
 import yaml
 
 from .admind import AdmindHarness
@@ -56,6 +57,7 @@ from .directory import Bucket, Grant, OpenBaoDirectory, User, openbao_setup
 from .openbao import OpenBaoServer
 from .proxy import ProxyHarness
 from .tls import make_pki
+from .webui import WebuiHarness
 
 LEVELS = ("login", "directory", "full")
 
@@ -181,6 +183,9 @@ class Stack:
     #: The directory prefix in OpenBao. Fixed, since the store is a dev server
     #: that starts empty.
     prefix: str = "s32p"
+    #: Start the portal beside `admind`. Off for a run that only wants the
+    #: services — the frontend build is the one part of this that needs Node.
+    webui: bool = True
 
     def __post_init__(self) -> None:
         if self.level not in LEVELS:
@@ -192,6 +197,7 @@ class Stack:
         self.bao: OpenBaoServer | None = None
         self.proxy: ProxyHarness | None = None
         self.admind: AdmindHarness | None = None
+        self.webui_proc: WebuiHarness | None = None
         self.directory: OpenBaoDirectory | None = None
         self.service_key = (f"{self.me.pw_name}-webui", f"webui-{uuid.uuid4().hex}")
         self.own_key = (f"{self.me.pw_name}-dev", f"dev-{uuid.uuid4().hex}")
@@ -247,6 +253,8 @@ class Stack:
         if self.level == "full":
             self.start_proxy()
         self.start_admind(pki)
+        if self.webui:
+            self.start_webui(pki)
         self.write_summary()
 
     def start_directory(self) -> None:
@@ -420,6 +428,56 @@ class Stack:
         )
         self.admind.start()
 
+    def start_webui(self, pki) -> None:
+        """The portal, beside `admind` and pointed at it.
+
+        It signs the login relay with the service credential where there is a
+        directory to hold one, and relays unsigned at the `login` level, where
+        there is not — the signature is descriptive on that route (web UI
+        design §4.1), so the level that needs no OpenBao still logs in.
+        """
+        assert self.admind is not None
+        access_key_file = secret_key_file = None
+        if self.level != "login":
+            self.creds.mkdir(parents=True, exist_ok=True)
+            access_key_file = self.creds / "webui-access-key"
+            secret_key_file = self.creds / "webui-secret-key"
+            for path, value in (
+                (access_key_file, self.service_key[0]),
+                (secret_key_file, self.service_key[1]),
+            ):
+                path.write_text(value + "\n")
+                path.chmod(0o600)
+        self.webui_proc = WebuiHarness(
+            session_dir=self.root / "webui",
+            cert=pki.cert,
+            key=pki.key,
+            admin_url=self.admind.base_url,
+            ca_file=self.ca,
+            access_key_file=access_key_file,
+            secret_key_file=secret_key_file,
+        )
+        self.webui_proc.start()
+
+    @property
+    def frontend_is_built(self) -> bool:
+        """Whether the portal that is running carries a built SPA.
+
+        Asked of the running service rather than of `webui-frontend/dist/`,
+        because the SPA is embedded at compile time: a frontend built after the
+        binary is one the binary does not have, and the directory would say it
+        does. A page that is not there answers 503 (`statics::index`).
+        """
+        if self.webui_proc is None:
+            return True
+        try:
+            answer = requests.get(
+                self.webui_proc.base_url + "/", verify=str(self.ca), timeout=5
+            )
+        except Exception:  # noqa: BLE001 — not a claim worth making from a failed probe
+            return True
+        return answer.status_code != 503
+
     # --------------------------------------------------------------- outputs
 
     def summary(self) -> dict:
@@ -444,12 +502,14 @@ class Stack:
             "own_key": {"access_key": self.own_key[0], "secret_key": self.own_key[1]}
             if self.level != "login"
             else None,
+            "webui_url": self.webui_proc.base_url if self.webui_proc else None,
             "proxy_url": self.proxy.base_url if self.proxy else None,
             "openbao": self.bao.address if self.bao else None,
             "logs": {
                 name: str(path)
                 for name, path in (
                     ("admind", self.admind.log_path),
+                    ("webui", self.webui_proc.log_path if self.webui_proc else None),
                     ("proxy", self.proxy.log_path if self.proxy else None),
                     ("openbao", self.bao.log_path if self.bao else None),
                 )
@@ -485,6 +545,8 @@ class Stack:
             "",
             f"    admind      {s['admin_url']}   (CA: {s['ca_file']})",
         ]
+        if s["webui_url"]:
+            out.append(f"    web UI      {s['webui_url']}   <- open this")
         if s["proxy_url"]:
             out.append(f"    proxy       {s['proxy_url']}")
         if s["openbao"]:
@@ -507,6 +569,12 @@ class Stack:
                 f"    your S3 key {s['own_key']['access_key']}"
                 f" / {s['own_key']['secret_key']}",
             ]
+        if self.webui_proc is not None and not self.frontend_is_built:
+            out += [
+                "",
+                "    The frontend is not built, so every page of the web UI answers with a",
+                "    note saying so. Run `pixi run webui-build` and start this again.",
+            ]
         out += [
             "",
             f"    s32p        s32p --config {self.client_config} buckets",
@@ -523,6 +591,7 @@ class Stack:
     def stop(self) -> None:
         """Stop everything that started, newest first, whatever fails."""
         for name, part in (
+            ("webui", self.webui_proc),
             ("admind", self.admind),
             ("proxy", self.proxy),
             ("openbao", self.bao),
@@ -564,6 +633,11 @@ def main(argv: list[str] | None = None) -> int:
         help=f"site LDAP details, if any (default: <repo>/{ENV_FILE})",
     )
     parser.add_argument(
+        "--no-webui",
+        action="store_true",
+        help="do not start the portal, only the services behind it",
+    )
+    parser.add_argument(
         "--required-group",
         default=None,
         help="the group a login must be in (default: your primary group)",
@@ -576,6 +650,7 @@ def main(argv: list[str] | None = None) -> int:
             root=args.dir or default_root(),
             level=args.level,
             ldap=ldap_from_env(env),
+            webui=not args.no_webui,
             required_group=args.required_group
             or os.environ.get("S32P_DEV_REQUIRED_GROUP")
             or env.get("S32P_DEV_REQUIRED_GROUP"),

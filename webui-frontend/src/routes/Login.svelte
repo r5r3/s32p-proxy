@@ -6,6 +6,7 @@
   import Card from "../lib/Card.svelte";
   import { postJson } from "../lib/api";
   import { t } from "../lib/i18n.svelte";
+  import { pending } from "../lib/pending.svelte";
   import { navigate } from "../lib/router.svelte";
   import { refresh } from "../lib/session.svelte";
 
@@ -29,6 +30,7 @@
       return;
     }
     if (answer.failure.code === "not_entitled") {
+      pending.username = username;
       navigate("/not-entitled");
       return;
     }

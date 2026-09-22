@@ -1,0 +1,49 @@
+[Unit]
+Description=S3 Proxy self-service portal (s32p-webui)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+# Its own user, and not admind's: this process terminates passwords in a login
+# form and holds live portal tokens, while admind holds the OpenBao write role.
+# Keeping them apart is what bounds a compromise of the portal to the people
+# who signed in during it (design §2).
+User=s32p-webui
+Group=s32p-webui
+
+WorkingDirectory=/etc/s32p
+ExecStart=/usr/local/bin/s32p-webui --config /etc/s32p/webui.yaml
+
+StandardOutput=append:/var/log/s32p/webui.log
+StandardError=append:/var/log/s32p/webui.log
+
+# The TLS key and the service secret key must be readable by this user and by
+# nobody else; the service refuses to start if either has group or other bits:
+#
+#   install -o s32p-webui -g s32p-webui -m 0600 webui.key webui.secret-key
+#   install -d -o s32p-webui -g s32p-webui -m 0750 /var/log/s32p
+#
+# `--check` validates the configuration without binding anything, which is what
+# to run after editing it:
+#
+#   sudo -u s32p-webui /usr/local/bin/s32p-webui --config /etc/s32p/webui.yaml --check
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/log/s32p
+CapabilityBoundingSet=
+LimitCORE=0
+
+Restart=on-failure
+RestartSec=5s
+
+# A restart ends every session: the store is in-process by design (§3.3), and
+# the tokens it held expire in admind on their own idle timeout.
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=multi-user.target

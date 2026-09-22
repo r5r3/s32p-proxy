@@ -1,0 +1,43 @@
+# s32p-webui — the self-service portal (web UI design §9).
+#
+# It serves the single-page app and relays logins to `s32p-admind`, which
+# performs the LDAP bind. The LDAP configuration, the bind account and the
+# authoritative rate limits therefore live in admind.yaml and not here.
+
+server:
+  # There is no plaintext listener and no option to ask for one: the password
+  # crosses this link.
+  bind: "0.0.0.0:8443"
+  tls:
+    cert: /etc/s32p/webui.crt
+    key: /etc/s32p/webui.key       # owner-only (0600), or the service refuses to start
+
+session:
+  # In-process, single instance: a restart signs everybody out, and the portal
+  # tokens it held expire in admind on their own.
+  idle_timeout_mins: 60
+  absolute_max_hours: 12
+
+login:
+  # The first line in front of the relay; admind runs the authoritative one.
+  # A username is delayed, never blocked — a block keyed on a username is a
+  # lockout anybody could trigger against anybody.
+  edge_rate_limit:
+    per_username: { base_delay_ms: 250, max_delay_s: 10 }
+    per_source: { per_minute: 30, max_delay_s: 30 }
+  # Peers whose `X-Forwarded-For` is believed. Empty means the peer address is
+  # used as it was accepted, which is right unless a reverse proxy sits here.
+  trusted_proxies: []
+
+admin_api:
+  url: "https://admin.example.org:8081"
+  # Not optional in practice: admind's certificate comes from the site CA, and
+  # there is no option to skip verification — on the link that carries every
+  # user's password, there must not be one.
+  ca_file: /etc/pki/tls/certs/site-ca.pem
+  # The service credential (design §3.1). Optional, and both or neither: it
+  # signs the login relay so that the audit trail tells a portal login from a
+  # `s32p login`. Without it the portal still works; that distinction is what
+  # is lost, and the service says so at startup.
+  access_key_file: /etc/s32p/webui.access-key
+  secret_key_file: /etc/s32p/webui.secret-key   # owner-only (0600)

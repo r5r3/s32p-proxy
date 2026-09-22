@@ -63,3 +63,7 @@ def admind_binary() -> Path:
 
 def s32p_binary() -> Path:
     return _required_binary("s32p")
+
+
+def webui_binary() -> Path:
+    return _required_binary("s32p-webui")

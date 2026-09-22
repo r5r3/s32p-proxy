@@ -41,6 +41,10 @@ This repository is a Rust workspace with multiple crates:
 - `s32p-ctl`: CLI wrapper around `s32p-admin` (operator tooling)
 - `s32p-support`: shared support library (common config/types/errors/helpers used across crates)
 - `s32p-gateway`: the per-access-key worker gateway binary (launched by the proxy; it runs as alternative to VersityGW)
+- `s32p-admind`: the admin HTTP service (TLS-only, SigV4): registration, sharing, credentials, and the login that issues portal tokens
+- `s32p-api`: the admin API contract — request and response types, the closed set of error codes, and a thin client
+- `s32p-cli`: `s32p`, the user CLI
+- `s32p-webui`: the self-service portal — serves the SPA from `webui-frontend/`, relays logins to `s32p-admind` and holds the session
 
 Outside the workspace:
 
@@ -964,12 +968,20 @@ Workers are launched on-demand and bind to loopback (`127.0.0.1:<port>`) or to a
 
 ### The whole system, locally
 
-`pixi run stack` (in `tests-integration/`) starts OpenBao, the proxy and
-`s32p-admind` together, with a directory that already holds buckets, a share, a
-name conflict and a browse root, and prints how to reach each of them. It keeps
-running until Ctrl-C. `--level login` starts `s32p-admind` alone, which needs no
-OpenBao; `--level directory` leaves out the proxy. See
+`pixi run stack` (in `tests-integration/`) starts OpenBao, the proxy,
+`s32p-admind` and the portal `s32p-webui` together, with a directory that
+already holds buckets, a share, a name conflict and a browse root, and prints
+how to reach each of them — including the URL to open and the password to sign
+in with. It keeps running until Ctrl-C. `--level login` starts `s32p-admind`
+and the portal alone, which needs no OpenBao; `--level directory` leaves out
+the proxy; `--no-webui` leaves out the portal. See
 `tests-integration/README.md`.
+
+The stack's certificates come from a CA it generates per run, so a browser will
+warn about them the first time: the CA is printed, and it is the file to trust
+if you would rather not click through. Build the frontend first
+(`pixi run webui-build`), or every page of the portal answers with a note
+saying it is not built.
 
 ---
 

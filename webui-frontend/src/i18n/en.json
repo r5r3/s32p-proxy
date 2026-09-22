@@ -14,7 +14,8 @@
   },
   "notEntitled": {
     "heading": "Not available for your account",
-    "body": "Your user name and password are correct. This service is not open to your account.",
+    "signedInAs": "You signed in successfully as {username}.",
+    "body": "S3 access has not been enabled for your account.",
     "hint": "Ask the people who run your storage what is needed to use it.",
     "back": "Back to sign in"
   },
@@ -30,7 +31,8 @@
   },
   "problem": {
     "network": "The portal could not be reached. Check your connection and try again.",
-    "unexpected": "Something went wrong. Please try again."
+    "unexpected": "Something went wrong. Please try again.",
+    "retryLater": "Too many attempts. Please wait a moment and try again."
   },
   "error": {
     "invalid_credentials": "Your session is no longer valid. Please sign in again.",
