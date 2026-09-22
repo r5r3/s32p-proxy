@@ -490,6 +490,16 @@ def test_the_portal_lists_the_buckets_a_scope_is_chosen_from(portal):
     # The dev stack seeds something on every page, so there is a name to show.
     assert any(bucket["name"] for bucket in body["buckets"]), body
 
+    # And a shadowed bucket, which *My buckets* renders as "needs a name"
+    # (§7.3). The page joins `kept_by` against the buckets in the same
+    # response — the contract that makes it a local join and not a second
+    # request — so a conflict naming a bucket that is not there would be a
+    # sentence with a hole in it.
+    assert body["conflicts"], "the dev stack seeds one, and the page renders it"
+    ids = {bucket["bucket_id"] for bucket in body["buckets"]}
+    for conflict in body["conflicts"]:
+        assert conflict["kept_by"] in ids, conflict
+
     anonymous = browser(portal)
     refused = anonymous.get(url(portal, "/api/buckets"))
     assert refused.status_code == 401 and refused.json()["error"] == "invalid_credentials"

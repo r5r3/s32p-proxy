@@ -27,6 +27,8 @@
     {#if session.user !== null}
       <nav>
         <span class="who">{session.user.username}</span>
+        <a href="/" onclick={intercept}>{t("nav.buckets")}</a>
+        <a href="/getting-started" onclick={intercept}>{t("nav.start")}</a>
         <a href="/profile" onclick={intercept}>{t("nav.keys")}</a>
         <button type="button" onclick={endSession}>{t("nav.signOut")}</button>
       </nav>

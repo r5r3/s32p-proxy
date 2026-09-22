@@ -7,6 +7,7 @@
 
 import { CSRF_HEADER, csrfToken } from "./csrf";
 import { forget } from "./issued.svelte";
+import { forgetAll } from "./store.svelte";
 
 export type Session = { username: string } | null;
 
@@ -45,6 +46,10 @@ export async function endSession(): Promise<void> {
     // belongs to — unlike a network blip, which is why that page is not behind
     // the session guard.
     forget();
+    // And the two lists the session was holding (§7.0): a second person
+    // signing in on the same tab must not see the first one's, even for the
+    // frame before their own arrives.
+    forgetAll();
     // And then ask, rather than assert. It costs one request and it is how the
     // page stops guessing: if the logout did not happen, the login form is not
     // what this browser should be looking at.

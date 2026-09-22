@@ -11,21 +11,13 @@
   import Card from "../lib/Card.svelte";
   import PasswordPrompt from "../lib/PasswordPrompt.svelte";
   import ScopeEditor from "../lib/ScopeEditor.svelte";
-  import { type BucketEntry, listBuckets } from "../lib/buckets";
   import { day, moment } from "../lib/format";
   import { t } from "../lib/i18n.svelte";
   import { hold } from "../lib/issued.svelte";
-  import {
-    type KeyView,
-    type KeysResponse,
-    createKey,
-    deleteKey,
-    listKeys,
-    rotateKey,
-    setScope,
-  } from "../lib/keys";
+  import { type KeyView, createKey, deleteKey, rotateKey, setScope } from "../lib/keys";
   import { navigate } from "../lib/router.svelte";
   import { session } from "../lib/session.svelte";
+  import { keyChanged, keyGone, load, store } from "../lib/store.svelte";
 
   /** Which dialog is open, and about which key. */
   type Asking =
@@ -35,47 +27,24 @@
     | { what: "scope"; key: KeyView }
     | null;
 
-  let held = $state<KeysResponse | null>(null);
-  let buckets = $state<BucketEntry[]>([]);
-  let loading = $state(true);
-  let trouble = $state<string | null>(null);
-
   let asking = $state<Asking>(null);
   let suffix = $state("");
   let busy = $state(false);
   let problem = $state<string | null>(null);
 
+  // The two lists this page needs are the two the whole session shares (§7.0);
+  // the bucket list is here for the names a scope is chosen from. A bucket
+  // list that did not arrive is not a reason to hide the keys — the scope
+  // editor then says there is nothing to choose from, which is what it says to
+  // somebody with no buckets either.
+  const held = $derived(store.keys);
+  const buckets = $derived(store.buckets?.buckets ?? []);
   const full = $derived(held !== null && held.keys.length >= held.max_keys);
 
   $effect(() => {
-    if (session.user === null) {
-      // The shell unmounts this page when the session ends, so this is belt
-      // and braces — and it is the belt: nothing of somebody else's stays in
-      // this component if it is ever rendered without one.
-      held = null;
-      buckets = [];
-      return;
-    }
+    if (session.user === null) return;
     void load();
   });
-
-  async function load(): Promise<void> {
-    // Two calls, because the page is about two things: the keys, and the names
-    // a scope is chosen from (§7.0 — one call per page, per kind of thing, and
-    // never one per row).
-    const [keys, seen] = await Promise.all([listKeys(), listBuckets()]);
-    loading = false;
-    if (!keys.ok) {
-      trouble = keys.failure.message;
-      return;
-    }
-    trouble = null;
-    held = keys.value;
-    // A bucket list that did not arrive is not a reason to hide the keys: the
-    // scope editor says there is nothing to choose from, which is the same
-    // thing it says to somebody with no buckets.
-    buckets = seen.ok ? seen.value.buckets : [];
-  }
 
   function close(): void {
     asking = null;
@@ -125,7 +94,9 @@
       return;
     }
     close();
-    await load();
+    // This session's own mutation, applied exactly: the key is gone, and
+    // saying so costs no round trip (§7.0).
+    keyGone(key.access_key);
   }
 
   async function saveScope(key: KeyView, bucketIds: string[] | null): Promise<void> {
@@ -138,7 +109,9 @@
       return;
     }
     close();
-    await load();
+    // The answer is the key as it now is, so the list is exact without asking
+    // again (§7.0).
+    keyChanged(answer.value);
   }
 
   /** What a key reaches, in the names this person sees the buckets by. */
@@ -154,10 +127,10 @@
 <Card wide>
   <h1>{t("profile.heading")}</h1>
 
-  {#if loading}
+  {#if !store.known}
     <p class="muted">{t("profile.loading")}</p>
-  {:else if trouble !== null}
-    <p class="problem" role="alert">{trouble}</p>
+  {:else if store.trouble !== null}
+    <p class="problem" role="alert">{store.trouble}</p>
   {:else if held !== null}
     {#if held.keys.length === 0}
       <p>{t("profile.none")}</p>

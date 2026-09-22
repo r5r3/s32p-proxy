@@ -99,8 +99,10 @@
     "back": "Back to your keys"
   },
   "nav": {
+    "buckets": "Your buckets",
     "keys": "Your keys",
-    "signOut": "Sign out"
+    "signOut": "Sign out",
+    "start": "Getting started"
   },
   "profile": {
     "heading": "Your access keys",
@@ -170,5 +172,29 @@
       "title": "Share a bucket with a colleague",
       "body": "A share is addressed to a person or a group, and it copies nothing either — they reach the same files, as themselves."
     }
+  },
+  "buckets": {
+    "heading": "Your buckets",
+    "refresh": "Refresh",
+    "refreshing": "Refreshing…",
+    "none": "You have no buckets, and nothing has been shared with you.",
+    "notYet": "Not in the portal yet. On a login node:",
+    "yours": "Yours",
+    "shared": "Shared with you",
+    "readOnly": "Read only",
+    "readWrite": "Read and write",
+    "ownedBy": "Owned by {owner}.",
+    "ownerUnknown": "nobody this system knows",
+    "ownerUid": "uid {uid}",
+    "viaGroup": "You see it through the group {group}.",
+    "viaYou": "It was shared with you by name.",
+    "viaAlias": "This is your own name for it.",
+    "reachedBy": "Reached by your key: {keys}.",
+    "reachedByNone": "None of your keys reach this bucket — every one of them is narrowed to other buckets.",
+    "conflict": {
+      "badge": "needs a name",
+      "body": "{name} cannot appear, because you already have a bucket called {kept}. Give it another name to use it."
+    },
+    "newHere": "New here? Start with getting started."
   }
 }

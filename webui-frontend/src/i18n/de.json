@@ -99,8 +99,10 @@
     "back": "Zurück zu Ihren Schlüsseln"
   },
   "nav": {
+    "buckets": "Ihre Buckets",
     "keys": "Ihre Schlüssel",
-    "signOut": "Abmelden"
+    "signOut": "Abmelden",
+    "start": "Erste Schritte"
   },
   "profile": {
     "heading": "Ihre Zugangsschlüssel",
@@ -170,5 +172,29 @@
       "title": "Einen Bucket mit einer Kollegin teilen",
       "body": "Eine Freigabe richtet sich an eine Person oder eine Gruppe und kopiert ebenfalls nichts — die Dateien werden als diese Person erreicht."
     }
+  },
+  "buckets": {
+    "heading": "Ihre Buckets",
+    "refresh": "Aktualisieren",
+    "refreshing": "Wird aktualisiert …",
+    "none": "Sie haben keine Buckets, und es wurde nichts mit Ihnen geteilt.",
+    "notYet": "Im Portal noch nicht möglich. Auf einem Login-Knoten:",
+    "yours": "Ihrer",
+    "shared": "Mit Ihnen geteilt",
+    "readOnly": "Nur lesen",
+    "readWrite": "Lesen und schreiben",
+    "ownedBy": "Gehört {owner}.",
+    "ownerUnknown": "niemandem, den dieses System kennt",
+    "ownerUid": "uid {uid}",
+    "viaGroup": "Sie sehen ihn über die Gruppe {group}.",
+    "viaYou": "Er wurde namentlich mit Ihnen geteilt.",
+    "viaAlias": "Das ist Ihr eigener Name dafür.",
+    "reachedBy": "Erreichbar mit Ihrem Schlüssel: {keys}.",
+    "reachedByNone": "Keiner Ihrer Schlüssel erreicht diesen Bucket — jeder von ihnen ist auf andere Buckets eingeschränkt.",
+    "conflict": {
+      "badge": "braucht einen Namen",
+      "body": "{name} kann nicht erscheinen, weil Sie bereits einen Bucket namens {kept} haben. Geben Sie ihm einen anderen Namen, um ihn zu verwenden."
+    },
+    "newHere": "Neu hier? Beginnen Sie mit den ersten Schritten."
   }
 }

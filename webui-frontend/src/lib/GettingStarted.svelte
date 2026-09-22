@@ -25,8 +25,6 @@
 </script>
 
 <section>
-  <h2>{t("start.heading")}</h2>
-
   <ol>
     {#each steps as step (step.id)}
       <li class:done={step.done}>
@@ -62,10 +60,6 @@
 </section>
 
 <style>
-  h2 {
-    font-size: var(--text-lg);
-  }
-
   ol {
     margin: 0;
     padding-left: var(--space-5);

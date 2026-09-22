@@ -10,11 +10,13 @@ import Home from "./Home.svelte";
 import NotEntitled from "./NotEntitled.svelte";
 import Profile from "./Profile.svelte";
 import Secret from "./Secret.svelte";
+import Start from "./Start.svelte";
 
 export const routes: Route[] = [
-  // Public: it is the login form while there is no session, and the portal
+  // Public: it is the login form while there is no session, and *My buckets*
   // once there is.
   { path: "/", component: Home },
+  { path: "/getting-started", component: Start, needsSession: true },
   { path: "/profile", component: Profile, needsSession: true },
   // Public, and it has to be: the person's password was right and `admind`
   // issued no token, so there is no session for this page to be behind (§7.8).

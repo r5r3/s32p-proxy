@@ -1,42 +1,67 @@
-<!-- `/` is the login form while there is no session, and the portal once there
-     is. Behind the login it is the getting-started checklist (§7.6), which is
-     computed from state and disappears once it has done its job — in phase 3
-     *My buckets* takes this place and the checklist becomes its empty state,
-     which is the arrangement §7.6 asks for. -->
+<!-- `/` — the login form while there is no session, and *My buckets* once
+     there is (design §7, §7.3, §7.6).
+
+     Everything this person can reach, in one list: the buckets they own, the
+     ones shared with them, and the ones a name conflict hides. Nothing here is
+     mutable — registering is phase 4 and sharing is phase 5 — so where an act
+     is not in the portal yet, the command that can do it is named rather than
+     left to be guessed at.
+
+     Getting started is its own page. It was the empty state of this one, as
+     §7.6 had it, and that put two subjects under one heading; what is left
+     here is a line pointing at it for somebody who has not finished, so a new
+     account does not land on an empty list with nowhere to go. -->
 <script lang="ts">
   import Card from "../lib/Card.svelte";
-  import GettingStarted from "../lib/GettingStarted.svelte";
-  import { type BucketsResponse, listBuckets } from "../lib/buckets";
+  import type { BucketEntry, ConflictEntry, NameSource } from "../lib/buckets";
   import { t } from "../lib/i18n.svelte";
-  import { type KeysResponse, listKeys } from "../lib/keys";
+  import { ordered, reaching } from "../lib/reach";
   import { intercept } from "../lib/router.svelte";
   import { session } from "../lib/session.svelte";
   import { settled, steps } from "../lib/start";
+  import { load, store } from "../lib/store.svelte";
   import Login from "./Login.svelte";
 
-  let keys = $state<KeysResponse | null>(null);
-  let buckets = $state<BucketsResponse | null>(null);
-  let loaded = $state(false);
-
-  // Two calls for the page, one per kind of thing, and never one per row
-  // (§7.0). They are the same two the checklist is derived from: do you have a
-  // key, and do you own a bucket.
   $effect(() => {
-    if (session.user === null) {
-      loaded = false;
-      return;
-    }
+    if (session.user === null) return;
     void load();
   });
 
-  async function load(): Promise<void> {
-    const [mine, seen] = await Promise.all([listKeys(), listBuckets()]);
-    if (mine.ok) keys = mine.value;
-    if (seen.ok) buckets = seen.value;
-    loaded = true;
+  const list = $derived(steps(store.keys, store.buckets));
+  const buckets = $derived(ordered(store.buckets?.buckets ?? []));
+  const conflicts = $derived(store.buckets?.conflicts ?? []);
+  const keys = $derived(store.keys?.keys ?? []);
+
+  /** Who owns a bucket, by name where the uid has one (§7 — the uid is the
+   *  identity; the name is for display, and a share from a departed account
+   *  still has to render). */
+  function owner(entry: BucketEntry | ConflictEntry): string {
+    if (entry.owner === undefined) return t("buckets.ownerUnknown");
+    return entry.owner.username ?? t("buckets.ownerUid", { uid: entry.owner.uid });
   }
 
-  const list = $derived(steps(keys, buckets));
+  /** Why this person sees a bucket under this name. */
+  function via(source: NameSource): string | null {
+    if (source.kind === "alias") return t("buckets.viaAlias");
+    if (source.kind !== "grant") return null;
+    const principal = source.principal;
+    return principal.type === "group_name"
+      ? t("buckets.viaGroup", { group: String(principal.name) })
+      : t("buckets.viaYou");
+  }
+
+  /** The bucket that kept a contested name, by the name this person sees. */
+  function keptBy(conflict: ConflictEntry): string {
+    return buckets.find((bucket) => bucket.bucket_id === conflict.kept_by)?.name ?? conflict.name;
+  }
+
+  function reachedBy(bucketId: string): string | null {
+    if (keys.length === 0) return null;
+    const mine = reaching(keys, bucketId);
+    return mine.length === 0
+      ? t("buckets.reachedByNone")
+      : t("buckets.reachedBy", { keys: mine.map((key) => key.access_key).join(", ") });
+  }
 </script>
 
 {#if !session.known}
@@ -46,34 +71,186 @@
   <Login />
 {:else}
   <Card wide>
-    <h1>{session.user.username}</h1>
+    <div class="head">
+      <h1>{t("buckets.heading")}</h1>
+      <!-- Somebody else's share can appear here with no action by the person
+           looking at it (§7.0). A button is honest; polling would not be. -->
+      <button type="button" onclick={() => void load()} disabled={store.loading}>
+        {store.loading ? t("buckets.refreshing") : t("buckets.refresh")}
+      </button>
+    </div>
 
-    {#if loaded}
-      {#if settled(list)}
-        <!-- The checklist is gone, as §7.6 says it should be. Until phase 3
-             fills this page with *My buckets*, a sentence and the way on: an
-             empty page reads as a failure, not as success. -->
-        <p>{t("start.settled")}</p>
-        <a class="action" href="/profile" onclick={intercept}>{t("nav.keys")}</a>
+    {#if store.trouble !== null}
+      <p class="problem" role="alert">{store.trouble}</p>
+    {/if}
+
+    {#if store.known}
+      {#if buckets.length === 0 && conflicts.length === 0}
+        <p class="muted">{t("buckets.none")}</p>
+        {#if !settled(list)}
+          <!-- Not the checklist itself: that is its own page now. Just the way
+               to it, for an account that has not got there yet. -->
+          <p><a href="/getting-started" onclick={intercept}>{t("buckets.newHere")}</a></p>
+        {/if}
       {:else}
-        <GettingStarted steps={list} />
+        <ul class="buckets">
+          {#each buckets as bucket (bucket.bucket_id)}
+            {@const source = via(bucket.name_source)}
+            {@const reach = reachedBy(bucket.bucket_id)}
+            <li>
+              <div class="name">
+                <h2>{bucket.name}</h2>
+                <span class="tag">
+                  {bucket.owned ? t("buckets.yours") : t("buckets.shared")}
+                </span>
+                <span class="tag">
+                  {bucket.access === "read_write"
+                    ? t("buckets.readWrite")
+                    : t("buckets.readOnly")}
+                </span>
+              </div>
+
+              <p class="detail">
+                {#if !bucket.owned}{t("buckets.ownedBy", { owner: owner(bucket) })}{/if}
+                {#if source !== null}{" "}{source}{/if}
+              </p>
+
+              {#if bucket.data_path !== undefined}
+                <p class="detail"><code>{bucket.data_path}</code></p>
+              {/if}
+
+              {#if reach !== null}
+                <p class="detail">{reach}</p>
+              {/if}
+            </li>
+          {/each}
+
+          {#each conflicts as conflict (conflict.bucket_id)}
+            {@const source = via(conflict.name_source)}
+            <li class="conflict">
+              <div class="name">
+                <h2>{conflict.name}</h2>
+                <span class="tag needs-name">{t("buckets.conflict.badge")}</span>
+              </div>
+              <!-- Never an error: nothing was done wrong, and a name collision
+                   is the expected state in a system where group membership
+                   changes (§7.3). -->
+              <p class="detail">
+                {t("buckets.conflict.body", {
+                  name: conflict.name,
+                  kept: keptBy(conflict),
+                })}
+                {" "}{t("buckets.ownedBy", { owner: owner(conflict) })}
+                {#if source !== null}{" "}{source}{/if}
+              </p>
+              <p class="elsewhere">{t("buckets.notYet")}</p>
+              <pre><code>s32p alias {conflict.bucket_id} &lt;name&gt;</code></pre>
+            </li>
+          {/each}
+        </ul>
       {/if}
     {/if}
   </Card>
 {/if}
 
 <style>
-  .action {
-    background: var(--color-accent);
-    border-radius: var(--radius-sm);
-    color: var(--color-text-inverted);
-    display: inline-block;
-    font-weight: 600;
-    padding: var(--space-2) var(--space-5);
-    text-decoration: none;
+  .head {
+    align-items: baseline;
+    display: flex;
+    gap: var(--space-4);
+    justify-content: space-between;
   }
 
-  .action:hover {
-    background: var(--color-accent-hover);
+  .muted {
+    color: var(--color-text-muted);
+  }
+
+  .problem {
+    background: var(--color-danger-quiet);
+    border-radius: var(--radius-sm);
+    color: var(--color-danger);
+    padding: var(--space-2) var(--space-3);
+  }
+
+  .buckets {
+    list-style: none;
+    margin: var(--space-4) 0 0;
+    padding: 0;
+  }
+
+  li {
+    border-top: 1px solid var(--color-border);
+    padding: var(--space-4) 0;
+  }
+
+  .name {
+    align-items: baseline;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-3);
+  }
+
+  h2 {
+    font-size: var(--text-base);
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .tag {
+    background: var(--color-surface-sunken);
+    border-radius: var(--radius-sm);
+    color: var(--color-text-muted);
+    font-size: var(--text-sm);
+    padding: 0 var(--space-2);
+  }
+
+  .needs-name {
+    background: var(--color-accent-quiet);
+    color: var(--color-text);
+  }
+
+  .detail {
+    color: var(--color-text-muted);
+    font-size: var(--text-sm);
+    margin: var(--space-2) 0 0;
+  }
+
+  .detail code {
+    overflow-wrap: anywhere;
+  }
+
+  .elsewhere {
+    color: var(--color-text-muted);
+    font-size: var(--text-sm);
+    margin: var(--space-3) 0 var(--space-2);
+  }
+
+  pre {
+    background: var(--color-surface-sunken);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-sm);
+    margin: 0;
+    overflow-x: auto;
+    padding: var(--space-2) var(--space-3);
+  }
+
+  button {
+    background: none;
+    border: 1px solid var(--color-border-strong);
+    border-radius: var(--radius-sm);
+    color: var(--color-text);
+    cursor: pointer;
+    font: inherit;
+    font-size: var(--text-sm);
+    padding: var(--space-1) var(--space-3);
+  }
+
+  button:hover:not(:disabled) {
+    background: var(--color-surface-sunken);
+  }
+
+  button:disabled {
+    cursor: progress;
+    opacity: 0.7;
   }
 </style>
