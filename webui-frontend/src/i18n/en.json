@@ -102,7 +102,8 @@
     "buckets": "Your buckets",
     "keys": "Your keys",
     "signOut": "Sign out",
-    "start": "Getting started"
+    "start": "Getting started",
+    "browse": "Browse"
   },
   "profile": {
     "heading": "Your access keys",
@@ -160,7 +161,8 @@
     "bucket": {
       "title": "Register a directory as a bucket",
       "body": "Choose a directory you own and give it a bucket name. That name is how S3 clients address it.",
-      "files": "Your files stay exactly where they are. Registering a directory does not copy or move anything — it makes what is already there reachable over S3."
+      "files": "Your files stay exactly where they are. Registering a directory does not copy or move anything — it makes what is already there reachable over S3.",
+      "action": "Browse and register"
     },
     "client": {
       "title": "Connect a client",
@@ -196,5 +198,37 @@
       "body": "{name} cannot appear, because you already have a bucket called {kept}. Give it another name to use it."
     },
     "newHere": "New here? Start with getting started."
+  },
+  "browse": {
+    "heading": "Browse and register",
+    "jump": "Jump to a path",
+    "go": "Go",
+    "noRoots": "There is nowhere you may browse. Ask your operator for a browse grant.",
+    "empty": "This directory is empty.",
+    "more": "Show more",
+    "register": "Register",
+    "registered": "{name} is registered.",
+    "soon": "It takes a short while before S3 clients can see it.",
+    "inSeconds": "S3 clients can see it in about {seconds} seconds.",
+    "unreadable": "cannot be read",
+    "uid": "uid {uid}",
+    "why": {
+      "noRootHere": "registering is not allowed here",
+      "notYours": "not yours",
+      "alreadyRegistered": "already registered"
+    }
+  },
+  "register": {
+    "heading": "Register {directory} as a bucket",
+    "files": "Your files stay exactly where they are. Registering a directory does not copy or move anything — it makes what is already there reachable over S3.",
+    "name": {
+      "label": "Bucket name",
+      "rule": "3 to 63 characters: lower case letters, digits, dots and dashes, beginning and ending with a letter or a digit.",
+      "tooShort": "Too short: a bucket name is at least 3 characters.",
+      "tooLong": "Too long: a bucket name is at most 63 characters.",
+      "characters": "Only lower case letters, digits, dots and dashes.",
+      "ends": "It has to begin and end with a letter or a digit.",
+      "dots": "Two dots in a row are not allowed."
+    }
   }
 }

@@ -40,8 +40,9 @@
           {/if}
         {:else if step.id === "bucket"}
           <p class="load-bearing">{t("start.bucket.files")}</p>
-          <p class="elsewhere">{t("start.notYet")}</p>
-          <pre><code>s32p register &lt;directory&gt; &lt;name&gt;</code></pre>
+          {#if !step.done}
+            <a class="action" href="/browse" onclick={intercept}>{t("start.bucket.action")}</a>
+          {/if}
         {:else if step.id === "client"}
           {#if s3.endpoint === undefined}
             <p class="elsewhere">{t("start.client.noEndpoint")}</p>

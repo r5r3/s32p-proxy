@@ -24,7 +24,7 @@ export type SiteStrings = {
 
 /** Where this site's S3 clients point, for the snippets of §7.4. Not a string:
  *  deployment configuration, which the portal cannot work out for itself. */
-export type S3Site = { endpoint?: string; region: string };
+export type S3Site = { endpoint?: string; region: string; propagation_secs?: number };
 
 type SiteAnswer = { strings: Record<string, SiteStrings>; s3: S3Site };
 

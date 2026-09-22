@@ -160,6 +160,30 @@ fn query_value(value: &str) -> String {
     out
 }
 
+/// [`BROWSE`] with a query, built from parameters.
+///
+/// Percent-encoded as building a URL from parameters produces — a path's `/` on
+/// the wire as `%2F`. Spelled here rather than in each client, because SigV4
+/// canonicalises what it is given: a client that writes the separators out
+/// literally signs a different string than the service verifies, and is refused
+/// as a bad signature (see the `browse` module's docs).
+pub fn browse(query: &crate::BrowseQuery) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(root) = &query.root {
+        parts.push(format!("root={}", query_value(root)));
+    }
+    if let Some(path) = &query.path {
+        parts.push(format!("path={}", query_value(path)));
+    }
+    if let Some(after) = &query.after {
+        parts.push(format!("after={}", query_value(after)));
+    }
+    if let Some(limit) = query.limit {
+        parts.push(format!("limit={limit}"));
+    }
+    if parts.is_empty() { BROWSE.to_string() } else { format!("{BROWSE}?{}", parts.join("&")) }
+}
+
 /// [`CREDENTIAL`] for one key. Access keys are path-safe by their charset.
 pub fn credential(access_key: &str) -> String {
     CREDENTIAL.replace(ACCESS_KEY, access_key)
@@ -178,6 +202,31 @@ pub fn credential_scope(access_key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_browse_query_is_built_from_parameters_and_encoded() {
+        use crate::BrowseQuery;
+
+        assert_eq!(browse(&BrowseQuery::default()), "/v1/browse");
+        assert_eq!(
+            browse(&BrowseQuery {
+                root: Some("scratch".into()),
+                path: Some("alice/runs".into()),
+                ..BrowseQuery::default()
+            }),
+            // The separator inside `path` is a value, not a separator of the
+            // query: SigV4 signs what is written here.
+            "/v1/browse?root=scratch&path=alice%2Fruns"
+        );
+        assert_eq!(
+            browse(&BrowseQuery {
+                path: Some("/scratch/users/alice".into()),
+                limit: Some(200),
+                ..BrowseQuery::default()
+            }),
+            "/v1/browse?path=%2Fscratch%2Fusers%2Falice&limit=200"
+        );
+    }
 
     #[test]
     fn every_route_is_versioned_and_absolute() {

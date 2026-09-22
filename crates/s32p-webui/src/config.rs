@@ -49,16 +49,25 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct S3 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub endpoint: Option<String>,
+    pub endpoint:         Option<String>,
     /// What a client signs for; the proxy's `server.region`. The classic
     /// default, because that is what the proxy's own documentation calls it.
     #[serde(default = "default_region")]
-    pub region:   String,
+    pub region:           String,
+    /// How long a registration or a share takes to reach S3 clients — the
+    /// proxy's directory cache TTL plus its reconcile interval (§7.7).
+    ///
+    /// The **third** fact in this section the portal cannot read and the proxy
+    /// already knows (§12 Q13). Unset, the pages say that it takes a short
+    /// while rather than inventing a number, which is the one thing worse than
+    /// saying nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub propagation_secs: Option<u32>,
 }
 
 impl Default for S3 {
     fn default() -> Self {
-        Self { endpoint: None, region: default_region() }
+        Self { endpoint: None, region: default_region(), propagation_secs: None }
     }
 }
 
@@ -259,6 +268,9 @@ impl Config {
         if self.s3.region.trim().is_empty() {
             bail!("s3.region must not be empty");
         }
+        if self.s3.propagation_secs == Some(0) {
+            bail!("s3.propagation_secs must not be zero; leave it out if it is not known");
+        }
         // The same spelling rule the client applies, checked before anything
         // binds to a port: an admin URL that is not one is a configuration
         // error, not a login failure.
@@ -414,6 +426,7 @@ admin_api:
         .expect("it parses");
         assert_eq!(configured.s3.endpoint.as_deref(), Some("https://s3.example.org"));
         assert_eq!(configured.s3.region, "eu-central-1");
+        assert!(configured.s3.propagation_secs.is_none(), "unset: a short while, not a number");
 
         let why = parse(
             &MINIMAL.replace("admin_api:", "s3:\n  endpoint: \"s3.example.org\"\nadmin_api:"),

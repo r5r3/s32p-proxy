@@ -16,6 +16,7 @@ const page = (name: string) => name as unknown as Route["component"];
 
 const table: Route[] = [
   { path: "/", component: page("home") },
+  { path: "/browse", component: page("browse"), needsSession: true },
   { path: "/getting-started", component: page("start"), needsSession: true },
   { path: "/profile", component: page("profile"), needsSession: true },
   { path: "/not-entitled", component: page("notEntitled") },
@@ -28,6 +29,7 @@ test("a plain path finds its page, however it is spelled", () => {
   assert.equal(found("/")?.route.component, page("home"));
   assert.equal(found("/profile")?.route.component, page("profile"));
   assert.equal(found("/getting-started")?.route.component, page("start"));
+  assert.equal(found("/browse")?.route.component, page("browse"));
   assert.equal(found("/profile/")?.route.component, page("profile"), "a trailing slash is none");
   assert.equal(found("")?.route.component, page("home"));
 });

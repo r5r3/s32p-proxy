@@ -21,8 +21,8 @@ use http::{HeaderValue, Method, Request, StatusCode, Uri};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
-    ApiError, BucketsResponse, ConflictsResponse, LoginRequest, LoginResponse, RegisterRequest,
-    RegisteredBucket, UnregisteredBucket,
+    ApiError, BrowseQuery, BrowseResponse, BucketsResponse, ConflictsResponse, LoginRequest,
+    LoginResponse, RegisterRequest, RegisteredBucket, UnregisteredBucket,
     credentials::{
         CreateKeyRequest, IssuedKey, KeyView, KeysResponse, PasswordRequest, ScopeRequest,
     },
@@ -358,6 +358,21 @@ impl Client {
         let request = self.signed(token, Method::POST, paths::LOGOUT, Vec::new())?;
         let (status, body) = self.send(request).await?;
         decode_no_content(status, &body)
+    }
+
+    /// `GET /v1/browse`: where the caller may look, and what is in the
+    /// directory they asked for.
+    ///
+    /// One call answers both (web UI design §7.0): the roots are the page's
+    /// picker and its breadcrumb, and a listing comes with them when the query
+    /// named a directory. The absolute form of the query — *jump to path* — is
+    /// resolved by the service, so no client repeats its prefix matching.
+    pub async fn browse(
+        &self,
+        credentials: &Credentials,
+        query: &BrowseQuery,
+    ) -> Result<BrowseResponse, ClientError> {
+        self.get(credentials, &paths::browse(query)).await
     }
 
     /// `GET /v1/credentials/self`: the caller's keys, never a secret.

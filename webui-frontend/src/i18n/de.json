@@ -102,7 +102,8 @@
     "buckets": "Ihre Buckets",
     "keys": "Ihre Schlüssel",
     "signOut": "Abmelden",
-    "start": "Erste Schritte"
+    "start": "Erste Schritte",
+    "browse": "Durchsuchen"
   },
   "profile": {
     "heading": "Ihre Zugangsschlüssel",
@@ -160,7 +161,8 @@
     "bucket": {
       "title": "Ein Verzeichnis als Bucket registrieren",
       "body": "Wählen Sie ein Verzeichnis, das Ihnen gehört, und geben Sie ihm einen Bucket-Namen. Unter diesem Namen sprechen S3-Clients es an.",
-      "files": "Ihre Dateien bleiben genau dort, wo sie sind. Das Registrieren eines Verzeichnisses kopiert und verschiebt nichts — es macht das, was ohnehin schon da ist, über S3 erreichbar."
+      "files": "Ihre Dateien bleiben genau dort, wo sie sind. Das Registrieren eines Verzeichnisses kopiert und verschiebt nichts — es macht das, was ohnehin schon da ist, über S3 erreichbar.",
+      "action": "Durchsuchen und registrieren"
     },
     "client": {
       "title": "Einen Client verbinden",
@@ -196,5 +198,37 @@
       "body": "{name} kann nicht erscheinen, weil Sie bereits einen Bucket namens {kept} haben. Geben Sie ihm einen anderen Namen, um ihn zu verwenden."
     },
     "newHere": "Neu hier? Beginnen Sie mit den ersten Schritten."
+  },
+  "browse": {
+    "heading": "Durchsuchen und registrieren",
+    "jump": "Zu einem Pfad springen",
+    "go": "Los",
+    "noRoots": "Es gibt nichts, was Sie durchsuchen dürfen. Fragen Sie Ihren Betreiber nach einer Browse-Berechtigung.",
+    "empty": "Dieses Verzeichnis ist leer.",
+    "more": "Mehr anzeigen",
+    "register": "Registrieren",
+    "registered": "{name} ist registriert.",
+    "soon": "Es dauert einen Moment, bis S3-Clients ihn sehen.",
+    "inSeconds": "S3-Clients sehen ihn in etwa {seconds} Sekunden.",
+    "unreadable": "nicht lesbar",
+    "uid": "uid {uid}",
+    "why": {
+      "noRootHere": "hier ist Registrieren nicht erlaubt",
+      "notYours": "gehört Ihnen nicht",
+      "alreadyRegistered": "bereits registriert"
+    }
+  },
+  "register": {
+    "heading": "{directory} als Bucket registrieren",
+    "files": "Ihre Dateien bleiben genau dort, wo sie sind. Das Registrieren eines Verzeichnisses kopiert und verschiebt nichts — es macht das, was ohnehin schon da ist, über S3 erreichbar.",
+    "name": {
+      "label": "Bucket-Name",
+      "rule": "3 bis 63 Zeichen: Kleinbuchstaben, Ziffern, Punkte und Bindestriche, beginnend und endend mit einem Buchstaben oder einer Ziffer.",
+      "tooShort": "Zu kurz: ein Bucket-Name hat mindestens 3 Zeichen.",
+      "tooLong": "Zu lang: ein Bucket-Name hat höchstens 63 Zeichen.",
+      "characters": "Nur Kleinbuchstaben, Ziffern, Punkte und Bindestriche.",
+      "ends": "Er muss mit einem Buchstaben oder einer Ziffer beginnen und enden.",
+      "dots": "Zwei Punkte hintereinander sind nicht erlaubt."
+    }
   }
 }

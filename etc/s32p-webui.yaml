@@ -58,6 +58,10 @@ s3:
   # better than a snippet that looks ready and is not.
   #endpoint: "https://s3.example.org"
   region: us-east-1
+  # How long a registration or a share takes to reach S3 clients: the proxy's
+  # directory cache TTL plus its reconcile interval. Unset, the pages say it
+  # takes a short while rather than inventing a number.
+  #propagation_secs: 90
 
 admin_api:
   url: "https://admin.example.org:8081"

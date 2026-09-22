@@ -549,3 +549,69 @@ def test_a_key_is_confined_to_a_bucket_and_given_everything_back(portal):
             json={"password": portal.password},
             headers=csrf_of(session),
         )
+
+
+@pytest.mark.requires_openbao
+def test_the_portal_answers_where_this_person_may_browse(portal):
+    """The roots alone, which `admind` answers from the directory without
+    asking a proxy anything — so this works at a level that runs none."""
+    session = _signed_in(portal)
+
+    looked = session.get(url(portal, "/api/browse"))
+    assert looked.status_code == 200, looked.text
+    assert looked.headers["cache-control"] == "no-store"
+    roots = looked.json()["roots"]
+    assert [root["name"] for root in roots] == ["dev-browse"], roots
+    assert roots[0]["grant"] == "browse_register", "the dev stack grants registering"
+    # Nothing was asked for, so nothing is listed.
+    assert "listing" not in looked.json()
+
+    # A parameter this route does not have is refused here, before anything is
+    # signed and sent.
+    unknown = session.get(url(portal, "/api/browse?depth=3"))
+    assert unknown.status_code == 400, unknown.text
+    assert unknown.json()["error"] == "malformed_request"
+
+    # And the query reaches `admind` as a query: a root it knows gets as far as
+    # asking a proxy — which this level does not run — while one it does not
+    # know is refused by name. That difference is the whole of the evidence
+    # that the parameters survived the relay and the signature, since SigV4
+    # signs the query string and a separator written where a value belongs
+    # would be a signature `admind` will not verify.
+    known = session.get(url(portal, "/api/browse?root=dev-browse&path=projects"))
+    assert known.status_code == 503, known.text
+    assert known.json()["error"] == "browse_unavailable"
+
+    for missing in ["?root=nope", "?path=%2Fnowhere"]:
+        answer = session.get(url(portal, f"/api/browse{missing}"))
+        assert answer.status_code == 404, f"{missing}: {answer.text}"
+        assert answer.json()["error"] == "not_found"
+
+    anonymous = browser(portal)
+    refused = anonymous.get(url(portal, "/api/browse"))
+    assert refused.status_code == 401 and refused.json()["error"] == "invalid_credentials"
+
+
+@pytest.mark.requires_openbao
+def test_what_registering_refuses_before_it_relays_anything(portal):
+    """Registration needs the proxy to prove the directory is the caller's, and
+    this stack runs none — so what is checked here is what the portal itself
+    refuses, which is the part that must not depend on a proxy being up."""
+    session = _signed_in(portal)
+    body = {
+        "data_path": str(portal.root / "browse" / "archive"),
+        "name": "archive",
+        "password": portal.password,
+    }
+
+    forged = session.post(url(portal, "/api/buckets"), json=body)
+    assert forged.status_code == 400 and forged.json()["error"] == "malformed_request"
+
+    empty = session.post(
+        url(portal, "/api/buckets"), json={**body, "password": ""}, headers=csrf_of(session)
+    )
+    assert empty.status_code == 403 and empty.json()["error"] == "invalid_password"
+
+    anonymous = browser(portal)
+    out = anonymous.post(url(portal, "/api/buckets"), json=body)
+    assert out.status_code == 401 and out.json()["error"] == "invalid_credentials"

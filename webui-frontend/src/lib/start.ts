@@ -30,7 +30,7 @@ export function steps(keys: KeysResponse | null, buckets: BucketsResponse | null
       id: "bucket",
       done: buckets !== null && buckets.buckets.some((bucket) => bucket.owned),
       optional: false,
-      here: false,
+      here: true,
     },
     {
       // "Connect a client" is checkable because the directory records when a
