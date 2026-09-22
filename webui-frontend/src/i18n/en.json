@@ -180,7 +180,6 @@
     "refresh": "Refresh",
     "refreshing": "Refreshing…",
     "none": "You have no buckets, and nothing has been shared with you.",
-    "notYet": "Not in the portal yet. On a login node:",
     "yours": "Yours",
     "shared": "Shared with you",
     "readOnly": "Read only",
@@ -197,7 +196,8 @@
       "badge": "needs a name",
       "body": "{name} cannot appear, because you already have a bucket called {kept}. Give it another name to use it."
     },
-    "newHere": "New here? Start with getting started."
+    "newHere": "New here? Start with getting started.",
+    "giveAName": "Give it a name"
   },
   "browse": {
     "heading": "Browse and register",
@@ -232,5 +232,51 @@
       "ends": "It has to begin and end with a letter or a digit.",
       "dots": "Two dots in a row are not allowed."
     }
+  },
+  "bucket": {
+    "notFound": "No such bucket",
+    "notFoundBody": "It is not one of yours, and nobody has shared it with you — or its name has changed since this page was opened.",
+    "back": "Back to your buckets",
+    "path": "Directory"
+  },
+  "share": {
+    "heading": "Shared with",
+    "none": "This bucket is not shared with anybody.",
+    "add": "Share with somebody",
+    "dialogHeading": "Share {bucket}",
+    "to": "Person or group",
+    "toHint": "A name is a person. For a group, write group: and its name.",
+    "notARecipient": "Write a person's name, or group: and a group's name.",
+    "access": "They may",
+    "readOnly": "Read",
+    "readWrite": "Read and write",
+    "asLabel": "They will see it as",
+    "asHint": "Leave this empty to offer them the bucket's own name.",
+    "as": "as {name}",
+    "checking": "Checking…",
+    "free": "{name} is free for them.",
+    "taken": "{name} is taken for them — they already have a bucket under it.",
+    "trySuggestion": "Use {name}",
+    "revoke": "Withdraw",
+    "shared": "Shared.",
+    "revoked": "Withdrawn.",
+    "nowVisible": "They see it now.",
+    "withinSeconds": "It reaches them within {seconds} seconds.",
+    "notMadeHere": "This grant was not made in the portal. You can withdraw it, but not make it again here.",
+    "kind": {
+      "user": "{name}",
+      "group": "the group {name}",
+      "uid": "uid {name}",
+      "key": "the key {name}"
+    }
+  },
+  "alias": {
+    "heading": "Your name for this bucket",
+    "explain": "Your own name outranks the one the share offers, and only your own buckets outrank it. Nobody else sees it.",
+    "name": "Name",
+    "save": "Save",
+    "remove": "Remove",
+    "saved": "Saved.",
+    "removed": "Removed."
   }
 }

@@ -19,7 +19,7 @@ use s32p_api::{ApiError, Client, ClientError, Credentials, ErrorCode, LoginReque
 use serde::Deserialize;
 
 use crate::{
-    buckets, keys,
+    buckets, keys, shares,
     ratelimit::{Edge, Verdict},
     server::PeerAddr,
     session::{Session, Sessions},
@@ -76,6 +76,7 @@ pub fn routes(state: WebState) -> Router {
         .route("/theme/{*path}", get(theme_file))
         .merge(keys::routes())
         .merge(buckets::routes())
+        .merge(shares::routes())
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
 }

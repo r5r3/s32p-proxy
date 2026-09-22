@@ -11,6 +11,10 @@ the signature is descriptive on that route (design §4.1).
 
 from __future__ import annotations
 
+import grp
+import os
+import re
+
 import pytest
 import requests
 
@@ -615,3 +619,123 @@ def test_what_registering_refuses_before_it_relays_anything(portal):
     anonymous = browser(portal)
     out = anonymous.post(url(portal, "/api/buckets"), json=body)
     assert out.status_code == 401 and out.json()["error"] == "invalid_credentials"
+
+
+#: What a group name has to be to stand as an ACL principal, and so as the
+#: recipient of a share. Real systems have groups this excludes — "domain
+#: users", with a space, is one — and the contract refuses them by charset,
+#: because a recipient goes into a signed URL path.
+GROUP_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$")
+
+
+def _a_group_other_than(required: str) -> str:
+    """A real group of the running user that `admind` will share with."""
+    for gid in os.getgroups():
+        try:
+            name = grp.getgrgid(gid).gr_name
+        except KeyError:
+            continue
+        # Not the one that gates logging in: `admind` refuses it outright,
+        # because sharing with everyone who may log in is not a share.
+        if name != required and GROUP_NAME.match(name):
+            return name
+    pytest.skip("the runner is in no group a share could be made to")
+
+
+@pytest.mark.requires_openbao
+def test_a_bucket_is_shared_and_the_share_withdrawn_through_the_portal(portal):
+    """§7.2 through the browser's own API: the name check before the password,
+    the share, and the withdrawal — which carries no password, because taking
+    access away is not something to hold somebody's password over."""
+    session = _signed_in(portal)
+    mine = "bkt-data"
+
+    # A group this system really has, and not the one that gates logging in:
+    # `admind` resolves a recipient, and it refuses the `required_group`
+    # outright — sharing with everyone who may log in is not a share.
+    to = f"group:{_a_group_other_than(portal.required_group)}"
+
+    # The check changes nothing and asks for nothing: it is what makes a name
+    # conflict visible before anybody types a password.
+    checked = session.get(url(portal, f"/api/buckets/{mine}/shares/check"), params={"to": to})
+    assert checked.status_code == 200, checked.text
+    assert checked.json()["name"], checked.text
+
+    shared = session.post(
+        url(portal, f"/api/buckets/{mine}/shares"),
+        json={"to": to, "access": "read_only", "password": portal.password},
+        headers=csrf_of(session),
+    )
+    assert shared.status_code == 200, shared.text
+    assert shared.json()["share"]["to"] == to
+    assert shared.json()["visible_within_secs"] >= 0
+
+    listed = session.get(url(portal, f"/api/buckets/{mine}/shares"))
+    assert listed.status_code == 200, listed.text
+    assert to in [entry["to"] for entry in listed.json()["shares"]]
+
+    gone = session.delete(url(portal, f"/api/buckets/{mine}/shares/{to}"), headers=csrf_of(session))
+    assert gone.status_code == 200, gone.text
+    assert gone.json()["to"] == to
+    listed = session.get(url(portal, f"/api/buckets/{mine}/shares"))
+    assert to not in [entry["to"] for entry in listed.json()["shares"]]
+
+
+@pytest.mark.requires_openbao
+def test_what_the_share_routes_refuse_before_they_relay_anything(portal):
+    """A bucket id and a recipient both go into a **signed path** that is built
+    by substitution, not by escaping — so a value that is not one path segment
+    must never get that far."""
+    session = _signed_in(portal)
+
+    for aimed in ["..", "..%2Fcredentials", "a%2Fb"]:
+        answer = session.get(url(portal, f"/api/buckets/{aimed}/shares"))
+        assert answer.status_code in (404, 405), f"{aimed}: {answer.status_code} {answer.text}"
+
+    # A recipient that is not one: the same answer as a grant that is not there,
+    # so nothing here says which recipients exist.
+    for aimed in ["nonsense", "user%3Aa%2Fb", "user%3Aa%3Fx%3D1"]:
+        answer = session.delete(
+            url(portal, f"/api/buckets/bkt-data/shares/{aimed}"), headers=csrf_of(session)
+        )
+        assert answer.status_code in (404, 405), f"{aimed}: {answer.status_code} {answer.text}"
+
+    # Sharing carries a password; an empty one never leaves the building.
+    empty = session.post(
+        url(portal, "/api/buckets/bkt-data/shares"),
+        json={"to": "user:someone", "access": "read_only", "password": ""},
+        headers=csrf_of(session),
+    )
+    assert empty.status_code == 403 and empty.json()["error"] == "invalid_password"
+
+    forged = session.post(
+        url(portal, "/api/buckets/bkt-data/shares"),
+        json={"to": "user:someone", "access": "read_only", "password": portal.password},
+    )
+    assert forged.status_code == 400 and forged.json()["error"] == "malformed_request"
+
+
+@pytest.mark.requires_openbao
+def test_a_shadowed_bucket_is_given_a_name_and_the_name_taken_back(portal):
+    """§7.3's rename, which is an alias: no password, because it changes what
+    one person sees and reaches nobody else."""
+    session = _signed_in(portal)
+    hidden = "bkt-conflict"
+
+    named = session.put(
+        url(portal, f"/api/aliases/{hidden}"),
+        json={"name": "their-data"},
+        headers=csrf_of(session),
+    )
+    assert named.status_code == 200, named.text
+    assert named.json()["name"] == "their-data"
+
+    # It is a bucket now rather than a conflict.
+    body = session.get(url(portal, "/api/buckets")).json()
+    assert "their-data" in [bucket["name"] for bucket in body["buckets"]]
+    assert hidden not in [conflict["bucket_id"] for conflict in body["conflicts"]]
+
+    dropped = session.delete(url(portal, f"/api/aliases/{hidden}"), headers=csrf_of(session))
+    assert dropped.status_code == 200, dropped.text
+    body = session.get(url(portal, "/api/buckets")).json()
+    assert hidden in [conflict["bucket_id"] for conflict in body["conflicts"]], "shadowed again"

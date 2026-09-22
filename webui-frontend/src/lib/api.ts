@@ -58,7 +58,7 @@ export const postJson = <T>(path: string, body: unknown): Promise<Answer<T>> =>
   send<T>("POST", path, body);
 export const putJson = <T>(path: string, body: unknown): Promise<Answer<T>> =>
   send<T>("PUT", path, body);
-export const deleteJson = <T>(path: string, body: unknown): Promise<Answer<T>> =>
+export const deleteJson = <T>(path: string, body?: unknown): Promise<Answer<T>> =>
   send<T>("DELETE", path, body);
 
 async function failure(answer: Response): Promise<Failure> {

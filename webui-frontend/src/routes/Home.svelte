@@ -17,6 +17,7 @@
   import { t } from "../lib/i18n.svelte";
   import { ordered, reaching } from "../lib/reach";
   import { intercept } from "../lib/router.svelte";
+  import { setAlias } from "../lib/shares";
   import { session } from "../lib/session.svelte";
   import { settled, steps } from "../lib/start";
   import { load, store } from "../lib/store.svelte";
@@ -28,6 +29,26 @@
   });
 
   const list = $derived(steps(store.keys, store.buckets));
+
+  /** What has been typed into each conflict's rename box. */
+  let names = $state<Record<string, string>>({});
+  let renaming = $state<string | null>(null);
+
+  async function rename(event: SubmitEvent, bucketId: string): Promise<void> {
+    event.preventDefault();
+    const chosen = (names[bucketId] ?? "").trim();
+    if (chosen === "") return;
+    renaming = bucketId;
+    const answer = await setAlias(bucketId, chosen);
+    renaming = null;
+    if (!answer.ok) {
+      store.trouble = answer.failure.message;
+      return;
+    }
+    // It has a name now, so it is a bucket rather than a conflict: the list
+    // says so once it is read again.
+    await load();
+  }
   const buckets = $derived(ordered(store.buckets?.buckets ?? []));
   const conflicts = $derived(store.buckets?.conflicts ?? []);
   const keys = $derived(store.keys?.keys ?? []);
@@ -99,7 +120,9 @@
             {@const reach = reachedBy(bucket.bucket_id)}
             <li>
               <div class="name">
-                <h2>{bucket.name}</h2>
+                <h2>
+                  <a href="/buckets/{bucket.bucket_id}" onclick={intercept}>{bucket.name}</a>
+                </h2>
                 <span class="tag">
                   {bucket.owned ? t("buckets.yours") : t("buckets.shared")}
                 </span>
@@ -143,8 +166,20 @@
                 {" "}{t("buckets.ownedBy", { owner: owner(conflict) })}
                 {#if source !== null}{" "}{source}{/if}
               </p>
-              <p class="elsewhere">{t("buckets.notYet")}</p>
-              <pre><code>s32p alias {conflict.bucket_id} &lt;name&gt;</code></pre>
+              <!-- Inline, as §7.3 asks: the name is the only thing to decide
+                   and the page should not send anybody elsewhere to decide it. -->
+              <form onsubmit={(event) => void rename(event, conflict.bucket_id)}>
+                <label for="rename-{conflict.bucket_id}">{t("buckets.giveAName")}</label>
+                <div class="rename">
+                  <input
+                    id="rename-{conflict.bucket_id}"
+                    bind:value={names[conflict.bucket_id]}
+                    autocapitalize="none"
+                    spellcheck="false"
+                  />
+                  <button type="submit" disabled={renaming !== null}>{t("alias.save")}</button>
+                </div>
+              </form>
             </li>
           {/each}
         </ul>
@@ -219,19 +254,36 @@
     overflow-wrap: anywhere;
   }
 
-  .elsewhere {
+  label {
     color: var(--color-text-muted);
+    display: block;
     font-size: var(--text-sm);
+    font-weight: 600;
     margin: var(--space-3) 0 var(--space-2);
   }
 
-  pre {
-    background: var(--color-surface-sunken);
-    border: 1px solid var(--color-border);
+  .rename {
+    display: flex;
+    gap: var(--space-2);
+    max-width: var(--measure);
+  }
+
+  .rename input {
+    background: var(--color-surface);
+    border: 1px solid var(--color-border-strong);
     border-radius: var(--radius-sm);
-    margin: 0;
-    overflow-x: auto;
+    color: var(--color-text);
+    font: inherit;
     padding: var(--space-2) var(--space-3);
+    width: 100%;
+  }
+
+  .rename button {
+    white-space: nowrap;
+  }
+
+  h2 a {
+    text-decoration: none;
   }
 
   button {

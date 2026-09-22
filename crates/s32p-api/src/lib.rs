@@ -69,12 +69,14 @@ pub use error::{ApiError, ErrorCode};
 /// a dependency of its own on `s32p-directory` — and cannot pick a different
 /// version of them than the contract's.
 ///
-/// `validate_access_key` is here for the same reason and one more: a client
-/// that puts an access key in a path needs it. [`paths::credential`] and its
-/// two neighbours substitute the name into the path and do not escape it, so a
-/// name outside this character set could aim a signed request at another
-/// route.
-pub use s32p_directory::{AccessLevel, BrowseGrant, NameSource, Principal, validate_access_key};
+/// `validate_access_key` and `validate_bucket_id` are here for the same reason
+/// and one more: a client that puts either in a path needs it.
+/// [`paths::credential`], [`paths::bucket`] and their neighbours substitute the
+/// value into the path and do not escape it, so one outside this character set
+/// could aim a signed request at another route.
+pub use s32p_directory::{
+    AccessLevel, BrowseGrant, NameSource, Principal, validate_access_key, validate_bucket_id,
+};
 pub use shares::{
     AliasRequest, AliasResult, NotARecipient, Recipient, RevokedShare, ShareCheckQuery,
     ShareCheckResponse, ShareEntry, ShareRequest, ShareResult, SharesResponse,

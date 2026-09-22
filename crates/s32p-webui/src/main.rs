@@ -15,6 +15,7 @@ mod keys;
 mod ratelimit;
 mod server;
 mod session;
+mod shares;
 mod statics;
 mod theme;
 mod tls;

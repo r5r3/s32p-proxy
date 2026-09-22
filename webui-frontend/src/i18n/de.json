@@ -180,7 +180,6 @@
     "refresh": "Aktualisieren",
     "refreshing": "Wird aktualisiert …",
     "none": "Sie haben keine Buckets, und es wurde nichts mit Ihnen geteilt.",
-    "notYet": "Im Portal noch nicht möglich. Auf einem Login-Knoten:",
     "yours": "Ihrer",
     "shared": "Mit Ihnen geteilt",
     "readOnly": "Nur lesen",
@@ -197,7 +196,8 @@
       "badge": "braucht einen Namen",
       "body": "{name} kann nicht erscheinen, weil Sie bereits einen Bucket namens {kept} haben. Geben Sie ihm einen anderen Namen, um ihn zu verwenden."
     },
-    "newHere": "Neu hier? Beginnen Sie mit den ersten Schritten."
+    "newHere": "Neu hier? Beginnen Sie mit den ersten Schritten.",
+    "giveAName": "Geben Sie ihm einen Namen"
   },
   "browse": {
     "heading": "Durchsuchen und registrieren",
@@ -232,5 +232,51 @@
       "ends": "Er muss mit einem Buchstaben oder einer Ziffer beginnen und enden.",
       "dots": "Zwei Punkte hintereinander sind nicht erlaubt."
     }
+  },
+  "bucket": {
+    "notFound": "Kein solcher Bucket",
+    "notFoundBody": "Er gehört Ihnen nicht, und niemand hat ihn mit Ihnen geteilt — oder sein Name hat sich geändert, seit diese Seite geöffnet wurde.",
+    "back": "Zurück zu Ihren Buckets",
+    "path": "Verzeichnis"
+  },
+  "share": {
+    "heading": "Geteilt mit",
+    "none": "Dieser Bucket ist mit niemandem geteilt.",
+    "add": "Mit jemandem teilen",
+    "dialogHeading": "{bucket} teilen",
+    "to": "Person oder Gruppe",
+    "toHint": "Ein Name ist eine Person. Für eine Gruppe schreiben Sie group: und ihren Namen.",
+    "notARecipient": "Schreiben Sie den Namen einer Person, oder group: und den Namen einer Gruppe.",
+    "access": "Sie dürfen",
+    "readOnly": "Lesen",
+    "readWrite": "Lesen und schreiben",
+    "asLabel": "Sie sehen ihn als",
+    "asHint": "Leer lassen, um ihnen den eigenen Namen des Buckets anzubieten.",
+    "as": "als {name}",
+    "checking": "Wird geprüft …",
+    "free": "{name} ist bei ihnen frei.",
+    "taken": "{name} ist bei ihnen belegt — sie haben bereits einen Bucket unter diesem Namen.",
+    "trySuggestion": "{name} verwenden",
+    "revoke": "Zurückziehen",
+    "shared": "Geteilt.",
+    "revoked": "Zurückgezogen.",
+    "nowVisible": "Sie sehen es jetzt.",
+    "withinSeconds": "Es erreicht sie innerhalb von {seconds} Sekunden.",
+    "notMadeHere": "Diese Berechtigung wurde nicht im Portal erteilt. Sie können sie zurückziehen, aber hier nicht erneut erteilen.",
+    "kind": {
+      "user": "{name}",
+      "group": "die Gruppe {name}",
+      "uid": "uid {name}",
+      "key": "der Schlüssel {name}"
+    }
+  },
+  "alias": {
+    "heading": "Ihr Name für diesen Bucket",
+    "explain": "Ihr eigener Name geht dem Namen vor, den die Freigabe anbietet; nur Ihre eigenen Buckets gehen ihm vor. Niemand sonst sieht ihn.",
+    "name": "Name",
+    "save": "Speichern",
+    "remove": "Entfernen",
+    "saved": "Gespeichert.",
+    "removed": "Entfernt."
   }
 }

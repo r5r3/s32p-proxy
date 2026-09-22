@@ -7,6 +7,7 @@
 import type { Route } from "../lib/router.svelte";
 
 import Browse from "./Browse.svelte";
+import Bucket from "./Bucket.svelte";
 import Home from "./Home.svelte";
 import NotEntitled from "./NotEntitled.svelte";
 import Profile from "./Profile.svelte";
@@ -18,6 +19,9 @@ export const routes: Route[] = [
   // once there is.
   { path: "/", component: Home },
   { path: "/browse", component: Browse, needsSession: true },
+  // The address carries the bucket id, which is what every route that acts on
+  // a bucket is built from.
+  { path: "/buckets/:id", component: Bucket, needsSession: true },
   { path: "/getting-started", component: Start, needsSession: true },
   { path: "/profile", component: Profile, needsSession: true },
   // Public, and it has to be: the person's password was right and `admind`
