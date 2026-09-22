@@ -904,6 +904,25 @@ git submodule update --init --recursive
 cargo build
 ```
 
+`cargo build` is the whole build for everything but the web UI, which also has
+a frontend to compile. That part is driven from the root `pixi.toml`, which
+pins Node so two machines build it the same way:
+
+```bash
+pixi run build          # frontend, then cargo build
+pixi run webui-dev      # the Vite dev server, against a running backend
+pixi run release        # refuses to ship a binary without a built frontend
+pixi run check          # the two rules below, and they can fail
+```
+
+`pixi run check` is `check-theme` and `check-i18n`. The first rejects a colour
+or a typeface written anywhere but the token file, and a palette that covers
+light but not dark — including a site's own theme, if you point it at one:
+`pixi run check-theme -- /etc/s32p-webui/theme`. The second holds both
+translation catalogues to the same set of keys, the same interpolations, and to
+every error code the admin API can answer with. Neither needs the frontend to
+exist yet; both say so and pass until it does.
+
 ---
 
 ## Running (development)

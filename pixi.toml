@@ -1,0 +1,39 @@
+[workspace]
+authors = ["Robert Redl <robert.redl@lmu.de>"]
+channels = ["conda-forge"]
+name = "s32p-proxy"
+platforms = ["linux-64"]
+version = "0.1.0"
+description = "Build and development tasks: the web UI's frontend toolchain, and the checks that keep theming and translation from rotting."
+
+# This manifest is for *building* and *checking*. The test harness keeps its own
+# (`tests-integration/pixi.toml`) with the S3-client matrix in it, so somebody
+# who only wants to build a stylesheet does not solve an environment containing
+# `restic`, `rclone` and `mountpoint-s3`.
+#
+# Node comes from conda-forge and is pinned here, so two developers build the
+# frontend with the same toolchain and nobody needs a system Node or `nvm`.
+
+[tasks]
+# `npm ci` over the committed lockfile — the reproducible install. `npm install`
+# is not, and would rewrite the lockfile as a side effect of building.
+webui-install = { cmd = "npm ci", cwd = "webui-frontend" }
+webui-build   = { cmd = "npm run build", cwd = "webui-frontend", depends-on = ["webui-install"] }
+webui-dev     = { cmd = "npm run dev", cwd = "webui-frontend", depends-on = ["webui-install"] }
+
+# The whole product. `cargo build` on its own still works for everyone touching
+# only the proxy: the frontend dependency lives here, not in a `build.rs`.
+build = { cmd = "cargo build", depends-on = ["webui-build"] }
+
+# A release binary must not ship the "the frontend is not built" placeholder,
+# which is the one way the two-artifact hazard can reappear.
+release = { cmd = "node scripts/check-dist.mjs && cargo build --release", depends-on = ["webui-build"] }
+
+# The two rules that are unenforceable as prose. Both are runnable by hand
+# today and are what a hook or a pipeline would call if either ever arrives.
+check-theme = "node scripts/check-theme.mjs"   # design §6.2
+check-i18n  = "node scripts/check-i18n.mjs"    # design §6.3
+check       = { depends-on = ["check-theme", "check-i18n"] }
+
+[dependencies]
+nodejs = ">=26,<27"
