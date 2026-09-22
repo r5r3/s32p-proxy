@@ -35,8 +35,15 @@ a no-op rebuild is fast enough that the dependency is always on.
 pixi run stack                      # OpenBao + proxy + admind + portal, seeded, until Ctrl-C
 pixi run stack -- --level login     # admind + portal; no `bao` needed, ~3 seconds
 pixi run stack -- --no-webui        # only the services behind the portal
+pixi run stack -- --theme-dir ~/site-theme   # serve a site theme (§6.2)
 pixi run stack -- --dir /tmp/mine   # where it lives (default /tmp/s32p-dev-$USER)
 ```
+
+A site theme is never in this repository. Keep the directory outside the
+checkout and name it in `dev-stack.env` (`S32P_DEV_THEME_DIR`), which is
+gitignored, or pass `--theme-dir`; the banner and `stack.json` say which theme
+is in use. `crates/s32p-webui/tests/fixtures/theme/` is the deliberately
+synthetic one the tests use, and it is the shape a real one takes.
 
 `s32p_test/stack.py` composes the same pieces the fixtures do and keeps them
 up, so the system somebody develops the web UI against is the system the suite

@@ -14,7 +14,12 @@ from __future__ import annotations
 import pytest
 import requests
 
+from s32p_test.paths import REPO_ROOT
 from s32p_test.stack import Stack
+
+#: A theme that is obviously nobody's, kept with the crate's other test
+#: fixtures. A real site theme is never in this repository (design §6.2).
+FIXTURE_THEME = REPO_ROOT / "crates" / "s32p-webui" / "tests" / "fixtures" / "theme"
 
 
 @pytest.fixture(scope="module")
@@ -160,3 +165,75 @@ def test_a_bookmarked_page_is_the_spa_and_an_unknown_api_route_is_not(stack):
     missing = session.get(url(stack, "/api/nothing"))
     assert missing.status_code == 404
     assert missing.json()["error"] == "not_found"
+
+
+@pytest.fixture(scope="module")
+def themed(tmp_path_factory):
+    """A portal serving a site theme, as a deployment with `theme.dir` does."""
+    with Stack(
+        root=tmp_path_factory.mktemp("themed") / "stack",
+        level="login",
+        theme_dir=FIXTURE_THEME,
+    ) as stack:
+        yield stack
+
+
+def test_a_site_theme_overrides_file_by_file_and_the_rest_falls_back(themed):
+    session = browser(themed)
+
+    css = session.get(url(themed, "/theme/theme.css"))
+    assert css.status_code == 200
+    assert css.headers["content-type"].startswith("text/css")
+    assert "#ff00ff" in css.text, "the site's own stylesheet"
+    assert css.headers["content-security-policy"] == "sandbox"
+
+    # The fixture has a logo and no favicon: one is the site's, the other the
+    # built-in one. That is the whole of "a theme is a patch, not a fork".
+    assert "EXAMPLE" in session.get(url(themed, "/theme/logo.svg")).text
+    favicon = session.get(url(themed, "/theme/favicon.svg"))
+    assert favicon.status_code == 200 and "EXAMPLE" not in favicon.text
+
+
+def test_the_theme_directory_serves_nothing_it_should_not(themed):
+    session = browser(themed)
+    for path in (
+        "/theme/..%2F..%2Fetc%2Fpasswd",  # out of the directory
+        "/theme/theme.toml",              # configuration, read at startup
+        "/theme/index.html",              # would be same-origin with the session
+        "/theme/notes.txt",
+    ):
+        answer = session.get(url(themed, path))
+        assert answer.status_code == 404, f"{path} answered {answer.status_code}"
+
+
+def test_the_site_speaks_for_itself_in_both_languages(themed):
+    strings = browser(themed).get(url(themed, "/api/site")).json()
+
+    assert strings["de"]["product_name"] == "Example Object Store"
+    assert strings["en"]["product_name"] == "Example Object Store", "language-neutral"
+    assert "Gruppenleitung" in strings["de"]["entitlement_hint"]
+    assert "group leader" in strings["en"]["entitlement_hint"]
+    assert strings["en"]["support_url"] == "mailto:storage@example.org"
+
+
+def test_without_a_theme_the_built_in_one_is_served(stack):
+    """The public default is a complete theme, not a placeholder — it is what
+    every deployment that configures nothing gets."""
+    session = browser(stack)
+    for path, kind in (("/theme/theme.css", "text/css"), ("/theme/logo.svg", "image/svg+xml")):
+        answer = session.get(url(stack, path))
+        assert answer.status_code == 200, path
+        assert answer.headers["content-type"].startswith(kind)
+
+    # And no site has spoken, so the SPA falls back to its own catalogues.
+    assert browser(stack).get(url(stack, "/api/site")).json() == {"de": {}, "en": {}}
+
+
+def test_the_site_stylesheet_is_the_last_one_in_the_document(stack):
+    """A theme that loads before the bundle's tokens overrides nothing: the
+    order in the document is the mechanism (design §6.2)."""
+    page = stack.frontend_is_built and browser(stack).get(url(stack, "/")).text
+    if not page:
+        pytest.skip("this build carries no frontend")
+    assert "/assets/" in page, "the built document links the bundle's stylesheet"
+    assert page.index("/theme/theme.css") > page.rindex("/assets/")

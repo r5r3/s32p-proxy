@@ -29,6 +29,24 @@ login:
   # used as it was accepted, which is right unless a reverse proxy sits here.
   trusted_proxies: []
 
+theme:
+  # Optional. Unset serves the built-in theme. What this directory provides
+  # overrides it file by file; what it does not, falls back — a site that ships
+  # only theme.css and a logo still has a favicon.
+  #
+  #   /etc/s32p/theme/
+  #     theme.css      token overrides — all three blocks, light and both darks
+  #     logo.svg
+  #     favicon.svg
+  #     fonts/*.woff2  a licensed typeface belongs here, not in any repository
+  #     theme.toml     product name, footer, support and imprint links, and the
+  #                    entitlement hint, per language; read at startup, never served
+  #
+  # Served with an allow-list of extensions, a fixed content type each, the
+  # path confined to this directory, and `Content-Security-Policy: sandbox`.
+  # `.html` is never served from here.
+  #dir: /etc/s32p/theme
+
 admin_api:
   url: "https://admin.example.org:8081"
   # Not optional in practice: admind's certificate comes from the site CA, and

@@ -14,6 +14,7 @@ mod ratelimit;
 mod server;
 mod session;
 mod statics;
+mod theme;
 mod tls;
 
 use std::sync::Arc;
@@ -78,6 +79,7 @@ fn main() -> Result<()> {
     let service = cfg.admin_api.credentials()?;
     let trust = cfg.admin_api.trust()?;
     let tls = tls::server_config(&cfg.server.tls)?;
+    let theme = theme::Theme::load(cfg.theme.dir.as_deref())?;
     let client = s32p_api::Client::new(&cfg.admin_api.url, trust)
         .context("build the admin API client")?;
 
@@ -108,6 +110,7 @@ fn main() -> Result<()> {
         sessions: Arc::clone(&sessions),
         edge: Arc::clone(&edge),
         trusted_proxies: Arc::new(cfg.login.trusted_proxies.clone()),
+        theme: Arc::new(theme),
     };
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -143,6 +146,7 @@ fn main() -> Result<()> {
             bind = %cfg.server.bind,
             admin_api = %state.client.base_url(),
             service_key = state.service.as_ref().map_or("-", |c| c.access_key()),
+            theme = %state.theme.source(),
             idle_timeout_mins = cfg.session.idle_timeout_mins,
             absolute_max_hours = cfg.session.absolute_max_hours,
             "s32p-webui listening"

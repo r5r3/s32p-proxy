@@ -1,0 +1,12 @@
+# The site-specific strings (web UI design §6.2). Plain text; no HTML.
+product_name = "Example Object Store"
+support_url = "mailto:storage@example.org"
+imprint_url = "https://example.org/imprint"
+
+[strings.de]
+footer = "Betrieben vom Rechenzentrum der Beispiel-Universität"
+entitlement_hint = "Mitgliedschaft in der Gruppe s3-users, die Ihre Gruppenleitung beantragen kann"
+
+[strings.en]
+footer = "Run by the computing centre of Example University"
+entitlement_hint = "membership of the s3-users group, which your group leader can request"

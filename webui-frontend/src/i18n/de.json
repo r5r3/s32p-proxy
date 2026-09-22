@@ -1,4 +1,11 @@
 {
+  "app": {
+    "name": "s32p"
+  },
+  "site": {
+    "support": "Support",
+    "imprint": "Impressum"
+  },
   "login": {
     "heading": "Anmelden",
     "username": "Benutzername",

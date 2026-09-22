@@ -1,5 +1,26 @@
 import { svelte } from "@sveltejs/vite-plugin-svelte";
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
+
+// The site's theme must be the last stylesheet in the document, or the
+// bundle's own tokens — which it exists to override — win (design §6.2).
+// Vite appends its stylesheet tags at the end of `<head>`, after anything
+// written in index.html by hand, so the link is moved back afterwards. Doing
+// it here rather than by loading the stylesheet from JavaScript keeps it a
+// plain `<link>`: no flash of the default palette, and no second request.
+const THEME_LINK = '<link rel="stylesheet" href="/theme/theme.css" />';
+
+function themeStylesheetLast(): Plugin {
+  return {
+    name: "s32p:theme-stylesheet-last",
+    transformIndexHtml: {
+      order: "post",
+      handler(html: string) {
+        const without = html.replace(/\s*<link rel="stylesheet" href="\/theme\/theme\.css"\s*\/?>/, "");
+        return without.replace("</head>", `  ${THEME_LINK}\n  </head>`);
+      },
+    },
+  };
+}
 
 // The built files are embedded in `s32p-webui` and served by it, so there is
 // one origin and no CORS anywhere. In development Vite serves them instead and
@@ -17,7 +38,7 @@ import { defineConfig } from "vite";
 const backend = process.env.S32P_WEBUI_DEV_BACKEND ?? "https://127.0.0.1:8443";
 
 export default defineConfig({
-  plugins: [svelte()],
+  plugins: [svelte(), themeStylesheetLast()],
   build: {
     outDir: "dist",
     emptyOutDir: true,

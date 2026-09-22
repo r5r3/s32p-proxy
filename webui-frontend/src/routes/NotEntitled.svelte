@@ -6,6 +6,12 @@
   import { t } from "../lib/i18n.svelte";
   import { pending } from "../lib/pending.svelte";
   import { intercept } from "../lib/router.svelte";
+  import { siteStrings } from "../lib/site.svelte";
+
+  // What this site requires of an account, in the operator's own words. The
+  // right sentence is site-specific — "membership of the s3-users group, which
+  // your group leader can request" — so ours is only the fallback.
+  const hint = $derived(siteStrings().entitlement_hint ?? t("notEntitled.hint"));
 </script>
 
 <Card>
@@ -16,10 +22,7 @@
     <p>{t("notEntitled.signedInAs", { username: pending.username })}</p>
   {/if}
   <p>{t("notEntitled.body")}</p>
-  <!-- Replaced by the site's `entitlement_hint` from theme.toml once runtime
-       theming lands; until then the built-in sentence, which is the fallback
-       that page is specified to have anyway. -->
-  <p class="hint">{t("notEntitled.hint")}</p>
+  <p class="hint">{hint}</p>
   <a href="/" onclick={intercept}>{t("notEntitled.back")}</a>
 </Card>
 

@@ -27,7 +27,18 @@ pub struct Config {
     pub session:   Session,
     #[serde(default)]
     pub login:     Login,
+    #[serde(default)]
+    pub theme:     ThemeConfig,
     pub admin_api: AdminApi,
+}
+
+/// Where the site's own look lives (§6.2). Unset serves the built-in default;
+/// what the directory does not provide falls back to it, file by file.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThemeConfig {
+    #[serde(default)]
+    pub dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -276,6 +287,7 @@ admin_api:
     #[test]
     fn the_defaults_are_the_documented_ones() {
         let config = parse(MINIMAL).expect("a minimal configuration is enough");
+        assert!(config.theme.dir.is_none(), "unset means the built-in theme");
         assert_eq!(config.session.idle_timeout_mins, 60);
         assert_eq!(config.session.absolute_max_hours, 12);
         assert_eq!(config.login.edge_rate_limit.per_username.base_delay_ms, 250);

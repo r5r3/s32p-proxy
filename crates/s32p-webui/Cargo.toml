@@ -12,6 +12,8 @@ clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
+# `theme.toml`: the site's own strings, in the shape the design specifies.
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 # The log timestamp's local offset, as every other service here formats it.
@@ -24,7 +26,7 @@ hyper-util = { workspace = true }
 ipnet = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "fs"] }
 tokio-rustls = { workspace = true }
 tower = { workspace = true }
 

@@ -1,0 +1,20 @@
+/* A theme for the tests, and obviously not anybody's.
+ *
+ * It overrides a few tokens in colours nobody would ship, so that a test can
+ * tell "the override was served" from "the default was served" by reading the
+ * file, and so that nothing here could ever be mistaken for a site's design.
+ */
+:root {
+  --color-accent: #ff00ff;
+  --color-accent-hover: #cc00cc;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --color-accent: #ff66ff;
+    --color-accent-hover: #ff99ff;
+  }
+}
+:root[data-theme="dark"] {
+  --color-accent: #ff66ff;
+  --color-accent-hover: #ff99ff;
+}

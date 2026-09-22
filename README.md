@@ -983,6 +983,13 @@ if you would rather not click through. Build the frontend first
 (`pixi run webui-build`), or every page of the portal answers with a note
 saying it is not built.
 
+The portal serves its built-in theme unless a site theme is configured. A site
+theme is a directory of its own — token overrides, a logo, licensed fonts and a
+`theme.toml` — and it belongs **outside this repository**: put its path in
+`S32P_DEV_THEME_DIR` in `dev-stack.env`, or pass `--theme-dir`, and check it
+with `pixi run check-theme -- <dir>` before deploying it. In production it is
+`theme.dir` in `etc/s32p-webui.yaml`, delivered like the TLS certificate.
+
 ---
 
 ## Testing with MinIO Client (`mcli`)

@@ -1,0 +1,19 @@
+/* The default theme's override file — deliberately empty of declarations.
+ *
+ * The complete token set lives in the SPA's own stylesheet
+ * (`webui-frontend/src/theme/tokens.css`), which the page loads first; this
+ * file is loaded second and is where a site redefines what differs (web UI
+ * design §6.2). A deployment that configures `theme.dir` replaces this file
+ * and nothing else it does not mention — every other file falls back here.
+ *
+ * A site's own file is typically thirty lines:
+ *
+ *   :root { --color-accent: #8c1a1a; --color-accent-hover: #6f1414; }
+ *   @media (prefers-color-scheme: dark) {
+ *     :root:not([data-theme="light"]) { --color-accent: #e08d8d; … }
+ *   }
+ *   :root[data-theme="dark"] { --color-accent: #e08d8d; … }
+ *
+ * All three blocks, or the brand colour renders on the dark ground.
+ * `pixi run check-theme -- /etc/s32p/theme` says so before your users do.
+ */

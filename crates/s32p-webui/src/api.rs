@@ -22,6 +22,7 @@ use crate::{
     ratelimit::{Edge, Verdict},
     server::PeerAddr,
     session::Sessions,
+    theme::Theme,
 };
 
 /// The session identifier. Opaque, `HttpOnly`: the page never reads it.
@@ -48,6 +49,8 @@ pub struct WebState {
     pub sessions:        Arc<Sessions>,
     pub edge:            Arc<Edge>,
     pub trusted_proxies: Arc<Vec<IpNet>>,
+    /// The site's look and its strings, read at startup (§6.2).
+    pub theme:           Arc<Theme>,
 }
 
 pub fn routes(state: WebState) -> Router {
@@ -55,6 +58,8 @@ pub fn routes(state: WebState) -> Router {
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .route("/api/session", get(whoami))
+        .route("/api/site", get(site))
+        .route("/theme/{*path}", get(theme_file))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
 }
@@ -73,6 +78,34 @@ struct LoginBody {
 #[derive(serde::Serialize)]
 struct Who<'a> {
     username: &'a str,
+}
+
+/// `GET /api/site` — the site's own strings, per language (§6.2).
+///
+/// Every field is optional and the SPA has a sentence of its own for each, so
+/// a deployment that configures nothing still reads correctly. Sent for both
+/// languages at once, with the fallbacks already applied, so switching
+/// language does not need another request.
+async fn site(State(state): State<WebState>) -> Response {
+    // Not cached: an operator who edits `theme.toml` restarts the service, and
+    // a page that then kept yesterday's support address would be worse than an
+    // extra request per load.
+    let mut response = Json(&state.theme.strings).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// `GET /theme/*` — the site's files, falling back to the built-in ones.
+///
+/// The rules that make this safe are in `theme.rs`, which is where the
+/// directory is a trust boundary.
+async fn theme_file(
+    State(state): State<WebState>,
+    axum::extract::Path(path): axum::extract::Path<String>,
+) -> Response {
+    state.theme.serve(&path).await
 }
 
 /// `POST /api/login` — the relay (§4.1).
@@ -387,6 +420,7 @@ mod tests {
             )),
             edge:            Arc::new(Edge::new(&crate::config::EdgeRateLimit::default())),
             trusted_proxies: Arc::new(vec![trusted.parse::<IpNet>().expect("a network")]),
+            theme:           Arc::new(Theme::load(None).expect("the built-in theme")),
         };
         let request = headers(&[("x-forwarded-for", "203.0.113.4, 198.51.100.7")]);
         let peer = Some(PeerAddr("10.0.0.9:4444".parse().expect("an address")));

@@ -186,6 +186,11 @@ class Stack:
     #: Start the portal beside `admind`. Off for a run that only wants the
     #: services — the frontend build is the one part of this that needs Node.
     webui: bool = True
+    #: A site theme to develop against. Deliberately a path from outside the
+    #: repository (`S32P_DEV_THEME_DIR` in `dev-stack.env`): a corporate theme
+    #: must never be in version control, and a directory that is not under the
+    #: checkout cannot be committed by accident.
+    theme_dir: Path | None = None
 
     def __post_init__(self) -> None:
         if self.level not in LEVELS:
@@ -450,6 +455,7 @@ class Stack:
                 path.chmod(0o600)
         self.webui_proc = WebuiHarness(
             session_dir=self.root / "webui",
+            theme_dir=self.theme_dir,
             cert=pki.cert,
             key=pki.key,
             admin_url=self.admind.base_url,
@@ -503,6 +509,7 @@ class Stack:
             if self.level != "login"
             else None,
             "webui_url": self.webui_proc.base_url if self.webui_proc else None,
+            "theme": str(self.theme_dir) if self.theme_dir else "built-in",
             "proxy_url": self.proxy.base_url if self.proxy else None,
             "openbao": self.bao.address if self.bao else None,
             "logs": {
@@ -547,6 +554,7 @@ class Stack:
         ]
         if s["webui_url"]:
             out.append(f"    web UI      {s['webui_url']}   <- open this")
+            out.append(f"    theme       {s['theme']}")
         if s["proxy_url"]:
             out.append(f"    proxy       {s['proxy_url']}")
         if s["openbao"]:
@@ -611,6 +619,26 @@ class Stack:
         self.stop()
 
 
+def theme_dir_from(args, env: dict[str, str]) -> Path | None:
+    """The site theme to develop against: the flag, then the environment, then
+    `dev-stack.env` — and nothing, which serves the built-in theme.
+
+    Checked here rather than at first page load, because a path with a typo in
+    it would otherwise look exactly like a site whose theme changes nothing.
+    """
+    named = (
+        args.theme_dir
+        or os.environ.get("S32P_DEV_THEME_DIR")
+        or env.get("S32P_DEV_THEME_DIR")
+    )
+    if not named:
+        return None
+    theme = Path(named).expanduser()
+    if not theme.is_dir():
+        raise StackError(f"the theme directory {theme} does not exist")
+    return theme
+
+
 def default_root() -> Path:
     """Short, and outside the repository: the proxy's worker sockets live
     under it, and a Unix socket path is bounded (108 bytes) — a stack under a
@@ -633,6 +661,12 @@ def main(argv: list[str] | None = None) -> int:
         help=f"site LDAP details, if any (default: <repo>/{ENV_FILE})",
     )
     parser.add_argument(
+        "--theme-dir",
+        type=Path,
+        default=None,
+        help="a site theme to serve (default: S32P_DEV_THEME_DIR, else the built-in one)",
+    )
+    parser.add_argument(
         "--no-webui",
         action="store_true",
         help="do not start the portal, only the services behind it",
@@ -651,6 +685,7 @@ def main(argv: list[str] | None = None) -> int:
             level=args.level,
             ldap=ldap_from_env(env),
             webui=not args.no_webui,
+            theme_dir=theme_dir_from(args, env),
             required_group=args.required_group
             or os.environ.get("S32P_DEV_REQUIRED_GROUP")
             or env.get("S32P_DEV_REQUIRED_GROUP"),

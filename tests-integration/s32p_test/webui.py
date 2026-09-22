@@ -44,6 +44,8 @@ class WebuiHarness:
     #: directory, so there is no credential for `admind` to verify.
     access_key_file: Path | None = None
     secret_key_file: Path | None = None
+    #: A site theme, served with per-file fallback to the built-in one.
+    theme_dir: Path | None = None
     extra_config: dict | None = None
     host: str = "127.0.0.1"
 
@@ -71,6 +73,8 @@ class WebuiHarness:
         if self.access_key_file is not None and self.secret_key_file is not None:
             cfg["admin_api"]["access_key_file"] = str(self.access_key_file)
             cfg["admin_api"]["secret_key_file"] = str(self.secret_key_file)
+        if self.theme_dir is not None:
+            cfg["theme"] = {"dir": str(self.theme_dir)}
         if self.extra_config:
             cfg.update(self.extra_config)
         self.config_path.write_text(yaml.safe_dump(cfg))
