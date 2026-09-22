@@ -648,7 +648,10 @@ def _own_bucket(world, bucket_id: str, name: str) -> None:
 def test_a_bucket_is_shared_listed_and_withdrawn_with_a_login(world, tmp_path):
     assert _login(world, tmp_path).returncode == 0
     group = f"group:{MY_GROUP}"
-    default = f"{MY_GROUP.lower().replace('_', '-')}-data"
+    # The group default is the **owner's** name, not the group's (companion
+    # §4.3): the group says how a member comes to see the bucket, which they can
+    # already read; the owner says whose it is.
+    default = f"{world.me.pw_name.lower().replace('_', '-')}-data"
 
     shared = _change(world, tmp_path, "share", "data", group, stdin=PASSWORD + "\n")
     assert (shared.returncode, shared.stdout) == (

@@ -74,22 +74,32 @@ pub fn check_group_share(existing: &[(String, String)], bucket_id: &str, name: &
 
 /// The name a share proposes when its sharer names none.
 ///
-/// For a person, the bucket's own name. For a group, `<group>-<name>` (§4.3):
-/// two groups sharing `data` to one member is the collision a check cannot
-/// see, since it never looks at members, and prefixing makes it rare. A group
-/// name may hold characters a bucket name may not, so it is lowercased and
-/// anything else becomes `-`; if the result is still no valid bucket name —
-/// too long, say — the bucket's own name it is, and the check decides.
-pub fn default_share_name(principal: &Principal, bucket_name: &str) -> String {
-    let Principal::GroupName { name: group } = principal else {
+/// For a person, the bucket's own name. For a group, **`<owner>-<name>`**
+/// (§4.3).
+///
+/// The prefix exists for the collision a check cannot see: two groups each
+/// sharing a `data` to one member, which the group check never notices because
+/// it never looks at members. The owner disambiguates that as completely as
+/// the group does — a bucket name is unique in its owner's namespace, so two
+/// buckets that could collide never have the same owner — and it says the more
+/// useful thing. **How** somebody comes to see a bucket is already on the page
+/// (`name_source`); **whose** it is, is what the name would not otherwise
+/// carry.
+///
+/// A username may hold characters a bucket name may not, so it is lowercased
+/// and anything else becomes `-`; if the result is still no valid bucket name
+/// — too long, say, or an owner with no name at all — the bucket's own name it
+/// is, and the check decides.
+pub fn default_share_name(principal: &Principal, owner: &str, bucket_name: &str) -> String {
+    if !matches!(principal, Principal::GroupName { .. }) {
         return bucket_name.to_string();
-    };
-    let group: String = group
+    }
+    let owner: String = owner
         .to_ascii_lowercase()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '-' })
         .collect();
-    let prefixed = format!("{group}-{bucket_name}");
+    let prefixed = format!("{owner}-{bucket_name}");
     match validate_bucket_name(&prefixed) {
         Ok(()) => prefixed,
         Err(_) => bucket_name.to_string(),
@@ -243,16 +253,28 @@ mod tests {
     }
 
     #[test]
-    fn the_default_name_prefixes_a_group_and_leaves_a_person_alone() {
+    fn a_group_share_is_offered_under_its_owners_name_and_a_direct_one_is_not() {
+        // A direct share is one the two of them agreed to; it keeps the
+        // bucket's own name, and follows a rename of it.
         let alice = Principal::Uid { uid: 1000 };
-        assert_eq!(default_share_name(&alice, "data"), "data");
+        assert_eq!(default_share_name(&alice, "bob", "data"), "data");
 
         let group = |name: &str| Principal::GroupName { name: name.into() };
-        assert_eq!(default_share_name(&group("physics"), "data"), "physics-data");
-        // Characters a group may have and a bucket name may not.
-        assert_eq!(default_share_name(&group("Lab_Admins"), "data"), "lab-admins-data");
-        // Too long once prefixed: the bucket's own name, and the check decides.
-        let long = "g".repeat(60);
-        assert_eq!(default_share_name(&group(&long), "data"), "data");
+        assert_eq!(default_share_name(&group("physics"), "bob", "data"), "bob-data");
+        // The group's name does not enter into it: two groups sharing a `data`
+        // to one member are two different buckets, and two buckets that could
+        // collide never have the same owner.
+        assert_eq!(default_share_name(&group("chemistry"), "bob", "data"), "bob-data");
+        assert_eq!(default_share_name(&group("chemistry"), "carol", "data"), "carol-data");
+
+        // Characters a username may have and a bucket name may not.
+        let cased = default_share_name(&group("physics"), "Robert.Redl", "data");
+        assert_eq!(cased, "robert.redl-data");
+        assert_eq!(default_share_name(&group("physics"), "a_b", "data"), "a-b-data");
+
+        // Too long once prefixed, and an owner with no name at all: the
+        // bucket's own name, and the check decides.
+        assert_eq!(default_share_name(&group("physics"), &"o".repeat(60), "data"), "data");
+        assert_eq!(default_share_name(&group("physics"), "", "data"), "data");
     }
 }

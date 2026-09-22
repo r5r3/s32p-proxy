@@ -237,7 +237,11 @@ async fn check(
     };
     let name = query
         .name
-        .unwrap_or_else(|| sharing::default_share_name(&target.principal, &bucket.name));
+        // The owner is the caller: these routes are the bucket's owner's, and
+        // nothing that is not theirs gets this far.
+        .unwrap_or_else(|| {
+            sharing::default_share_name(&target.principal, &who.username, &bucket.name)
+        });
     if validate_bucket_name(&name).is_err() {
         return event.refuse(ErrorCode::InvalidBucketName, "the name cannot be a bucket's");
     }
@@ -292,7 +296,7 @@ async fn share(
     let stored = match (&share_as, &target.principal) {
         (Some(name), _) => Some(name.clone()),
         (None, Principal::GroupName { .. }) => {
-            Some(sharing::default_share_name(&target.principal, &bucket.name))
+            Some(sharing::default_share_name(&target.principal, &who.username, &bucket.name))
         }
         (None, _) => None,
     };
@@ -1028,19 +1032,19 @@ mod tests {
             .buckets
             .grant("b-mine", &Principal::GroupName { name: "physics".into() })
             .unwrap();
-        // Stored, since resolution would not produce it by itself (§4.3).
-        assert_eq!(stored.share_as.as_deref(), Some("physics-runs"));
+        // Stored, since resolution would not produce it by itself (§4.3), and
+        // prefixed with the **owner** rather than the group: the group says how
+        // a member comes to see it, which they can already read; the owner says
+        // whose it is, which the name would not otherwise carry.
+        assert_eq!(stored.share_as.as_deref(), Some("alice-runs"));
         assert!(service.told.seen().is_empty(), "a group's members are not this service's to name");
 
         // The group's own grants are what a second share to it is checked
         // against: the same name for another bucket is taken.
-        let second = checked(&service, "b-data", "group:physics", Some("physics-runs")).await;
+        let second = checked(&service, "b-data", "group:physics", Some("alice-runs")).await;
         assert!(!second.available);
         let suggested = second.suggestion.expect("a free name is suggested");
-        assert!(
-            suggested.starts_with("physics-runs-") && suggested != "physics-runs",
-            "{suggested}"
-        );
+        assert!(suggested.starts_with("alice-runs-") && suggested != "alice-runs", "{suggested}");
     }
 
     #[tokio::test]

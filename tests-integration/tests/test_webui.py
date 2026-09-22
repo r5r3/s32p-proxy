@@ -672,7 +672,12 @@ def test_a_bucket_is_shared_and_the_share_withdrawn_through_the_portal(portal):
 
     listed = session.get(url(portal, f"/api/buckets/{mine}/shares"))
     assert listed.status_code == 200, listed.text
-    assert to in [entry["to"] for entry in listed.json()["shares"]]
+    [entry] = [share for share in listed.json()["shares"] if share["to"] == to]
+    # No name was chosen, so the group default applies — and it is the
+    # **owner's** name, not the group's (companion §4.3): the group is how a
+    # member comes to see it, which the portal already says in words; the owner
+    # is what the name would not otherwise carry.
+    assert entry["share_as"] == f"{portal.me.pw_name.lower()}-data", entry
 
     gone = session.delete(url(portal, f"/api/buckets/{mine}/shares/{to}"), headers=csrf_of(session))
     assert gone.status_code == 200, gone.text
