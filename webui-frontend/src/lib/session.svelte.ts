@@ -6,6 +6,7 @@
 // "is there a session, and whose", which the backend gives at `/api/session`.
 
 import { CSRF_HEADER, csrfToken } from "./csrf";
+import { forget } from "./issued.svelte";
 
 export type Session = { username: string } | null;
 
@@ -38,6 +39,12 @@ export async function endSession(): Promise<void> {
     });
   } finally {
     session.user = null;
+    // Whatever was on the screen goes with the session. A secret that has been
+    // issued and not yet acknowledged is the one thing this application holds
+    // in memory (§7.4), and signing out is an unambiguous act by the person it
+    // belongs to — unlike a network blip, which is why that page is not behind
+    // the session guard.
+    forget();
     // And then ask, rather than assert. It costs one request and it is how the
     // page stops guessing: if the logout did not happen, the login form is not
     // what this browser should be looking at.

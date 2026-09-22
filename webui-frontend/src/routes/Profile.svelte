@@ -48,7 +48,14 @@
   const full = $derived(held !== null && held.keys.length >= held.max_keys);
 
   $effect(() => {
-    if (session.user === null) return;
+    if (session.user === null) {
+      // The shell unmounts this page when the session ends, so this is belt
+      // and braces — and it is the belt: nothing of somebody else's stays in
+      // this component if it is ever rendered without one.
+      held = null;
+      buckets = [];
+      return;
+    }
     void load();
   });
 

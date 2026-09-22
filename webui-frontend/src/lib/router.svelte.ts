@@ -3,16 +3,20 @@
 // The portal is a handful of pages behind one login (design §6.1). What
 // SvelteKit would add here is file-based routing and a set of conventions
 // shaped by server rendering, which this product does not do — so the paths
-// live in one table below, where they can be read in one go.
+// live in one table, in `routes/index.ts`, where they can be read in one go.
 //
 // The backend serves `index.html` for every path it does not own, so these are
 // real paths and not fragments: a bookmark works, and so does the browser's
 // back button.
+//
+// This file is the reactive shell. The matching, and the rule about which
+// pages are behind the login, are in `routing.ts`, which a test can run.
 
 import type { Component } from "svelte";
 
-/** A path, with `:name` for a segment the page reads back with [`routeParams`]. */
-export type Route = { path: string; component: Component };
+import { type Route, findRoute, normalise } from "./routing";
+
+export type { Route };
 
 let routes: Route[] = [];
 const current = $state({ path: location.pathname });
@@ -25,9 +29,14 @@ export function startRouting(table: Route[]): void {
   });
 }
 
+/** The route the current address names, or `null` when nothing matches. */
+export function currentRoute(): Route | null {
+  return findRoute(routes, current.path)?.route ?? null;
+}
+
 /** The component for the current path, or `null` when nothing matches. */
 export function currentComponent(): Component | null {
-  return resolve()?.component ?? null;
+  return currentRoute()?.component ?? null;
 }
 
 /**
@@ -38,43 +47,7 @@ export function currentComponent(): Component | null {
  * pasted URL gives nothing away. The secret itself is in memory only.
  */
 export function routeParams(): Record<string, string> {
-  return resolve()?.params ?? {};
-}
-
-/** The first route whose path matches, and what its parameters then are. */
-function resolve(): { component: Component; params: Record<string, string> } | null {
-  const path = normalise(current.path);
-  for (const route of routes) {
-    const params = match(normalise(route.path), path);
-    if (params !== null) return { component: route.component, params };
-  }
-  return null;
-}
-
-function match(route: string, path: string): Record<string, string> | null {
-  const wanted = route.split("/");
-  const given = path.split("/");
-  if (wanted.length !== given.length) return null;
-  const params: Record<string, string> = {};
-  for (const [at, segment] of wanted.entries()) {
-    if (!segment.startsWith(":")) {
-      if (segment !== given[at]) return null;
-      continue;
-    }
-    if (given[at] === "") return null;
-    params[segment.slice(1)] = decode(given[at]);
-  }
-  return params;
-}
-
-/** A segment as it was written. `decodeURIComponent` throws on a malformed
- *  escape, and a bad address is a page that says so, never a blank one. */
-function decode(segment: string): string {
-  try {
-    return decodeURIComponent(segment);
-  } catch {
-    return segment;
-  }
+  return findRoute(routes, current.path)?.params ?? {};
 }
 
 export function currentPath(): string {
@@ -96,9 +69,4 @@ export function intercept(event: MouseEvent): void {
   if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
   event.preventDefault();
   navigate(link);
-}
-
-function normalise(path: string): string {
-  const without = path.replace(/\/+$/, "");
-  return without === "" ? "/" : without;
 }
