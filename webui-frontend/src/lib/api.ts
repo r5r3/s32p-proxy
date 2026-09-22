@@ -1,7 +1,7 @@
 // Talking to our own backend, which is the only thing this page talks to.
 //
 // There is no admin API here and no SigV4: the browser holds no credential
-// (design §6.1). It posts to `s32p-webui`, which holds the portal token in the
+// (design §6.1). It calls `s32p-webui`, which holds the portal token in the
 // server-side session and signs on the page's behalf (§3.1, §4.1).
 
 import { CSRF_HEADER, csrfToken } from "./csrf";
@@ -21,23 +21,45 @@ export type Failure = {
 
 export type Answer<T> = { ok: true; value: T } | { ok: false; failure: Failure };
 
-export async function postJson<T>(path: string, body: unknown): Promise<Answer<T>> {
+/**
+ * One request to our backend.
+ *
+ * Every mutating call echoes the CSRF cookie in a header, and a `204` answers
+ * with `null` — the callers that expect nothing ignore the value.
+ */
+export async function send<T>(method: string, path: string, body?: unknown): Promise<Answer<T>> {
   let answer: Response;
   try {
     answer = await fetch(path, {
-      method: "POST",
-      headers: { "content-type": "application/json", [CSRF_HEADER]: csrfToken() },
-      body: JSON.stringify(body),
+      method,
+      headers: {
+        [CSRF_HEADER]: csrfToken(),
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
       // The session cookie, and nothing else: `SameSite=Strict` already, but
       // being explicit here is what keeps a future cross-origin dev setup from
       // silently sending none.
       credentials: "same-origin",
     });
   } catch {
-    return { ok: false, failure: { code: null, status: 0, message: t("problem.network"), retryAfter: null } };
+    return {
+      ok: false,
+      failure: { code: null, status: 0, message: t("problem.network"), retryAfter: null },
+    };
   }
-  return answer.ok ? { ok: true, value: (await json(answer)) as T } : { ok: false, failure: await failure(answer) };
+  return answer.ok
+    ? { ok: true, value: (await json(answer)) as T }
+    : { ok: false, failure: await failure(answer) };
 }
+
+export const getJson = <T>(path: string): Promise<Answer<T>> => send<T>("GET", path);
+export const postJson = <T>(path: string, body: unknown): Promise<Answer<T>> =>
+  send<T>("POST", path, body);
+export const putJson = <T>(path: string, body: unknown): Promise<Answer<T>> =>
+  send<T>("PUT", path, body);
+export const deleteJson = <T>(path: string, body: unknown): Promise<Answer<T>> =>
+  send<T>("DELETE", path, body);
 
 async function failure(answer: Response): Promise<Failure> {
   const body = (await json(answer)) as { error?: unknown } | null;

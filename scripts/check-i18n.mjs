@@ -79,10 +79,17 @@ function pluralProblems(where, key, text) {
   return out;
 }
 
-/** `{name}` and ICU `{count, plural, …}` alike: what the string interpolates. */
+/** `{name}` and ICU `{count, plural, …}` alike: what the string interpolates.
+ *
+ *  A plural's forms are prose, and prose after a `{` is not a placeholder —
+ *  `{count, plural, one {You have # key} …}` interpolates `count`, not `You`.
+ *  So each construct is flattened to its name before anything is counted;
+ *  without that the two languages appear to disagree about every plural,
+ *  because they start their sentences with different words. */
 function placeholders(text) {
   if (typeof text !== "string") return new Set();
-  return new Set([...text.matchAll(/\{\s*([A-Za-z0-9_]+)/g)].map(([, name]) => name));
+  const flattened = text.replace(PLURAL, (_whole, name) => `{${name}}`);
+  return new Set([...flattened.matchAll(/\{\s*([A-Za-z0-9_]+)/g)].map(([, name]) => name));
 }
 
 /** The error codes the API can answer with, from the crate that defines them. */

@@ -200,9 +200,14 @@ def test_a_bookmarked_page_is_the_spa_and_an_unknown_api_route_is_not(stack):
 
     # The router lives in the browser, so `/not-entitled` is the SPA's document
     # and not a 404 — a bookmark has to open.
-    page = session.get(url(stack, "/not-entitled"))
-    assert page.headers["content-type"].startswith("text/html")
-    assert page.status_code in (200, 503)  # 503 when this build has no frontend
+    for path in ["/not-entitled", "/keys/someone-ci/secret"]:
+        page = session.get(url(stack, path))
+        assert page.headers["content-type"].startswith("text/html"), path
+        assert page.status_code in (200, 503), path  # 503 with no frontend built
+        # The address of the "secret issued" view carries an access key ID and
+        # never a secret (§7.4), so it is a perfectly ordinary address — what it
+        # shows after a reload is the page's business, not this service's.
+        assert "secret" not in page.text or "/assets/" in page.text
 
     missing = session.get(url(stack, "/api/nothing"))
     assert missing.status_code == 404
@@ -249,7 +254,7 @@ def test_the_theme_directory_serves_nothing_it_should_not(themed):
 
 
 def test_the_site_speaks_for_itself_in_both_languages(themed):
-    strings = browser(themed).get(url(themed, "/api/site")).json()
+    strings = browser(themed).get(url(themed, "/api/site")).json()["strings"]
 
     assert strings["de"]["product_name"] == "Example Object Store"
     assert strings["en"]["product_name"] == "Example Object Store", "language-neutral"
@@ -268,7 +273,12 @@ def test_without_a_theme_the_built_in_one_is_served(stack):
         assert answer.headers["content-type"].startswith(kind)
 
     # And no site has spoken, so the SPA falls back to its own catalogues.
-    assert browser(stack).get(url(stack, "/api/site")).json() == {"de": {}, "en": {}}
+    answered = browser(stack).get(url(stack, "/api/site")).json()
+    assert answered["strings"] == {"de": {}, "en": {}}
+    # This stack runs no proxy, so there is no endpoint to name — which is the
+    # state the "secret issued" page has a sentence for (§7.4).
+    assert "endpoint" not in answered["s3"]
+    assert answered["s3"]["region"] == "us-east-1"
 
 
 def test_the_site_stylesheet_is_the_last_one_in_the_document(stack):

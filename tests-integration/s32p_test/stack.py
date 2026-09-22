@@ -458,9 +458,17 @@ class Stack:
             ):
                 path.write_text(value + "\n")
                 path.chmod(0o600)
+        # The S3 endpoint the "secret issued" page pastes into a client's
+        # configuration (web UI design §7.4). Only the `full` level has a proxy
+        # to name; the others leave it unset, which is the case a deployment
+        # that has not configured it is in — and the page says so.
+        s3: dict = {"region": self.proxy.region} if self.proxy else {}
+        if self.proxy is not None:
+            s3["endpoint"] = self.proxy.base_url
         self.webui_proc = WebuiHarness(
             session_dir=self.root / "webui",
             theme_dir=self.theme_dir,
+            s3=s3 or None,
             cert=pki.cert,
             key=pki.key,
             admin_url=self.admind.base_url,

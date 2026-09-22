@@ -40,6 +40,10 @@
   --color-success-quiet: #e4efe6;
   --color-focus: #1d6fb8;
 
+  /* Behind a modal. A surface like any other, so a theme can darken or lighten
+   * it with the rest rather than being stuck with ours. */
+  --color-backdrop: rgba(28, 32, 36, 0.4);
+
   --shadow-card: 0 1px 2px rgba(28, 32, 36, 0.06), 0 4px 12px rgba(28, 32, 36, 0.05);
   --shadow-raised: 0 2px 6px rgba(28, 32, 36, 0.1), 0 12px 32px rgba(28, 32, 36, 0.12);
 
@@ -94,6 +98,8 @@
     --color-success-quiet: #1b2a1f;
     --color-focus: #6cb3ef;
 
+    --color-backdrop: rgba(0, 0, 0, 0.6);
+
     --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.5), 0 4px 12px rgba(0, 0, 0, 0.35);
     --shadow-raised: 0 2px 6px rgba(0, 0, 0, 0.55), 0 12px 32px rgba(0, 0, 0, 0.45);
   }
@@ -119,6 +125,8 @@
   --color-success: #7cc08d;
   --color-success-quiet: #1b2a1f;
   --color-focus: #6cb3ef;
+
+  --color-backdrop: rgba(0, 0, 0, 0.6);
 
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.5), 0 4px 12px rgba(0, 0, 0, 0.35);
   --shadow-raised: 0 2px 6px rgba(0, 0, 0, 0.55), 0 12px 32px rgba(0, 0, 0, 0.45);

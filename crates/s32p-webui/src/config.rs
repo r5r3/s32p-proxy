@@ -17,7 +17,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use ipnet::IpNet;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,7 +29,41 @@ pub struct Config {
     pub login:     Login,
     #[serde(default)]
     pub theme:     ThemeConfig,
+    #[serde(default)]
+    pub s3:        S3,
     pub admin_api: AdminApi,
+}
+
+/// Where this site's S3 clients point (§7.4).
+///
+/// **Not a service this process talks to** — it never connects to the proxy.
+/// It is what the "secret issued" view pastes into an `rclone` or `aws-cli`
+/// config, which the user is otherwise going to assemble by hand from a wiki
+/// page. The portal cannot work it out: the proxy's public address and its
+/// `server.region` are the proxy's configuration, and this is the second place
+/// they have to be written down (§12 Q13).
+///
+/// Unset, the view says so and names what to ask an operator for, which is
+/// better than a snippet that looks ready and is not.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct S3 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// What a client signs for; the proxy's `server.region`. The classic
+    /// default, because that is what the proxy's own documentation calls it.
+    #[serde(default = "default_region")]
+    pub region:   String,
+}
+
+impl Default for S3 {
+    fn default() -> Self {
+        Self { endpoint: None, region: default_region() }
+    }
+}
+
+fn default_region() -> String {
+    "us-east-1".to_string()
 }
 
 /// Where the site's own look lives (§6.2). Unset serves the built-in default;
@@ -213,6 +247,18 @@ impl Config {
         if self.login.edge_rate_limit.per_source.per_minute == 0 {
             bail!("login.edge_rate_limit.per_source.per_minute must not be zero");
         }
+        // A URL, because it is pasted into a client's configuration as one. The
+        // check is that it is one at all, not that it is trustworthy: this
+        // service never connects to it, and the page renders it as text in a
+        // code block, never as a link.
+        if let Some(endpoint) = &self.s3.endpoint
+            && !(endpoint.starts_with("https://") || endpoint.starts_with("http://"))
+        {
+            bail!("s3.endpoint {endpoint:?} must start with https:// or http://");
+        }
+        if self.s3.region.trim().is_empty() {
+            bail!("s3.region must not be empty");
+        }
         // The same spelling rule the client applies, checked before anything
         // binds to a port: an admin URL that is not one is a configuration
         // error, not a login failure.
@@ -353,6 +399,27 @@ admin_api:
         );
         let why = parse(&yaml).expect_err("that many hours is not a number of seconds");
         assert!(format!("{why:#}").contains("absolute_max_hours"), "{why:#}");
+    }
+
+    #[test]
+    fn the_s3_endpoint_is_optional_and_is_a_url_when_it_is_there() {
+        let config = parse(MINIMAL).expect("a minimal configuration is enough");
+        assert!(config.s3.endpoint.is_none(), "unset: the view says so rather than guessing");
+        assert_eq!(config.s3.region, "us-east-1");
+
+        let configured = parse(&MINIMAL.replace(
+            "admin_api:",
+            "s3:\n  endpoint: \"https://s3.example.org\"\n  region: eu-central-1\nadmin_api:",
+        ))
+        .expect("it parses");
+        assert_eq!(configured.s3.endpoint.as_deref(), Some("https://s3.example.org"));
+        assert_eq!(configured.s3.region, "eu-central-1");
+
+        let why = parse(
+            &MINIMAL.replace("admin_api:", "s3:\n  endpoint: \"s3.example.org\"\nadmin_api:"),
+        )
+        .expect_err("a host name is not a URL a client can be given");
+        assert!(format!("{why:#}").contains("s3.endpoint"), "{why:#}");
     }
 
     #[test]

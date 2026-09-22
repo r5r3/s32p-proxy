@@ -16,7 +16,6 @@
     "hint": "Verwenden Sie das Konto, mit dem Sie sich am Cluster anmelden."
   },
   "home": {
-    "placeholder": "Sie sind angemeldet. Die Seiten des Portals kommen mit den nächsten Phasen.",
     "signOut": "Abmelden"
   },
   "notEntitled": {
@@ -74,5 +73,35 @@
     "invalid_recipient": "Damit lässt sich dieser Bucket nicht teilen: möglich sind Personen, die sich an diesem Dienst anmelden können, und Gruppen, die Ihre Einrichtung zum Teilen zulässt.",
     "too_many_shares": "Dieser Bucket ist mit so vielen Stellen geteilt, wie möglich ist. Mit einer Gruppe zu teilen ist hier meist der bessere Weg.",
     "own_bucket": "Dieser Bucket gehört bereits Ihnen. Benennen Sie ihn um, statt ihn mit sich selbst zu teilen."
+  },
+  "keys": {
+    "none": "Sie haben noch keinen Zugangsschlüssel. Ein S3-Client braucht einen, um Ihre Dateien zu erreichen.",
+    "some": "{count, plural, one {Sie haben # Zugangsschlüssel.} other {Sie haben # Zugangsschlüssel.}}",
+    "create": "Zugangsschlüssel erstellen",
+    "prompt": {
+      "createHeading": "Zugangsschlüssel erstellen",
+      "explain": "Für die Ausgabe eines Geheimnisses wird Ihr Passwort erneut abgefragt, damit eine Zugangsberechtigung nie an einen unbeaufsichtigten Bildschirm geht.",
+      "password": "Passwort",
+      "confirm": "Weiter",
+      "cancel": "Abbrechen",
+      "working": "Einen Moment …"
+    }
+  },
+  "secret": {
+    "createdHeading": "Ihr neuer Zugangsschlüssel",
+    "rotatedHeading": "Ein neues Geheimnis für {key}",
+    "accessKey": "Zugangsschlüssel-ID",
+    "secretKey": "Geheimer Schlüssel",
+    "warning": "Dieses Geheimnis wird genau einmal angezeigt. Es wird nicht erneut gezeigt — wenn Sie es verlieren, erneuern Sie den Schlüssel oder erstellen Sie einen neuen.",
+    "rotatedWarning": "Jeder Client, der diesen Schlüssel verwendet, muss aktualisiert werden: Das alte Geheimnis wird innerhalb von 30 Sekunden ungültig.",
+    "copy": "Kopieren",
+    "copied": "Kopiert",
+    "copyFailed": "Dieser Browser hat das Kopieren durch die Seite nicht erlaubt. Bitte markieren Sie den Text und kopieren Sie ihn selbst.",
+    "acknowledge": "Ich habe es gespeichert",
+    "snippets": "Zum Einfügen in einen Client",
+    "noEndpoint": "Diesem Portal wurde die Adresse des S3-Dienstes nicht mitgeteilt; in den Vorlagen steht daher <endpoint> an ihrer Stelle. Fragen Sie Ihren Betreiber danach.",
+    "goneHeading": "Dieses Geheimnis ist fort",
+    "goneBody": "Ein Geheimnis existiert in genau einer Antwort — in der, die es ausgegeben hat — und diese Seite hält es nicht mehr. Neu laden bringt es nicht zurück. Erneuern Sie den Schlüssel für ein neues Geheimnis, oder erstellen Sie einen weiteren.",
+    "back": "Zurück zu Ihren Schlüsseln"
   }
 }

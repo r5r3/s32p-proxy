@@ -22,11 +22,25 @@ export type SiteStrings = {
   entitlement_hint?: string;
 };
 
-const site = $state<{ byLocale: Record<string, SiteStrings> }>({ byLocale: {} });
+/** Where this site's S3 clients point, for the snippets of §7.4. Not a string:
+ *  deployment configuration, which the portal cannot work out for itself. */
+export type S3Site = { endpoint?: string; region: string };
+
+type SiteAnswer = { strings: Record<string, SiteStrings>; s3: S3Site };
+
+const site = $state<{ byLocale: Record<string, SiteStrings>; s3: S3Site }>({
+  byLocale: {},
+  s3: { region: "us-east-1" },
+});
 
 /** The site's strings for the language now in use. */
 export function siteStrings(): SiteStrings {
   return site.byLocale[i18n.locale] ?? {};
+}
+
+/** Where S3 clients point. `endpoint` is absent until an operator says. */
+export function s3Site(): S3Site {
+  return site.s3;
 }
 
 /**
@@ -40,7 +54,9 @@ export async function loadSite(): Promise<void> {
   try {
     const answer = await fetch("/api/site", { credentials: "same-origin" });
     if (!answer.ok) return;
-    site.byLocale = (await answer.json()) as Record<string, SiteStrings>;
+    const loaded = (await answer.json()) as SiteAnswer;
+    site.byLocale = loaded.strings ?? {};
+    if (loaded.s3) site.s3 = loaded.s3;
     // The tab says what the site calls this, when the site says so.
     const named = siteStrings().product_name;
     if (named !== undefined && named !== "") document.title = named;

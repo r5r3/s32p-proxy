@@ -46,6 +46,9 @@ class WebuiHarness:
     secret_key_file: Path | None = None
     #: A site theme, served with per-file fallback to the built-in one.
     theme_dir: Path | None = None
+    #: Where this site's S3 clients point (§7.4): `{endpoint, region}`. Unset
+    #: is a real deployment state — the page then says what to ask for.
+    s3: dict | None = None
     extra_config: dict | None = None
     host: str = "127.0.0.1"
 
@@ -75,6 +78,8 @@ class WebuiHarness:
             cfg["admin_api"]["secret_key_file"] = str(self.secret_key_file)
         if self.theme_dir is not None:
             cfg["theme"] = {"dir": str(self.theme_dir)}
+        if self.s3 is not None:
+            cfg["s3"] = self.s3
         if self.extra_config:
             cfg.update(self.extra_config)
         self.config_path.write_text(yaml.safe_dump(cfg))

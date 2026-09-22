@@ -11,6 +11,7 @@
 
 import type { Component } from "svelte";
 
+/** A path, with `:name` for a segment the page reads back with [`routeParams`]. */
 export type Route = { path: string; component: Component };
 
 let routes: Route[] = [];
@@ -26,8 +27,54 @@ export function startRouting(table: Route[]): void {
 
 /** The component for the current path, or `null` when nothing matches. */
 export function currentComponent(): Component | null {
+  return resolve()?.component ?? null;
+}
+
+/**
+ * The `:name` segments of the current route.
+ *
+ * One route needs this: the "secret issued" view (§7.4), whose address carries
+ * the access key ID it is about — which is not a secret, so a bookmark or a
+ * pasted URL gives nothing away. The secret itself is in memory only.
+ */
+export function routeParams(): Record<string, string> {
+  return resolve()?.params ?? {};
+}
+
+/** The first route whose path matches, and what its parameters then are. */
+function resolve(): { component: Component; params: Record<string, string> } | null {
   const path = normalise(current.path);
-  return routes.find((route) => normalise(route.path) === path)?.component ?? null;
+  for (const route of routes) {
+    const params = match(normalise(route.path), path);
+    if (params !== null) return { component: route.component, params };
+  }
+  return null;
+}
+
+function match(route: string, path: string): Record<string, string> | null {
+  const wanted = route.split("/");
+  const given = path.split("/");
+  if (wanted.length !== given.length) return null;
+  const params: Record<string, string> = {};
+  for (const [at, segment] of wanted.entries()) {
+    if (!segment.startsWith(":")) {
+      if (segment !== given[at]) return null;
+      continue;
+    }
+    if (given[at] === "") return null;
+    params[segment.slice(1)] = decode(given[at]);
+  }
+  return params;
+}
+
+/** A segment as it was written. `decodeURIComponent` throws on a malformed
+ *  escape, and a bad address is a page that says so, never a blank one. */
+function decode(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
 }
 
 export function currentPath(): string {

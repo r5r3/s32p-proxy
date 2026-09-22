@@ -47,6 +47,18 @@ theme:
   # `.html` is never served from here.
   #dir: /etc/s32p/theme
 
+s3:
+  # Where this site's S3 clients point, and the region they sign for — the
+  # proxy's public address and its `server.region`. Nothing here connects to
+  # it: it is what the "secret issued" page pastes into an rclone or aws-cli
+  # configuration, which the user would otherwise assemble by hand from a wiki
+  # page.
+  #
+  # Unset, that page says so and names what to ask an operator for, which is
+  # better than a snippet that looks ready and is not.
+  #endpoint: "https://s3.example.org"
+  region: us-east-1
+
 admin_api:
   url: "https://admin.example.org:8081"
   # Not optional in practice: admind's certificate comes from the site CA, and

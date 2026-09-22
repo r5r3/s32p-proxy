@@ -16,7 +16,6 @@
     "hint": "Use the account you log in to the cluster with."
   },
   "home": {
-    "placeholder": "You are signed in. The pages of the portal arrive with the next phases.",
     "signOut": "Sign out"
   },
   "notEntitled": {
@@ -74,5 +73,35 @@
     "invalid_recipient": "That is not someone this bucket can be shared with: a person who can sign in to this service, or a group your site allows sharing with.",
     "too_many_shares": "This bucket is shared with as many recipients as it may be. Sharing with a group is usually the better way.",
     "own_bucket": "This bucket is already yours. Rename it instead of sharing it with yourself."
+  },
+  "keys": {
+    "none": "You have no access key yet. An S3 client needs one to reach your files.",
+    "some": "{count, plural, one {You have # access key.} other {You have # access keys.}}",
+    "create": "Create an access key",
+    "prompt": {
+      "createHeading": "Create an access key",
+      "explain": "Issuing a secret asks for your password again, so that a credential is never handed out to a screen somebody walked away from.",
+      "password": "Password",
+      "confirm": "Continue",
+      "cancel": "Cancel",
+      "working": "Working…"
+    }
+  },
+  "secret": {
+    "createdHeading": "Your new access key",
+    "rotatedHeading": "A new secret for {key}",
+    "accessKey": "Access key ID",
+    "secretKey": "Secret access key",
+    "warning": "This secret is shown once. It will not be shown again — if you lose it, rotate the key or create a new one.",
+    "rotatedWarning": "Every client using this key must be updated: the old secret stops working within 30 seconds.",
+    "copy": "Copy",
+    "copied": "Copied",
+    "copyFailed": "This browser would not let the page copy for you. Select the text and copy it yourself.",
+    "acknowledge": "I have saved this",
+    "snippets": "Ready to paste into a client",
+    "noEndpoint": "This portal has not been told the address of the S3 service, so the snippets say <endpoint> where it belongs. Ask your operator for it.",
+    "goneHeading": "That secret is gone",
+    "goneBody": "A secret exists in one answer, the one that issued it, and this page no longer holds it — reloading cannot bring it back. Rotate the key for a new secret, or create another key.",
+    "back": "Back to your keys"
   }
 }

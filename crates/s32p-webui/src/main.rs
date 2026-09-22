@@ -112,6 +112,7 @@ fn main() -> Result<()> {
         edge: Arc::clone(&edge),
         trusted_proxies: Arc::new(cfg.login.trusted_proxies.clone()),
         theme: Arc::new(theme),
+        s3: Arc::new(cfg.s3),
     };
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -148,6 +149,7 @@ fn main() -> Result<()> {
             admin_api = %state.client.base_url(),
             service_key = state.service.as_ref().map_or("-", |c| c.access_key()),
             theme = %state.theme.source(),
+            s3_endpoint = state.s3.endpoint.as_deref().unwrap_or("-"),
             idle_timeout_mins = cfg.session.idle_timeout_mins,
             absolute_max_hours = cfg.session.absolute_max_hours,
             "s32p-webui listening"
