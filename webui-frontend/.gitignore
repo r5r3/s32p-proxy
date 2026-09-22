@@ -1,0 +1,7 @@
+node_modules/
+
+# `dist/` is committed as an empty directory, because `rust-embed` wants it to
+# exist at compile time and somebody building only the proxy should get a
+# binary and a sentence, not a macro error. What Vite puts in it is not ours.
+dist/*
+!dist/.gitkeep

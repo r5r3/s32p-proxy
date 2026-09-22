@@ -44,6 +44,7 @@ This repository is a Rust workspace with multiple crates:
 
 Outside the workspace:
 
+- `webui-frontend/`: the self-service portal's single-page app (Svelte 5 + Vite + TypeScript). Built by `pixi run webui-build` and embedded in the web UI backend; `pixi run webui-dev` serves it against a running backend.
 - `tests-integration/`: pixi-managed pytest harness. Spawns the real proxy + workers, drives them through a matrix of S3 clients (boto3 path-style + virtual-hosted, aws-cli, mount-s3 + rclone FUSE mounts) plus AWS-compat probes. Run with `cd tests-integration && pixi run test`. Layout + how to extend in `tests-integration/README.md`.
 
 ---

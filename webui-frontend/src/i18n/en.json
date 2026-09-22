@@ -1,0 +1,69 @@
+{
+  "login": {
+    "heading": "Sign in",
+    "username": "User name",
+    "password": "Password",
+    "submit": "Sign in",
+    "working": "Signing in…",
+    "rejected": "Wrong user name or password.",
+    "hint": "Use the account you log in to the cluster with."
+  },
+  "home": {
+    "placeholder": "You are signed in. The pages of the portal arrive with the next phases.",
+    "signOut": "Sign out"
+  },
+  "notEntitled": {
+    "heading": "Not available for your account",
+    "body": "Your user name and password are correct. This service is not open to your account.",
+    "hint": "Ask the people who run your storage what is needed to use it.",
+    "back": "Back to sign in"
+  },
+  "notFound": {
+    "heading": "No such page",
+    "body": "This address does not belong to any page of this portal.",
+    "back": "Back to sign in"
+  },
+  "language": {
+    "label": "Language",
+    "de": "Deutsch",
+    "en": "English"
+  },
+  "problem": {
+    "network": "The portal could not be reached. Check your connection and try again.",
+    "unexpected": "Something went wrong. Please try again."
+  },
+  "error": {
+    "invalid_credentials": "Your session is no longer valid. Please sign in again.",
+    "request_expired": "Your computer's clock is out of step with the server. Correct the time and try again.",
+    "malformed_request": "The service could not read that request. Please reload the page and try again.",
+    "unsigned_payload": "That request was not signed the way this service requires. Please reload the page.",
+    "body_hash_mismatch": "The request changed on its way to the service. Please try again.",
+    "not_found": "That does not exist, or it is not yours to see.",
+    "not_entitled": "This service is not open to your account.",
+    "internal": "Something went wrong on the server. Please try again; if it keeps happening, report it.",
+    "overloaded": "The service is busy right now. Please try again in a moment.",
+    "too_many_attempts": "Too many attempts. Please wait {seconds} seconds and try again.",
+    "misdirected_request": "This portal is configured with the wrong address for the storage service.",
+    "invalid_password": "That password is not correct.",
+    "portal_token_required": "This can only be done while you are signed in here.",
+    "key_name_taken": "You already have a key with that name.",
+    "invalid_key_name": "That cannot be a key name. Use letters, digits, dots and hyphens.",
+    "too_many_keys": "You have as many keys as you may have. Delete one before making another.",
+    "concurrent_change": "This changed while you were working on it. Nothing was saved — reload and try again.",
+    "invalid_scope": "That is not a bucket you can limit a key to.",
+    "not_a_directory": "That path is a file, not a folder.",
+    "directory_too_large": "This folder has too many entries to list. Type the path you are looking for instead.",
+    "permission_denied": "Your account may not open this folder.",
+    "browse_unavailable": "Browsing is not available right now. Your other pages still work; try again in a moment.",
+    "not_the_owner": "Only the owner of a folder can register it.",
+    "not_registerable": "This folder cannot be registered. It is outside the areas your site allows for it.",
+    "bucket_name_taken": "You already have a bucket with that name.",
+    "invalid_bucket_name": "That is not a valid bucket name: 3 to 63 characters, from lower-case letters, digits, dots and hyphens.",
+    "too_many_buckets": "You have as many buckets as you may have. Unregister one before registering another.",
+    "too_many_requests": "You are sending more requests than this service allows. Please wait {seconds} seconds.",
+    "share_name_taken": "There is already a bucket of that name on the other side. Share it under a different name.",
+    "invalid_recipient": "That is not someone this bucket can be shared with: a person who can sign in to this service, or a group your site allows sharing with.",
+    "too_many_shares": "This bucket is shared with as many recipients as it may be. Sharing with a group is usually the better way.",
+    "own_bucket": "This bucket is already yours. Rename it instead of sharing it with yourself."
+  }
+}

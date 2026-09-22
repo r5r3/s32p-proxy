@@ -1,0 +1,125 @@
+/* The design tokens, and the only file in this repository allowed to name a
+ * colour or a typeface (design §6.2). `pixi run check-theme` enforces that,
+ * and enforces the shape below: every `--color-*` and `--shadow-*` token is
+ * defined three times — once for light, once for the browser's dark
+ * preference, once for an explicit dark choice — so a theme that overrides
+ * only the light palette is caught here rather than by a user staring at brand
+ * colours on a dark ground.
+ *
+ * Sizes, spacings and typefaces are defined once: they do not change with the
+ * colour scheme.
+ *
+ * The default theme has an identity of its own — warm paper and a deep green —
+ * rather than a washed-out version of anybody's corporate palette. A public
+ * default that looks like a placeholder is a default nobody deploys, and a code
+ * path nobody exercises is one that breaks unnoticed.
+ */
+
+:root {
+  /* Surfaces, from the page backwards to what sits on top of it. */
+  --color-bg: #f4f3ef;
+  --color-surface: #fffefb;
+  --color-surface-sunken: #eceae3;
+  --color-border: #d8d5cb;
+  --color-border-strong: #b4b0a3;
+
+  /* Text. `muted` is for what may be skipped, never for what must be read. */
+  --color-text: #1c2024;
+  --color-text-muted: #5c6168;
+  --color-text-inverted: #fbfdfb;
+
+  /* The one colour that means "this is the action". */
+  --color-accent: #2f6f5e;
+  --color-accent-hover: #255a4c;
+  --color-accent-quiet: #e3efea;
+
+  /* States. Danger is also what a destructive confirmation is built from. */
+  --color-danger: #9b2c23;
+  --color-danger-quiet: #f7e6e4;
+  --color-success: #2f6f3f;
+  --color-success-quiet: #e4efe6;
+  --color-focus: #1d6fb8;
+
+  --shadow-card: 0 1px 2px rgba(28, 32, 36, 0.06), 0 4px 12px rgba(28, 32, 36, 0.05);
+  --shadow-raised: 0 2px 6px rgba(28, 32, 36, 0.1), 0 12px 32px rgba(28, 32, 36, 0.12);
+
+  /* Typography. The stacks are system faces: a licensed corporate typeface is
+   * a deployment artifact and belongs in the theme directory, never here. */
+  --font-body: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --text-sm: 0.8125rem;
+  --text-base: 1rem;
+  --text-lg: 1.25rem;
+  --text-xl: 1.75rem;
+  --line-tight: 1.25;
+  --line-body: 1.6;
+
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.5rem;
+  --space-6: 2rem;
+  --space-7: 3rem;
+
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --radius-lg: 14px;
+
+  /* Long German compounds need the room; prose stops being readable past it. */
+  --measure: 62ch;
+}
+
+@media (prefers-color-scheme: dark) {
+  /* Guarded, so that an explicit light choice wins over the browser's
+   * preference. The `[data-theme="dark"]` block below is the mirror of it. */
+  :root:not([data-theme="light"]) {
+    --color-bg: #14171b;
+    --color-surface: #1b1f25;
+    --color-surface-sunken: #101317;
+    --color-border: #2c323a;
+    --color-border-strong: #454d57;
+
+    --color-text: #e9ecef;
+    --color-text-muted: #a0a8b2;
+    --color-text-inverted: #12161a;
+
+    --color-accent: #63bda5;
+    --color-accent-hover: #7bcfb8;
+    --color-accent-quiet: #1c2b28;
+
+    --color-danger: #e2867c;
+    --color-danger-quiet: #2c1c1a;
+    --color-success: #7cc08d;
+    --color-success-quiet: #1b2a1f;
+    --color-focus: #6cb3ef;
+
+    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.5), 0 4px 12px rgba(0, 0, 0, 0.35);
+    --shadow-raised: 0 2px 6px rgba(0, 0, 0, 0.55), 0 12px 32px rgba(0, 0, 0, 0.45);
+  }
+}
+
+:root[data-theme="dark"] {
+  --color-bg: #14171b;
+  --color-surface: #1b1f25;
+  --color-surface-sunken: #101317;
+  --color-border: #2c323a;
+  --color-border-strong: #454d57;
+
+  --color-text: #e9ecef;
+  --color-text-muted: #a0a8b2;
+  --color-text-inverted: #12161a;
+
+  --color-accent: #63bda5;
+  --color-accent-hover: #7bcfb8;
+  --color-accent-quiet: #1c2b28;
+
+  --color-danger: #e2867c;
+  --color-danger-quiet: #2c1c1a;
+  --color-success: #7cc08d;
+  --color-success-quiet: #1b2a1f;
+  --color-focus: #6cb3ef;
+
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.5), 0 4px 12px rgba(0, 0, 0, 0.35);
+  --shadow-raised: 0 2px 6px rgba(0, 0, 0, 0.55), 0 12px 32px rgba(0, 0, 0, 0.45);
+}

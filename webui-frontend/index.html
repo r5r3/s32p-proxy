@@ -1,0 +1,20 @@
+<!doctype html>
+<!-- `lang` is corrected by `src/lib/i18n.ts` as soon as the locale is resolved
+     (design §6.3): screen readers pick the wrong voice without it, and German
+     compounds do not hyphenate without it. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="/theme/favicon.svg" type="image/svg+xml" />
+    <!-- The site's own tokens, served by the backend with per-file fallback to
+         the built-in default. It is loaded after the bundle's own stylesheet,
+         so a theme overrides and never has to repeat. -->
+    <link rel="stylesheet" href="/theme/theme.css" />
+    <title>s32p</title>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

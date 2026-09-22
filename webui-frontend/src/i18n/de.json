@@ -1,0 +1,69 @@
+{
+  "login": {
+    "heading": "Anmelden",
+    "username": "Benutzername",
+    "password": "Passwort",
+    "submit": "Anmelden",
+    "working": "Anmeldung läuft…",
+    "rejected": "Benutzername oder Passwort ist falsch.",
+    "hint": "Verwenden Sie das Konto, mit dem Sie sich am Cluster anmelden."
+  },
+  "home": {
+    "placeholder": "Sie sind angemeldet. Die Seiten des Portals kommen mit den nächsten Phasen.",
+    "signOut": "Abmelden"
+  },
+  "notEntitled": {
+    "heading": "Für Ihr Konto nicht verfügbar",
+    "body": "Benutzername und Passwort sind richtig. Dieser Dienst steht Ihrem Konto nicht offen.",
+    "hint": "Fragen Sie beim Betrieb Ihres Speichers nach, was für die Nutzung nötig ist.",
+    "back": "Zurück zur Anmeldung"
+  },
+  "notFound": {
+    "heading": "Keine solche Seite",
+    "body": "Zu dieser Adresse gehört keine Seite dieses Portals.",
+    "back": "Zurück zur Anmeldung"
+  },
+  "language": {
+    "label": "Sprache",
+    "de": "Deutsch",
+    "en": "English"
+  },
+  "problem": {
+    "network": "Das Portal war nicht erreichbar. Prüfen Sie Ihre Verbindung und versuchen Sie es erneut.",
+    "unexpected": "Etwas ist schiefgegangen. Bitte versuchen Sie es erneut."
+  },
+  "error": {
+    "invalid_credentials": "Ihre Sitzung ist nicht mehr gültig. Bitte melden Sie sich erneut an.",
+    "request_expired": "Die Uhr Ihres Rechners weicht von der des Servers ab. Korrigieren Sie die Uhrzeit und versuchen Sie es erneut.",
+    "malformed_request": "Der Dienst konnte diese Anfrage nicht lesen. Bitte laden Sie die Seite neu und versuchen Sie es erneut.",
+    "unsigned_payload": "Diese Anfrage war nicht so signiert, wie dieser Dienst es verlangt. Bitte laden Sie die Seite neu.",
+    "body_hash_mismatch": "Die Anfrage hat sich auf dem Weg zum Dienst verändert. Bitte versuchen Sie es erneut.",
+    "not_found": "Das gibt es nicht, oder es ist nichts, was Sie sehen dürfen.",
+    "not_entitled": "Dieser Dienst steht Ihrem Konto nicht offen.",
+    "internal": "Auf dem Server ist etwas schiefgegangen. Bitte versuchen Sie es erneut; wenn es bleibt, melden Sie es.",
+    "overloaded": "Der Dienst ist gerade ausgelastet. Bitte versuchen Sie es gleich noch einmal.",
+    "too_many_attempts": "Zu viele Versuche. Bitte warten Sie {seconds} Sekunden und versuchen Sie es dann erneut.",
+    "misdirected_request": "Dieses Portal ist mit der falschen Adresse des Speicherdienstes konfiguriert.",
+    "invalid_password": "Dieses Passwort ist nicht richtig.",
+    "portal_token_required": "Das ist nur möglich, solange Sie hier angemeldet sind.",
+    "key_name_taken": "Sie haben bereits einen Schlüssel mit diesem Namen.",
+    "invalid_key_name": "Das kann kein Schlüsselname sein. Erlaubt sind Buchstaben, Ziffern, Punkte und Bindestriche.",
+    "too_many_keys": "Sie haben so viele Schlüssel, wie Sie haben dürfen. Löschen Sie einen, bevor Sie einen neuen anlegen.",
+    "concurrent_change": "Das hat sich geändert, während Sie daran gearbeitet haben. Es wurde nichts gespeichert – bitte neu laden und erneut versuchen.",
+    "invalid_scope": "Auf diesen Bucket lässt sich kein Schlüssel einschränken.",
+    "not_a_directory": "Dieser Pfad ist eine Datei, kein Ordner.",
+    "directory_too_large": "Dieser Ordner hat zu viele Einträge, um ihn aufzulisten. Geben Sie stattdessen den gesuchten Pfad ein.",
+    "permission_denied": "Ihr Konto darf diesen Ordner nicht öffnen.",
+    "browse_unavailable": "Das Durchsuchen ist gerade nicht verfügbar. Ihre übrigen Seiten funktionieren weiter; versuchen Sie es gleich noch einmal.",
+    "not_the_owner": "Nur wem ein Ordner gehört, kann ihn registrieren.",
+    "not_registerable": "Dieser Ordner lässt sich nicht registrieren. Er liegt außerhalb der Bereiche, die Ihre Einrichtung dafür vorsieht.",
+    "bucket_name_taken": "Sie haben bereits einen Bucket mit diesem Namen.",
+    "invalid_bucket_name": "Das ist kein gültiger Bucket-Name: 3 bis 63 Zeichen aus Kleinbuchstaben, Ziffern, Punkten und Bindestrichen.",
+    "too_many_buckets": "Sie haben so viele Buckets, wie Sie haben dürfen. Heben Sie eine Registrierung auf, bevor Sie eine neue anlegen.",
+    "too_many_requests": "Sie senden mehr Anfragen, als dieser Dienst erlaubt. Bitte warten Sie {seconds} Sekunden.",
+    "share_name_taken": "Auf der anderen Seite gibt es bereits einen Bucket mit diesem Namen. Teilen Sie ihn unter einem anderen Namen.",
+    "invalid_recipient": "Damit lässt sich dieser Bucket nicht teilen: möglich sind Personen, die sich an diesem Dienst anmelden können, und Gruppen, die Ihre Einrichtung zum Teilen zulässt.",
+    "too_many_shares": "Dieser Bucket ist mit so vielen Stellen geteilt, wie möglich ist. Mit einer Gruppe zu teilen ist hier meist der bessere Weg.",
+    "own_bucket": "Dieser Bucket gehört bereits Ihnen. Benennen Sie ihn um, statt ihn mit sich selbst zu teilen."
+  }
+}

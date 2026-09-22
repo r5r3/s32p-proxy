@@ -115,7 +115,8 @@ function checkComponents(problems) {
   const patterns = [
     [/#[0-9a-fA-F]{3,8}\b/, "a hex colour"],
     [/\b(?:rgba?|hsla?|oklch|oklab|lab|lch|color-mix)\s*\(/, "a colour function"],
-    [/\bfont-family\s*:/, "a font-family declaration"],
+    // `font-family: var(--font-body)` is the point; a literal stack is the hole.
+    [/\bfont-family\s*:(?!\s*var\()/, "a font-family that is not a token"],
   ];
   for (const file of walk(join(FRONTEND, "src"), [".css", ".svelte", ".ts", ".js"])) {
     if (file === TOKEN_FILE) continue;
@@ -124,7 +125,7 @@ function checkComponents(problems) {
       for (const [pattern, what] of patterns) {
         if (pattern.test(line)) {
           problems.push(
-            `${shortPath(file)}:${index + 1}: ${what} outside the token file — use a var(--color-…) token`,
+            `${shortPath(file)}:${index + 1}: ${what} — the token file is the only place for one`,
           );
           break;
         }

@@ -33,7 +33,10 @@ release = { cmd = "node scripts/check-dist.mjs && cargo build --release", depend
 # today and are what a hook or a pipeline would call if either ever arrives.
 check-theme = "node scripts/check-theme.mjs"   # design §6.2
 check-i18n  = "node scripts/check-i18n.mjs"    # design §6.3
-check       = { depends-on = ["check-theme", "check-i18n"] }
+# `svelte-check`: the frontend's own types, including the API shapes the pages
+# read. Needs the packages installed, which the other two do not.
+check-types = { cmd = "npm run check", cwd = "webui-frontend", depends-on = ["webui-install"] }
+check       = { depends-on = ["check-theme", "check-i18n", "check-types"] }
 
 [dependencies]
 nodejs = ">=26,<27"
