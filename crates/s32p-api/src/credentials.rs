@@ -31,6 +31,19 @@ pub struct KeyView {
     /// every bucket its person can see.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope:                   Option<Vec<String>>,
+    /// When this key was disabled, in seconds since the Unix epoch. Absent
+    /// while it works, which is every key normally.
+    ///
+    /// The deprovisioning sweep disables a leaving person's keys for the
+    /// length of their grace period, and an operator can disable one by hand
+    /// (`s32p-ctl user disable`); the proxy refuses a disabled key on the S3
+    /// path. Without this on the wire the only sign of that is a
+    /// `SignatureDoesNotMatch` from whatever client hits it first, which is
+    /// why the profile page has a status column at all (design §3.5) — and why
+    /// `UserDoc::disabled_at` said, before this field existed, that this is
+    /// where it surfaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_at_epoch_secs:  Option<i64>,
 }
 
 impl From<&UserDoc> for KeyView {
@@ -41,6 +54,7 @@ impl From<&UserDoc> for KeyView {
             rotated_at_epoch_secs:   key.rotated_at,
             last_used_at_epoch_secs: key.last_used_at,
             scope:                   key.scope.clone(),
+            disabled_at_epoch_secs:  key.disabled_at,
         }
     }
 }
@@ -178,6 +192,19 @@ mod tests {
         let scoped = UserDoc { scope: Some(vec!["b-1".into()]), ..key() };
         let json = serde_json::to_value(KeyView::from(&scoped)).unwrap();
         assert_eq!(json["scope"], serde_json::json!(["b-1"]));
+    }
+
+    #[test]
+    fn a_disabled_key_says_so_and_a_working_one_says_nothing() {
+        // The stamp is the status: a client that has it can tell a key the
+        // sweep disabled from one that works, which is the whole point of
+        // carrying it.
+        let disabled = UserDoc { disabled_at: Some(1_700_009_999), ..key() };
+        let json = serde_json::to_value(KeyView::from(&disabled)).unwrap();
+        assert_eq!(json["disabled_at_epoch_secs"], 1_700_009_999_i64);
+
+        let json = serde_json::to_value(KeyView::from(&key())).unwrap();
+        assert!(json.get("disabled_at_epoch_secs").is_none(), "a working key carries no stamp");
     }
 
     #[test]

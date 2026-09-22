@@ -107,6 +107,17 @@ class _CtlDirectory:
 
     # ----- users -----
 
+    def disable_user(self, access_key: str) -> None:
+        """`user disable`. What the deprovisioning sweep does to a leaving
+        person's keys for the length of their grace period, and what an
+        operator can do by hand. The proxy refuses a disabled key, and
+        `GET /v1/credentials/self` reports it as the key's status."""
+        self._run("user", "disable", "--access-key", access_key)
+
+    def enable_user(self, access_key: str) -> None:
+        """`user enable`: clear the stamp again."""
+        self._run("user", "enable", "--access-key", access_key)
+
     def add_user(self, user: User, *, service: bool = False) -> User:
         """`user add`. `service=True` makes it a service credential (companion
         §10.1): its uid's person can neither list nor manage it, which is what

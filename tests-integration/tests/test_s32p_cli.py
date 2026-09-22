@@ -440,6 +440,13 @@ def _scope_cell(world, home: Path, key: str) -> str:
     return row[-1]
 
 
+def _status_cell(world, home: Path, key: str) -> str:
+    run = _keys(world, home)
+    assert run.returncode == 0, run.stderr
+    [row] = [r for r in _cells(run.stdout) if r[0] == key]
+    return row[-2]
+
+
 def _secret_shown(run: subprocess.CompletedProcess[str]) -> str:
     assert run.returncode == 0, run.stderr
     found = re.search(r"^secret key: (\S+)$", run.stdout, re.MULTILINE)
@@ -541,6 +548,32 @@ def test_a_key_is_created_scoped_rotated_and_deleted_with_a_login(world, tmp_pat
     again = _keys(world, tmp_path, "create", "cli", stdin=PASSWORD + "\n")
     assert _signs(world, name, _secret_shown(again))
     assert _keys(world, tmp_path, "rm", name, stdin=PASSWORD + "\n").returncode == 0
+
+
+def test_a_disabled_key_reads_as_disabled_and_not_as_a_working_one(world, tmp_path):
+    """Design §3.5. The sweep disables a leaving person's keys for their grace
+    period, and the proxy refuses them from that moment. If the listing does not
+    say so, the owner's first clue is a `SignatureDoesNotMatch` from whichever
+    client hits it first."""
+    assert _login(world, tmp_path).returncode == 0
+    name = f"{world.me.pw_name}-off"
+    assert _keys(world, tmp_path, "create", "off", stdin=PASSWORD + "\n").returncode == 0
+
+    try:
+        assert _status_cell(world, tmp_path, name) == "active"
+        assert "disabled_at_epoch_secs" not in _listed(world, tmp_path)[name], "nothing to say"
+
+        world.directory.disable_user(name)
+
+        assert _status_cell(world, tmp_path, name) == "disabled"
+        assert _listed(world, tmp_path)[name]["disabled_at_epoch_secs"] > 0
+        # And a sentence, because the word alone says neither who did it nor
+        # that S3 is already refusing the key.
+        listed = _keys(world, tmp_path)
+        assert f"disabled, and refused by S3: {name} (" in listed.stdout, listed.stdout
+    finally:
+        world.directory.enable_user(name)
+        _keys(world, tmp_path, "rm", name, stdin=PASSWORD + "\n")
 
 
 def test_a_change_to_a_key_is_refused_before_the_password_is_read(world, tmp_path):

@@ -148,6 +148,7 @@ mod tests {
             created_at_epoch_secs:   None,
             rotated_at_epoch_secs:   None,
             scope:                   None,
+            disabled_at_epoch_secs:  None,
         };
         let listed = KeysResponse { keys: vec![key("alice"), key("alice-ci")], max_keys: 3 };
         assert!(room_for("alice-backup", &listed).is_ok());

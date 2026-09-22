@@ -64,9 +64,17 @@ pub fn logged_in(login: &LoginResponse, kept_in: &Path) -> String {
     )
 }
 
-/// Your keys: when each was made and last given a new secret, what it reaches,
-/// and how many you may hold. `seen` gives a scope's buckets their names;
-/// without it a scope shows its ids.
+/// Your keys, as design §3.5 lists them: when each was made, last given a new
+/// secret and last used, whether it still works, what it reaches, and how many
+/// you may hold.
+///
+/// `USED` is the third date and reads as one — it is when a request last used
+/// the key, and it is up to an hour behind, because the proxy reports usage to
+/// `admind` and `admind` writes it at most hourly. It answers the question
+/// that stops somebody deleting the wrong key during a migration.
+///
+/// `seen` gives a scope's buckets their names; without it a scope shows its
+/// ids.
 pub fn keys(response: &KeysResponse, seen: Option<&BucketsResponse>) -> String {
     if response.keys.is_empty() {
         return format!(
@@ -82,15 +90,44 @@ pub fn keys(response: &KeysResponse, seen: Option<&BucketsResponse>) -> String {
                 k.access_key.clone(),
                 date(k.created_at_epoch_secs),
                 date(k.rotated_at_epoch_secs),
+                date(k.last_used_at_epoch_secs),
+                // A key the sweep or an operator disabled is refused on the S3
+                // path. Saying "active" for every other key is a column of the
+                // same word nearly always — and the one time it is not is the
+                // time somebody is reading this to find out why their client
+                // stopped working.
+                if k.disabled_at_epoch_secs.is_some() { "disabled" } else { "active" }.to_string(),
                 reaches(k.scope.as_deref(), seen),
             ]
         })
         .collect();
     format!(
-        "{}\n{} of at most {} keys\n",
-        table(&["KEY", "CREATED", "ROTATED", "SCOPE"], &rows),
+        "{}\n{} of at most {} keys\n{}",
+        table(&["KEY", "CREATED", "ROTATED", "USED", "STATUS", "SCOPE"], &rows),
         response.keys.len(),
-        response.max_keys
+        response.max_keys,
+        disabled_note(response),
+    )
+}
+
+/// What a disabled key needs said under the table.
+///
+/// Nothing its owner did, and nothing they can undo — so the line says who
+/// did it and when, rather than offering them a button.
+fn disabled_note(response: &KeysResponse) -> String {
+    let which: Vec<String> = response
+        .keys
+        .iter()
+        .filter(|k| k.disabled_at_epoch_secs.is_some())
+        .map(|k| format!("{} ({})", printable(&k.access_key), date(k.disabled_at_epoch_secs)))
+        .collect();
+    if which.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\ndisabled, and refused by S3: {}. A key is disabled by an operator, or by the sweep \
+         that runs while an account is being closed; ask yours.\n",
+        which.join(", ")
     )
 }
 
@@ -497,6 +534,7 @@ mod tests {
             created_at_epoch_secs:   Some(365 * 86_400 + 12 * 3600),
             rotated_at_epoch_secs:   None,
             scope:                   scope.map(|ids| ids.iter().map(|id| id.to_string()).collect()),
+            disabled_at_epoch_secs:  None,
         }
     }
 
@@ -514,7 +552,7 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines[0].split_whitespace().collect::<Vec<_>>(),
-            ["KEY", "CREATED", "ROTATED", "SCOPE"]
+            ["KEY", "CREATED", "ROTATED", "USED", "STATUS", "SCOPE"]
         );
         assert_eq!(column(lines[0], "CREATED"), column(lines[1], "1971-01-01 12:00 UTC"));
         assert_eq!(column(lines[0], "ROTATED"), column(lines[1], "-  "));
@@ -523,10 +561,41 @@ mod tests {
         assert!(lines[3].ends_with("no buckets"), "{:?}", lines[3]);
         assert_eq!(&lines[4..], ["", "3 of at most 5 keys"]);
 
+        // Nothing is disabled here, so the table says so in a word and adds
+        // no line about it.
+        assert_eq!(column(lines[0], "STATUS"), column(lines[1], "active"));
+        assert!(!text.contains("refused by S3"), "{text}");
+
         // Without the buckets, the ids.
         assert!(keys(&response, None).contains("b-2, b-4, b-gone"));
         let none = KeysResponse { keys: vec![], max_keys: 5 };
         assert_eq!(keys(&none, None), "no keys; `s32p keys create` makes one (you may hold 5)\n");
+    }
+
+    #[test]
+    fn a_disabled_key_says_so_in_the_table_and_underneath_it() {
+        let disabled = KeyView {
+            disabled_at_epoch_secs: Some(365 * 86_400 + 13 * 3600),
+            // Something was using it until it was disabled, which is what
+            // makes that worth reporting rather than silently dropping.
+            last_used_at_epoch_secs: Some(365 * 86_400 + 14 * 3600),
+            ..key("alice-ci", None)
+        };
+        let response = KeysResponse { keys: vec![key("alice", None), disabled], max_keys: 5 };
+        let text = keys(&response, None);
+        let lines: Vec<&str> = text.lines().collect();
+
+        assert_eq!(column(lines[0], "STATUS"), column(lines[1], "active"));
+        assert_eq!(column(lines[0], "STATUS"), column(lines[2], "disabled"));
+        assert_eq!(column(lines[0], "USED"), column(lines[2], "1971-01-01 14:00 UTC"));
+        // Nothing has used the other one, and that reads as a dash, not a gap.
+        assert_eq!(lines[1].matches(" - ").count(), 2, "rotated and used: {:?}", lines[1]);
+        // And the sentence, because the word alone does not say who did it or
+        // that S3 is already refusing the key.
+        assert!(
+            text.contains("disabled, and refused by S3: alice-ci (1971-01-01 13:00 UTC)."),
+            "{text}"
+        );
     }
 
     #[test]
