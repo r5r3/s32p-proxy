@@ -319,3 +319,148 @@ def test_a_source_over_its_ceiling_is_refused_with_a_retry_after(throttled):
     assert refused.status_code == 429
     assert refused.json()["error"] == "too_many_attempts"
     assert 1 <= int(refused.headers["retry-after"]) <= 60
+
+
+@pytest.fixture(scope="module")
+def portal(tmp_path_factory):
+    """The portal over a real directory, which is what a key needs: creating
+    one writes to it. Phase 1 was developed at the `login` level, which has
+    none — phase 2 is the first that cannot be."""
+    with Stack(root=tmp_path_factory.mktemp("portal-keys") / "stack", level="directory") as stack:
+        yield stack
+
+
+def _signed_in(stack: Stack) -> requests.Session:
+    session = browser(stack)
+    session.get(url(stack, "/api/session"))
+    signed_in = session.post(
+        url(stack, "/api/login"),
+        json={"username": stack.me.pw_name, "password": stack.password},
+        headers=csrf_of(session),
+    )
+    assert signed_in.status_code == 200, signed_in.text
+    return session
+
+
+def _key_names(session: requests.Session, stack: Stack) -> list[str]:
+    listed = session.get(url(stack, "/api/keys"))
+    assert listed.status_code == 200, listed.text
+    return [k["access_key"] for k in listed.json()["keys"]]
+
+
+@pytest.mark.requires_openbao
+def test_a_key_is_created_listed_rotated_scoped_and_deleted_through_the_portal(portal):
+    """The whole of §3.6 through the browser's own API: the session names the
+    portal token, the token signs the call, and the password comes with every
+    act that issues a secret."""
+    session = _signed_in(portal)
+    name = f"{portal.me.pw_name}-web"
+    body = {"suffix": "web", "password": portal.password}
+
+    listed = session.get(url(portal, "/api/keys"))
+    assert listed.status_code == 200, listed.text
+    assert listed.headers["cache-control"] == "no-store"
+    assert listed.json()["max_keys"] >= 1
+    assert name not in [k["access_key"] for k in listed.json()["keys"]]
+    assert "secret_key" not in listed.text, "a listing never carries one"
+
+    created = session.post(url(portal, "/api/keys"), json=body, headers=csrf_of(session))
+    assert created.status_code == 201, created.text
+    secret = created.json()["secret_key"]
+    assert secret and created.json()["access_key"] == name
+    # The one response in the product that carries a secret, and it says so.
+    assert created.headers["cache-control"] == "no-store"
+    assert portal.password not in created.text
+
+    assert name in _key_names(session, portal)
+
+    rotated = session.post(
+        url(portal, f"/api/keys/{name}/rotate"),
+        json={"password": portal.password},
+        headers=csrf_of(session),
+    )
+    assert rotated.status_code == 200, rotated.text
+    assert rotated.json()["secret_key"] not in ("", secret), "a rotation is a new secret"
+    assert rotated.headers["cache-control"] == "no-store"
+
+    # Scope carries no password: narrowing a key you hold gains you nothing.
+    buckets = session.get(url(portal, "/api/keys")).json()["keys"]
+    assert [k for k in buckets if k["access_key"] == name][0].get("scope") is None
+
+    narrowed = session.put(
+        url(portal, f"/api/keys/{name}/scope"),
+        json={"bucket_ids": []},
+        headers=csrf_of(session),
+    )
+    assert narrowed.status_code == 200, narrowed.text
+    assert narrowed.json()["scope"] == []
+
+    widened = session.put(
+        url(portal, f"/api/keys/{name}/scope"),
+        json={"bucket_ids": None},
+        headers=csrf_of(session),
+    )
+    assert widened.status_code == 200, widened.text
+    assert "scope" not in widened.json()
+
+    deleted = session.delete(
+        url(portal, f"/api/keys/{name}"),
+        json={"password": portal.password},
+        headers=csrf_of(session),
+    )
+    assert deleted.status_code == 204, deleted.text
+    assert name not in _key_names(session, portal)
+
+
+@pytest.mark.requires_openbao
+def test_what_the_key_routes_refuse_before_they_relay_anything(portal):
+    """Each of these is this service's own answer, reached without asking
+    `admind` — which is why none of them costs a password attempt there."""
+    session = _signed_in(portal)
+    before = _key_names(session, portal)
+
+    # No CSRF header: a form from another origin can send the cookies and not
+    # this.
+    forged = session.post(
+        url(portal, "/api/keys"),
+        json={"suffix": "forged", "password": portal.password},
+    )
+    assert forged.status_code == 400 and forged.json()["error"] == "malformed_request"
+
+    # A name that could not be a key. `paths::credential` substitutes it into
+    # the path, so this is the one that must never be relayed.
+    for spelling in ["..%2Fbuckets", "a%2Fb"]:
+        aimed = session.delete(
+            url(portal, f"/api/keys/{spelling}"),
+            json={"password": portal.password},
+            headers=csrf_of(session),
+        )
+        assert aimed.status_code in (404, 405), f"{spelling}: {aimed.status_code} {aimed.text}"
+
+    # An empty password is an anonymous bind at the far end.
+    empty = session.post(
+        url(portal, "/api/keys"),
+        json={"suffix": "empty", "password": ""},
+        headers=csrf_of(session),
+    )
+    assert empty.status_code == 403 and empty.json()["error"] == "invalid_password"
+
+    # And a wrong one is `admind`'s answer, relayed by its code.
+    wrong = session.post(
+        url(portal, "/api/keys"),
+        json={"suffix": "wrong", "password": "not the password"},
+        headers=csrf_of(session),
+    )
+    assert wrong.status_code == 403, wrong.text
+    assert wrong.json()["error"] == "invalid_password"
+
+    assert _key_names(session, portal) == before, "nothing was created by any of that"
+
+
+@pytest.mark.requires_openbao
+def test_a_browser_that_is_not_signed_in_reaches_no_key(portal):
+    anonymous = browser(portal)
+    for method, path in [("get", "/api/keys"), ("post", "/api/keys")]:
+        answer = getattr(anonymous, method)(url(portal, path), json={"password": "x"})
+        assert answer.status_code == 401, f"{method} {path}: {answer.text}"
+        assert answer.json()["error"] == "invalid_credentials"

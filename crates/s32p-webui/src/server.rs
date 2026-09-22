@@ -62,8 +62,15 @@ async fn security_headers(
     request: Request<axum::body::Body>,
     next: axum::middleware::Next,
 ) -> Response {
+    let is_api = request.uri().path().starts_with("/api/");
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
+    // Nothing under `/api/` is cacheable: every answer is about the person who
+    // asked, and one of them carries a key's secret exactly once (§3.5). A
+    // default, so a route that wants to say something stronger still can.
+    if is_api && !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     // `/theme/*` sets its own, stricter policy (a sandbox around operator-
     // supplied files), so this one is a default and not an override.
     if !headers.contains_key("content-security-policy") {

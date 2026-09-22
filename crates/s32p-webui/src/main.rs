@@ -10,6 +10,7 @@
 
 mod api;
 mod config;
+mod keys;
 mod ratelimit;
 mod server;
 mod session;

@@ -19,9 +19,10 @@ use s32p_api::{ApiError, Client, ClientError, Credentials, ErrorCode, LoginReque
 use serde::Deserialize;
 
 use crate::{
+    keys,
     ratelimit::{Edge, Verdict},
     server::PeerAddr,
-    session::Sessions,
+    session::{Session, Sessions},
     theme::Theme,
 };
 
@@ -70,8 +71,69 @@ pub fn routes(state: WebState) -> Router {
         .route("/api/session", get(whoami))
         .route("/api/site", get(site))
         .route("/theme/{*path}", get(theme_file))
+        .merge(keys::routes())
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
+}
+
+/// What a request is asking to do, which decides what it has to prove.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Intent {
+    /// A read. The session is enough.
+    Read,
+    /// Anything that changes something, which must also carry the session's
+    /// own CSRF token in [`CSRF_HEADER`].
+    Change,
+}
+
+/// The session this request is made in, or the code that says why there is
+/// none to act in.
+///
+/// A code rather than a response: deciding *why* a request is refused belongs
+/// here, and rendering it belongs with the caller, which is the same division
+/// the rest of this service keeps between `admind` and the SPA.
+///
+/// The CSRF check is against the **session's** token rather than merely
+/// against a matching cookie, because here there is a session to check it
+/// against — the double submit in [`login`] is what a request with no session
+/// yet has to make do with.
+///
+/// A request that fails either check does not count as use: an idle timeout
+/// that a forged request could keep pushing back is not an idle timeout.
+pub fn session_for(
+    state: &WebState,
+    headers: &HeaderMap,
+    intent: Intent,
+) -> Result<Session, ErrorCode> {
+    let Some(id) = cookie(headers, SESSION_COOKIE) else {
+        return Err(ErrorCode::InvalidCredentials);
+    };
+    let Some(session) = state.sessions.peek(&id) else {
+        return Err(ErrorCode::InvalidCredentials);
+    };
+    if intent == Intent::Change
+        && !constant_time_eq(header_value(headers, CSRF_HEADER).as_bytes(), session.csrf.as_bytes())
+    {
+        return Err(ErrorCode::MalformedRequest);
+    }
+    state.sessions.touch(&id);
+    Ok(session)
+}
+
+/// What a call to `admind` that did not succeed becomes here.
+///
+/// A refusal is relayed by its code, because the SPA owns the prose for every
+/// one of them (§6.3) and this service inventing a second vocabulary would
+/// mean two catalogues. Anything else is this deployment's problem and not the
+/// browser's: it goes to the log, where an operator can act on it.
+pub fn failed(e: ClientError) -> Response {
+    match e {
+        ClientError::Api(e) => refuse(e.error),
+        e => {
+            tracing::error!(error = %format_args!("{e:#}"), "the admin API could not be reached");
+            refuse(ErrorCode::Internal)
+        }
+    }
 }
 
 /// The one request body in this product that carries a password.
