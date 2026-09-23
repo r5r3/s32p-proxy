@@ -19,10 +19,11 @@ use s32p_api::{ApiError, Client, ClientError, Credentials, ErrorCode, LoginReque
 use serde::Deserialize;
 
 use crate::{
-    buckets, keys, shares,
+    buckets, keys,
     ratelimit::{Edge, Verdict},
     server::PeerAddr,
     session::{Session, Sessions},
+    shares,
     theme::Theme,
 };
 
@@ -345,7 +346,12 @@ async fn whoami(State(state): State<WebState>, headers: HeaderMap) -> Response {
         None => {
             let mut response = refuse(ErrorCode::InvalidCredentials);
             if cookie(&headers, CSRF_COOKIE).is_none() {
-                set_cookie(&mut response, CSRF_COOKIE, &crate::session::opaque_token(), Attributes::READABLE);
+                set_cookie(
+                    &mut response,
+                    CSRF_COOKIE,
+                    &crate::session::opaque_token(),
+                    Attributes::READABLE,
+                );
             }
             response
         }
@@ -442,8 +448,8 @@ struct Attributes {
 }
 
 impl Attributes {
-    const SESSION: Self = Self { http_only: true };
     const READABLE: Self = Self { http_only: false };
+    const SESSION: Self = Self { http_only: true };
 }
 
 fn set_cookie(response: &mut Response, name: &str, value: &str, attributes: Attributes) {
@@ -578,13 +584,7 @@ mod tests {
         // this one too is what made signing in again fail without a reload.
         let csrf = set.iter().find(|c| c.starts_with(CSRF_COOKIE)).expect("the csrf token");
         assert!(!csrf.contains("Max-Age=0"), "a new token, not a cleared one: {csrf}");
-        let value = csrf
-            .split_once('=')
-            .expect("a value")
-            .1
-            .split(';')
-            .next()
-            .expect("a value");
+        let value = csrf.split_once('=').expect("a value").1.split(';').next().expect("a value");
         assert_eq!(value.len(), 64, "256 bits in hex: {csrf}");
     }
 

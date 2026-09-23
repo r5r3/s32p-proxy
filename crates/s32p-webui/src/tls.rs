@@ -32,7 +32,8 @@ pub fn server_config(cfg: &Tls) -> Result<Arc<ServerConfig>> {
 }
 
 fn load_certs(path: &Path) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
-    let file = File::open(path).with_context(|| format!("open server.tls.cert {}", path.display()))?;
+    let file =
+        File::open(path).with_context(|| format!("open server.tls.cert {}", path.display()))?;
     let certs = rustls_pemfile::certs(&mut BufReader::new(file))
         .collect::<Result<Vec<_>, _>>()
         .with_context(|| format!("parse server.tls.cert {}", path.display()))?;
@@ -43,7 +44,8 @@ fn load_certs(path: &Path) -> Result<Vec<rustls::pki_types::CertificateDer<'stat
 }
 
 fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
-    let file = File::open(path).with_context(|| format!("open server.tls.key {}", path.display()))?;
+    let file =
+        File::open(path).with_context(|| format!("open server.tls.key {}", path.display()))?;
     rustls_pemfile::private_key(&mut BufReader::new(file))
         .with_context(|| format!("parse server.tls.key {}", path.display()))?
         .ok_or_else(|| anyhow!("server.tls.key {} contains no private key", path.display()))

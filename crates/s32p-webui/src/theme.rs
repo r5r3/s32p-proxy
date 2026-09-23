@@ -32,10 +32,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use axum::{
-    body::Body,
-    response::Response,
-};
+use axum::{body::Body, response::Response};
 use http::{HeaderValue, header};
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -128,9 +125,8 @@ impl Theme {
         let Some(dir) = dir else {
             return Ok(Self { dir: None, strings: resolve(&StringsFile::default()) });
         };
-        let canonical = dir
-            .canonicalize()
-            .with_context(|| format!("theme.dir {}", dir.display()))?;
+        let canonical =
+            dir.canonicalize().with_context(|| format!("theme.dir {}", dir.display()))?;
         if !canonical.is_dir() {
             bail!("theme.dir {} is not a directory", dir.display());
         }
@@ -138,8 +134,8 @@ impl Theme {
         let strings = if file.is_file() {
             let text = std::fs::read_to_string(&file)
                 .with_context(|| format!("read {}", file.display()))?;
-            let parsed: StringsFile = toml::from_str(&text)
-                .with_context(|| format!("parse {}", file.display()))?;
+            let parsed: StringsFile =
+                toml::from_str(&text).with_context(|| format!("parse {}", file.display()))?;
             check_links(&parsed).with_context(|| format!("{}", file.display()))?;
             resolve(&parsed)
         } else {
@@ -151,7 +147,9 @@ impl Theme {
     /// Where this theme comes from, for the startup line: the configured
     /// directory, or the built-in one.
     pub fn source(&self) -> String {
-        self.dir.as_ref().map_or_else(|| "built-in".to_string(), |dir| dir.display().to_string())
+        self.dir
+            .as_ref()
+            .map_or_else(|| "built-in".to_string(), |dir| dir.display().to_string())
     }
 
     /// Serve `path` under `/theme/`: the site's file if it has one, the
@@ -204,7 +202,10 @@ fn servable(path: &str) -> Option<(String, &'static str)> {
         if segment.is_empty() || segment == "." || segment == ".." || segment.starts_with('.') {
             return None;
         }
-        if !segment.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
+        if !segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
             return None;
         }
     }
@@ -258,8 +259,11 @@ fn resolve(file: &StringsFile) -> BTreeMap<String, Site> {
     let mut out = BTreeMap::new();
     for locale in LOCALES {
         let own = file.strings.get(locale).cloned().unwrap_or_default();
-        let other: Vec<&Site> =
-            LOCALES.iter().filter(|l| **l != locale).filter_map(|l| file.strings.get(*l)).collect();
+        let other: Vec<&Site> = LOCALES
+            .iter()
+            .filter(|l| **l != locale)
+            .filter_map(|l| file.strings.get(*l))
+            .collect();
         let pick = |get: fn(&Site) -> &Option<String>| -> Option<String> {
             get(&own)
                 .clone()

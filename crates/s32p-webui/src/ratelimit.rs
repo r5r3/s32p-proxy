@@ -15,12 +15,7 @@
 //!   person could is refused with `Retry-After`, which is about the sender and
 //!   not about any account.
 
-use std::{
-    collections::HashMap,
-    net::IpAddr,
-    sync::Mutex,
-    time::Duration,
-};
+use std::{collections::HashMap, net::IpAddr, sync::Mutex, time::Duration};
 
 use tokio::time::Instant;
 
@@ -41,11 +36,11 @@ const FORGET_AFTER: Duration = Duration::from_secs(15 * 60);
 const SOURCE_WINDOW: Duration = Duration::from_secs(60);
 
 pub struct Edge {
-    usernames: Mutex<HashMap<String, Failures>>,
-    sources:   Mutex<HashMap<IpAddr, Window>>,
-    base:      Duration,
-    max_delay: Duration,
-    per_minute: u32,
+    usernames:       Mutex<HashMap<String, Failures>>,
+    sources:         Mutex<HashMap<IpAddr, Window>>,
+    base:            Duration,
+    max_delay:       Duration,
+    per_minute:      u32,
     source_max_wait: Duration,
 }
 
@@ -64,17 +59,19 @@ struct Window {
 pub enum Verdict {
     Allow,
     /// Over the ceiling; wait this long, in seconds.
-    Refuse { retry_after_secs: u64 },
+    Refuse {
+        retry_after_secs: u64,
+    },
 }
 
 impl Edge {
     pub fn new(cfg: &EdgeRateLimit) -> Self {
         Self {
-            usernames: Mutex::new(HashMap::new()),
-            sources: Mutex::new(HashMap::new()),
-            base: Duration::from_millis(cfg.per_username.base_delay_ms),
-            max_delay: Duration::from_secs(cfg.per_username.max_delay_s),
-            per_minute: cfg.per_source.per_minute,
+            usernames:       Mutex::new(HashMap::new()),
+            sources:         Mutex::new(HashMap::new()),
+            base:            Duration::from_millis(cfg.per_username.base_delay_ms),
+            max_delay:       Duration::from_secs(cfg.per_username.max_delay_s),
+            per_minute:      cfg.per_source.per_minute,
             source_max_wait: Duration::from_secs(cfg.per_source.max_delay_s),
         }
     }
@@ -117,7 +114,8 @@ impl Edge {
         }
         // `1 << 30` is already far beyond the ceiling; saturating keeps a very
         // patient attacker from wrapping the shift.
-        let doubling = 1u32.checked_shl(failures.count.saturating_sub(1).min(30)).unwrap_or(u32::MAX);
+        let doubling =
+            1u32.checked_shl(failures.count.saturating_sub(1).min(30)).unwrap_or(u32::MAX);
         self.base.saturating_mul(doubling).min(self.max_delay)
     }
 
@@ -138,7 +136,10 @@ impl Edge {
     /// A login that succeeded: the next one from this username waits for
     /// nothing.
     pub fn note_success(&self, username: &str) {
-        self.usernames.lock().expect("the limiter is never poisoned").remove(&key(username));
+        self.usernames
+            .lock()
+            .expect("the limiter is never poisoned")
+            .remove(&key(username));
     }
 
     /// Forget what has aged out. On a timer, so that the tables of a service

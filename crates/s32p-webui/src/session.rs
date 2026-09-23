@@ -8,11 +8,7 @@
 //! Two timeouts, both from §8: idle, refreshed by every request, and absolute,
 //! so that a tab left open on a lecture-hall machine expires by itself.
 
-use std::{
-    collections::HashMap,
-    sync::Mutex,
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Mutex, time::Duration};
 
 use rand::{RngCore, rngs::OsRng};
 use s32p_api::Credentials;
@@ -102,8 +98,8 @@ impl Sessions {
             id.clone(),
             Entry {
                 session: Session { username, token, csrf: csrf.clone() },
-                began: now,
-                seen: now,
+                began:   now,
+                seen:    now,
             },
         );
         Ok(Issued { id, csrf })

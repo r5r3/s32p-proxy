@@ -83,8 +83,8 @@ fn main() -> Result<()> {
     let trust = cfg.admin_api.trust()?;
     let tls = tls::server_config(&cfg.server.tls)?;
     let theme = theme::Theme::load(cfg.theme.dir.as_deref())?;
-    let client = s32p_api::Client::new(&cfg.admin_api.url, trust)
-        .context("build the admin API client")?;
+    let client =
+        s32p_api::Client::new(&cfg.admin_api.url, trust).context("build the admin API client")?;
 
     if args.check {
         println!("configuration ok: {} -> {}", cfg.server.bind, client.base_url());

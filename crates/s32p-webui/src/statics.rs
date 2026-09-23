@@ -83,7 +83,9 @@ fn file_response(path: &str, body: Vec<u8>) -> Response {
     } else {
         "no-store"
     };
-    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(caching));
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static(caching));
     response
 }
 
@@ -126,10 +128,7 @@ mod tests {
     async fn an_unknown_api_route_is_json_and_not_the_page() {
         let answer = serve("/api/nothing".parse().expect("a uri")).await;
         assert_eq!(answer.status(), StatusCode::NOT_FOUND);
-        assert_eq!(
-            answer.headers().get(header::CONTENT_TYPE).expect("a type"),
-            "application/json"
-        );
+        assert_eq!(answer.headers().get(header::CONTENT_TYPE).expect("a type"), "application/json");
     }
 
     #[tokio::test]

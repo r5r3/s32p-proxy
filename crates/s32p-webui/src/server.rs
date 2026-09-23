@@ -85,10 +85,7 @@ async fn security_headers(
     // a site's domain, and this header would speak for all of its neighbours —
     // including any that are still http. That is the site's decision to make
     // in its own preload entry, not one to take from here.
-    headers.insert(
-        header::STRICT_TRANSPORT_SECURITY,
-        HeaderValue::from_static("max-age=31536000"),
-    );
+    headers.insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000"));
     // A document from this origin shares no browsing-context group with
     // whatever opened it, so a page that opens the portal cannot reach into it
     // through `window.opener`. §3.5's show-once secret is the page this is for.
@@ -205,7 +202,10 @@ pub async fn serve(
             });
 
             let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-            builder.http1().timer(TokioTimer::new()).header_read_timeout(HEADER_READ_TIMEOUT);
+            builder
+                .http1()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_READ_TIMEOUT);
 
             if let Err(e) = builder.serve_connection(TokioIo::new(tls_stream), service).await {
                 tracing::debug!(peer = %peer, error = %e, "connection ended with an error");

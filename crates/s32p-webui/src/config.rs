@@ -291,7 +291,9 @@ impl Config {
 
 /// `value` units of `per` seconds each, or why that is not a length of time.
 fn seconds(value: u64, per: u64, what: &str) -> Result<u64> {
-    value.checked_mul(per).ok_or_else(|| anyhow!("{what} ({value}) is not a length of time"))
+    value
+        .checked_mul(per)
+        .ok_or_else(|| anyhow!("{what} ({value}) is not a length of time"))
 }
 
 impl AdminApi {
@@ -310,8 +312,9 @@ impl AdminApi {
                      configure both, or neither"
                 ),
             };
-        s32p_support::secret_file::stat_or_reject(secret_key_file)
-            .with_context(|| format!("admin_api.secret_key_file ({})", secret_key_file.display()))?;
+        s32p_support::secret_file::stat_or_reject(secret_key_file).with_context(|| {
+            format!("admin_api.secret_key_file ({})", secret_key_file.display())
+        })?;
         let access_key = read_trimmed(access_key_file, "admin_api.access_key_file")?;
         let secret_key = read_trimmed(secret_key_file, "admin_api.secret_key_file")?;
         if access_key.is_empty() || secret_key.is_empty() {
@@ -369,8 +372,8 @@ admin_api:
 
     #[test]
     fn a_misspelled_field_is_refused_rather_than_ignored() {
-        let yaml = MINIMAL
-            .replace("admin_api:", "session:\n  idle_timeout_minutes: 30\nadmin_api:");
+        let yaml =
+            MINIMAL.replace("admin_api:", "session:\n  idle_timeout_minutes: 30\nadmin_api:");
         let why = parse(&yaml).expect_err("`idle_timeout_minutes` is not a field");
         assert!(format!("{why:#}").contains("idle_timeout_minutes"), "{why:#}");
     }
@@ -393,10 +396,8 @@ admin_api:
             "no credential configured means the relay goes unsigned, not that startup fails"
         );
 
-        let half = MINIMAL.replace(
-            "  ca_file:",
-            "  access_key_file: /etc/s32p-webui/service.key\n  ca_file:",
-        );
+        let half = MINIMAL
+            .replace("  ca_file:", "  access_key_file: /etc/s32p-webui/service.key\n  ca_file:");
         let config = parse(&half).expect("it parses");
         let why = config.admin_api.credentials().expect_err("half a credential is a mistake");
         assert!(format!("{why:#}").contains("secret_key_file"), "{why:#}");
