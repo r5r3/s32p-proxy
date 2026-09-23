@@ -191,6 +191,51 @@ def test_a_browse_root_says_why_it_is_yours(page: Page, stocked: Stack):
 
 
 @pytest.mark.requires_openbao
+def test_the_share_dialog_says_a_name_is_nobody_before_the_password(page: Page, stocked: Stack):
+    """The check runs as the field is typed into; its refusal waits for the
+    field to be left.
+
+    It used to be discarded — every failure became "no answer", and the hint
+    fell through to advice about the *other* field. So somebody could type a
+    colleague's name wrong, see nothing, enter their password, and only then be
+    told. The field is still free text: the directory search has its own
+    `base_dn` and the OS is what decides who exists (§4.2), so a name nobody
+    suggested can still be the right one.
+    """
+    nobody = page.get_by_text("That is not someone this bucket can be shared with")
+    sign_in(page, stocked)
+    page.get_by_role("link", name="data", exact=True).first.click()
+    page.get_by_role("button", name="Share with somebody").click()
+
+    # Nobody. The dev stack's directory suggests this name and the OS has never
+    # heard of it, which is the whole point: a suggestion is not authority.
+    page.fill("#share-to", "ada.lovelace")
+
+    # **Not while they are still in the field.** Every half-typed name is
+    # nobody, so a message at every pause would be noise during the one
+    # activity it is about. `fill` leaves the value there without leaving the
+    # field, which is the state somebody typing is in.
+    page.wait_for_timeout(900)
+    expect(nobody).to_have_count(0)
+
+    # Leaving it is what says "this is what I meant".
+    page.locator("#share-as").click()
+    expect(nobody).to_be_visible()
+
+    # And editing it again goes quiet: the refusal was about what was there.
+    page.locator("#share-to").click()
+    page.keyboard.type("x")
+    expect(nobody).to_have_count(0)
+
+    # A group this account is really in: nothing to refuse, even once left.
+    if stocked.browse_group is not None:
+        page.fill("#share-to", f"group:{stocked.browse_group}")
+        page.locator("#share-as").click()
+        expect(nobody).to_have_count(0)
+        expect(page.get_by_text("A name is a person.")).to_be_visible()
+
+
+@pytest.mark.requires_openbao
 def test_a_key_is_created_through_the_pages_and_its_secret_shown_once(
     page: Page, stocked: Stack
 ):

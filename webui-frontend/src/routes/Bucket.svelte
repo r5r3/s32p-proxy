@@ -49,6 +49,19 @@
   let shareAs = $state("");
   let checked = $state<ShareCheckResponse | null>(null);
   let checking = $state(false);
+  /** The check's answer that this is nobody, **and the text it was about**.
+   *
+   *  Paired with what was typed so a refusal never outlives the name it
+   *  describes: the check is debounced, so without this the message would go
+   *  on accusing a name the person has already corrected. */
+  let unknown = $state<{ to: string; message: string } | null>(null);
+  /** Whether the recipient field has been left since it was last typed into.
+   *
+   *  The refusal waits for it. Every half-typed name is nobody — `ada.lov` is
+   *  not a person and saying so is true and useless — so a message that
+   *  appears at every pause is noise during the one activity it is about.
+   *  Leaving the field is what says "this is what I meant". */
+  let left = $state(false);
   /** Names offered for the recipient field. Empty is the ordinary state: a
    *  site with no directory search and a query that matched nothing look the
    *  same from here, on purpose (§12 Q3). */
@@ -84,8 +97,11 @@
   $effect(() => {
     const recipient = typed(to);
     const name = shareAs;
+    const asked = to.trim();
     if (!asking || recipient === null) {
       checked = null;
+      unknown = null;
+      left = false;
       return;
     }
     checking = true;
@@ -93,6 +109,14 @@
       const answer = await checkShare(bucketId, recipient, name);
       checking = false;
       checked = answer.ok ? answer.value : null;
+      // **Only** "that is not a recipient". A network blip, or a service that
+      // is down, must not accuse somebody of mistyping a colleague's name —
+      // and the directory search is not the authority here anyway: `admind`
+      // resolves the name through the OS, and this is its answer.
+      unknown =
+        !answer.ok && answer.failure.code === "invalid_recipient"
+          ? { to: asked, message: answer.failure.message }
+          : null;
     }, 400);
     return () => {
       clearTimeout(timer);
@@ -119,6 +143,12 @@
   });
 
   const offered = $derived(matching(to, found));
+
+  /** The refusal to show under the recipient field, if it is still about what
+   *  is in it. */
+  const noSuchRecipient = $derived(
+    left && unknown !== null && unknown.to === to.trim() ? unknown.message : null,
+  );
 
   function soon(seconds: number): string {
     return seconds === 0 ? t("share.nowVisible") : t("share.withinSeconds", { seconds });
@@ -310,13 +340,28 @@
       bind:value={to}
       autocapitalize="none"
       spellcheck="false"
+      onblur={() => (left = true)}
+      oninput={() => (left = false)}
     />
     <datalist id="share-recipients">
       {#each offered as suggestion (wire(suggestion.to))}
         <option value={wire(suggestion.to)} label={suggestion.display}></option>
       {/each}
     </datalist>
-    <p class="muted hint">{t("share.toHint")}</p>
+    {#if noSuchRecipient !== null}
+      <!-- Said here, before the password is asked for, rather than after the
+           share is submitted. `status` and not `alert`: this appears while
+           somebody is still typing, and an assertive live region would
+           interrupt them at every pause.
+
+           A refusal and **not** a block: the field stays free text. The
+           directory search is a convenience with its own `base_dn`, and the
+           OS is what decides who exists (§4.2) — so a name it never suggested
+           can still be the right one. -->
+      <p class="problem hint" role="status">{noSuchRecipient}</p>
+    {:else}
+      <p class="muted hint">{t("share.toHint")}</p>
+    {/if}
 
     <fieldset>
       <legend>{t("share.access")}</legend>
