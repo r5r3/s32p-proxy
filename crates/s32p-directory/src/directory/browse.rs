@@ -166,7 +166,31 @@ pub fn effective_browse_grant(
     uid: u32,
     group_names: &HashSet<String>,
 ) -> Option<BrowseGrant> {
-    root.acl
+    browse_grant_via(root, uid, group_names).map(|(grant, _)| grant)
+}
+
+/// The widest grant, and **which of the person's own identities carried it** —
+/// the entries at that width, in the document's order.
+///
+/// The second half is what a page needs to say why a root is there at all. It
+/// is a list rather than one principal because a root really can reach somebody
+/// several ways, and because the choice between them is not this crate's: a
+/// grant to the login group means *everyone*, and which group that is belongs
+/// to `s32p-admind`'s configuration (`auth.required_group`), not to a
+/// directory. So the facts come out here and the sentence is chosen there.
+///
+/// Every principal returned is one of the **caller's own** identities, exactly
+/// as [`NameSource::Grant`] is: it is the entry that matched *them*, and it
+/// discloses nothing about who else holds the root.
+///
+/// [`NameSource::Grant`]: crate::directory::resolve::NameSource::Grant
+pub fn browse_grant_via(
+    root: &BrowseRootDoc,
+    uid: u32,
+    group_names: &HashSet<String>,
+) -> Option<(BrowseGrant, Vec<Principal>)> {
+    let reaching: Vec<&BrowseAclEntry> = root
+        .acl
         .iter()
         .filter(|e| match &e.principal {
             Principal::Uid { uid: granted } => *granted == uid,
@@ -175,8 +199,14 @@ pub fn effective_browse_grant(
             // got past them reaches nobody.
             Principal::AccessKey { .. } => false,
         })
-        .map(|e| e.grant)
-        .max()
+        .collect();
+    let widest = reaching.iter().map(|e| e.grant).max()?;
+    let via = reaching
+        .iter()
+        .filter(|e| e.grant == widest)
+        .map(|e| e.principal.clone())
+        .collect();
+    Some((widest, via))
 }
 
 /// The roots a person holds a grant on, sorted by name.
@@ -195,7 +225,7 @@ pub fn browse_roots_visible(
 
     let mut by_name: BTreeMap<String, BrowseRootView> = BTreeMap::new();
     for root in roots {
-        let Some(grant) = effective_browse_grant(&root, uid, group_names) else {
+        let Some((grant, via)) = browse_grant_via(&root, uid, group_names) else {
             continue;
         };
         match by_name.entry(root.name.clone()) {
@@ -211,6 +241,7 @@ pub fn browse_roots_visible(
                     name: root.name,
                     path: root.path,
                     grant,
+                    via,
                 });
             }
         }
@@ -289,6 +320,34 @@ mod tests {
         let both = groups(&["physics", "chemistry"]);
         assert_eq!(effective_browse_grant(&r, 2000, &both), Some(BrowseGrant::BrowseRegister));
         assert_eq!(effective_browse_grant(&r, 2000, &groups(&["biology"])), None);
+    }
+
+    #[test]
+    fn the_grant_says_which_of_the_persons_own_identities_carried_it() {
+        let r = root(
+            "r",
+            "scratch",
+            vec![
+                entry(group("s3-users"), BrowseGrant::Browse, None),
+                entry(group("physics"), BrowseGrant::BrowseRegister, None),
+                entry(uid(1000), BrowseGrant::BrowseRegister, None),
+            ],
+        );
+
+        // Only the entries at the winning width, and only the ones that are
+        // this person's: the page explains the grant it actually has.
+        let (grant, via) = browse_grant_via(&r, 1000, &groups(&["s3-users", "physics"]))
+            .expect("three grants reach them");
+        assert_eq!(grant, BrowseGrant::BrowseRegister);
+        assert_eq!(via, [group("physics"), uid(1000)], "in the document's order");
+
+        // Somebody the login group alone reaches holds the narrower grant, and
+        // the reason is that one entry.
+        let (grant, via) =
+            browse_grant_via(&r, 2000, &groups(&["s3-users"])).expect("everyone holds this root");
+        assert_eq!((grant, via), (BrowseGrant::Browse, vec![group("s3-users")]));
+
+        assert_eq!(browse_grant_via(&r, 2000, &groups(&["biology"])), None);
     }
 
     #[test]

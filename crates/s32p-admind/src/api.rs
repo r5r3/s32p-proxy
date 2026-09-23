@@ -38,20 +38,39 @@ pub struct ApiState {
     /// Uncached, like authentication's directory (companion §6.2), and asked for
     /// a person's view rather than a key's: their buckets, and the browse roots
     /// they hold a grant on.
-    pub directory: Arc<dyn AdminDirectory>,
+    pub directory:   Arc<dyn AdminDirectory>,
     /// The proxy's channel, when one is configured. `None` means browsing is
     /// unavailable — nothing else here needs the proxy, so the other routes are
     /// served as usual.
-    pub browse:    Option<Arc<dyn Browse>>,
+    pub browse:      Option<Arc<dyn Browse>>,
     /// An owner's username by uid, for display: a blocking NSS lookup, which
     /// [`owner_names`] runs off the async workers. A field so that a test can
     /// make it hang.
-    pub usernames: fn(u32) -> Option<String>,
+    pub usernames:   fn(u32) -> Option<String>,
+    /// `auth.required_group`: the group without which nobody can log in at all.
+    ///
+    /// Here for one job — a browse root granted to it is granted to *everyone*,
+    /// and the answer says so rather than naming a group that means nothing to
+    /// the person reading it ([`BrowseVia`]). Unset only where no login
+    /// provider is configured, and then a group grant is reported as the group
+    /// it is.
+    pub login_group: Option<String>,
 }
 
 impl ApiState {
     pub fn new(directory: Arc<dyn AdminDirectory>) -> Self {
-        Self { directory, browse: None, usernames: |uid| username_for_uid(uid).ok().flatten() }
+        Self {
+            directory,
+            browse: None,
+            usernames: |uid| username_for_uid(uid).ok().flatten(),
+            login_group: None,
+        }
+    }
+
+    /// With `auth.required_group`, so a root open to everybody says so.
+    pub fn with_login_group(mut self, group: Option<String>) -> Self {
+        self.login_group = group;
+        self
     }
 
     /// With the proxy's channel, so `GET /v1/browse` can be served.
@@ -159,8 +178,11 @@ async fn browse_route(
 
     let (root, path) = match browse::target_for(&query, &roots) {
         Ok(Target::Roots) => {
-            return Json(BrowseResponse { roots: browse::roots_view(&roots), listing: None })
-                .into_response();
+            return Json(BrowseResponse {
+                roots:   browse::roots_view(&roots, state.login_group.as_deref()),
+                listing: None,
+            })
+            .into_response();
         }
         Ok(Target::Listing { root, path }) => (root, path),
         Err(code) => return reply(code),
@@ -183,7 +205,7 @@ async fn browse_route(
     };
     match channel.list(request).await {
         Ok(answer) => Json(BrowseResponse {
-            roots:   browse::roots_view(&roots),
+            roots:   browse::roots_view(&roots, state.login_group.as_deref()),
             listing: Some(browse::listing_view(root, &path, &roots, answer)),
         })
         .into_response(),

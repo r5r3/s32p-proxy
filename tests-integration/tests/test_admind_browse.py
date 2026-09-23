@@ -34,6 +34,7 @@ import pytest
 
 from s32p_test.admind import AdmindHarness, send_signed
 from s32p_test.directory import OpenBaoDirectory, User, openbao_setup
+from s32p_test.groups import other_group
 from s32p_test.paths import restricted_exec_binary
 from s32p_test.proxy import ProxyHarness
 
@@ -42,6 +43,15 @@ pytestmark = pytest.mark.requires_openbao
 ME = pwd.getpwuid(os.getuid())
 MY_GROUP = grp.getgrgid(ME.pw_gid).gr_name
 SEED = ("BROWSESEEDKEY", "browse-seed-secret")  # a test fixture, not a real secret
+
+#: What `auth.required_group` is set to below. A group the runner is really in,
+#: because the point of setting it is that a root granted to it is a root
+#: granted to everyone — and the answer says *everyone* rather than naming it.
+LOGIN_GROUP = grp.getgrgid(ME.pw_gid).gr_name
+
+#: A group of theirs that is *not* everybody, so the third answer has a root
+#: too. `None` on a host that gives them only the one.
+OTHER_GROUP = other_group(LOGIN_GROUP)
 
 
 def _skip_without_landlock() -> None:
@@ -56,7 +66,8 @@ def _skip_without_landlock() -> None:
 
 def _tree(base: Path) -> dict[str, Path]:
     """`data/` holds a directory, a file, a link inside the root and one out of
-    it; `nested/` is a root of its own inside it; `other/` is nobody's."""
+    it; `nested/` is a root of its own inside it; `other/` is nobody's,
+    `shared/` is everybody's and `team/` one group's."""
     data = base / "data"
     (data / "a" / "sub").mkdir(parents=True)
     (data / "a" / "file.txt").write_bytes(b"12345")
@@ -66,7 +77,15 @@ def _tree(base: Path) -> dict[str, Path]:
     (data / "rel-dir").symlink_to("a")
     (data / "out").symlink_to(base / "outside")
     (base / "other").mkdir()
-    return {"data": data, "nested": data / "nested", "other": base / "other"}
+    (base / "shared").mkdir()
+    (base / "team").mkdir()
+    return {
+        "data": data,
+        "nested": data / "nested",
+        "other": base / "other",
+        "shared": base / "shared",
+        "team": base / "team",
+    }
 
 
 @pytest.fixture
@@ -109,6 +128,17 @@ def world(openbao_server, tmp_path_factory, tls_material):
     )
     directory.add_browse_root("nested", paths["nested"], grants=(f"uid:{ME.pw_uid}:browse",))
     directory.add_browse_root("other", paths["other"])
+    # Granted to the login group, which is how a root open to everybody is
+    # written (companion §9.7): there is no "everyone" principal.
+    directory.add_browse_root(
+        "shared", paths["shared"], grants=(f"group:{LOGIN_GROUP}:browse",)
+    )
+    # A group that is theirs and is not everybody's, so the third answer is
+    # covered too. Skipped where the host gives them only the login group.
+    if OTHER_GROUP is not None:
+        directory.add_browse_root(
+            "team", paths["team"], grants=(f"group:{OTHER_GROUP}:browse",)
+        )
 
     proxy = ProxyHarness(
         session_dir,
@@ -137,7 +167,12 @@ def world(openbao_server, tmp_path_factory, tls_material):
         openbao_prefix=prefix,
         role_id_file=creds / "admin-role-id",
         secret_id_file=creds / "admin-secret-id",
-        extra_config={"proxy_channel": {"socket": str(proxy.channel_socket)}},
+        extra_config={
+            "proxy_channel": {"socket": str(proxy.channel_socket)},
+            # Not a login provider — the seed key signs here — but this is the
+            # group `admind` reads to know which grant means "everyone".
+            "auth": {"required_group": LOGIN_GROUP},
+        },
     )
     admind.start()
     try:
@@ -182,9 +217,44 @@ def test_the_roots_are_the_ones_the_caller_holds_a_grant_on(world):
     status, answer = _browse(admind, cert)
     assert status == 200, answer
     assert answer["roots"] == [
-        {"name": "data", "path": str(paths["data"]), "grant": "browse_register"},
-        {"name": "nested", "path": str(paths["nested"]), "grant": "browse"},
-    ], answer
+        {
+            "name": "data",
+            "path": str(paths["data"]),
+            "grant": "browse_register",
+            "via": {"kind": "you"},
+        },
+        {
+            "name": "nested",
+            "path": str(paths["nested"]),
+            "grant": "browse",
+            "via": {"kind": "you"},
+        },
+        # Granted to the login group in the directory, and answered as what
+        # that means: a page must not tell somebody they see a root "through
+        # the group s3-users" when every account that can sign in is in it
+        # (web UI design §12 Q3). Which group that is, is configuration, so the
+        # translation is `admind`'s — the directory only says which of the
+        # caller's identities carried the grant.
+        {
+            "name": "shared",
+            "path": str(paths["shared"]),
+            "grant": "browse",
+            "via": {"kind": "everyone"},
+        },
+    ] + (
+        []
+        if OTHER_GROUP is None
+        else [
+            # A group that is not everybody *is* named: it is a fact about this
+            # person worth knowing, and it is why they can see the root.
+            {
+                "name": "team",
+                "path": str(paths["team"]),
+                "grant": "browse",
+                "via": {"kind": "group", "name": OTHER_GROUP},
+            },
+        ]
+    ), answer
     # `other` is granted to nobody, and nothing was listed.
     assert "listing" not in answer
 
@@ -259,7 +329,7 @@ def test_a_listing_says_which_root_a_registration_would_name(world):
     listing = answer["listing"]
     assert (status, listing["root"], listing["register_root"]) == (200, "nested", "data"), answer
 
-    # Jumped to rather than navigated: the same answer, and the same two roots.
+    # Jumped to rather than navigated: the same answer, and the same roots.
     status, answer = _browse(admind, cert, path=str(paths["nested"] / "deep"))
     listing = answer["listing"]
     assert (status, listing["root"], listing["path"]) == (200, "nested", "deep"), answer
@@ -310,7 +380,8 @@ def test_the_roots_are_answered_with_the_proxy_stopped(world):
 
     status, answer = _browse(admind, cert)
     assert status == 200, answer
-    assert [r["name"] for r in answer["roots"]] == ["data", "nested"]
+    expected = ["data", "nested", "shared"] + ([] if OTHER_GROUP is None else ["team"])
+    assert [r["name"] for r in answer["roots"]] == expected
 
     status, answer = _browse(admind, cert, root="data")
     assert (status, answer) == (503, {"error": "browse_unavailable"}), answer

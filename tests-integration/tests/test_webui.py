@@ -565,8 +565,21 @@ def test_the_portal_answers_where_this_person_may_browse(portal):
     assert looked.status_code == 200, looked.text
     assert looked.headers["cache-control"] == "no-store"
     roots = looked.json()["roots"]
-    assert [root["name"] for root in roots] == ["dev-browse"], roots
-    assert roots[0]["grant"] == "browse_register", "the dev stack grants registering"
+    by_name = {root["name"]: root for root in roots}
+    assert "dev-browse" in by_name, roots
+    assert by_name["dev-browse"]["grant"] == "browse_register", "the dev stack grants registering"
+    # Why each is theirs at all, which the page says on every root (§12 Q3).
+    # `dev-browse` is granted to them by uid; `dev-shared` to the login group,
+    # which is how a root open to everybody is written — there is no "everyone"
+    # principal, so this is the translation `admind` makes and the portal
+    # relays. A third appears where the host gives the runner a second group.
+    assert by_name["dev-browse"]["via"] == {"kind": "you"}, roots
+    assert by_name["dev-shared"]["via"] == {"kind": "everyone"}, roots
+    if portal.browse_group is not None:
+        assert by_name["dev-group"]["via"] == {
+            "kind": "group",
+            "name": portal.browse_group,
+        }, roots
     # Nothing was asked for, so nothing is listed.
     assert "listing" not in looked.json()
 

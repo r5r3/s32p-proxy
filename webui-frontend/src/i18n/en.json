@@ -217,6 +217,11 @@
       "notYours": "not yours",
       "alreadyRegistered": "already registered"
     },
+    "via": {
+      "everyone": "available to everyone",
+      "group": "available to the group {group}",
+      "you": "available to you alone"
+    },
     "looking": "Looking…",
     "lookOnly": "you may look here, not register"
   },

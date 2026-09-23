@@ -77,6 +77,34 @@ pub struct BrowseRoot {
     /// action is offered at all, so it is stated per root rather than left to be
     /// inferred.
     pub grant: BrowseGrant,
+    /// Why this person has it at all (web UI design §12 Q3).
+    pub via:   BrowseVia,
+}
+
+/// Why a browse root is one of yours — the answer a page gives when somebody
+/// asks what a root is doing in their list.
+///
+/// A *reason*, not a principal, and that is the point of the type. Underneath,
+/// a root open to everybody is granted to the login group (`auth.required_group`
+/// — the group without which nobody can log in at all), so the raw ACL entry
+/// would have a page saying "you see this through the group `s3-users`" about a
+/// root that is simply there for everyone. Only `s32p-admind` knows which group
+/// that is, so the translation happens there and the wire carries the sentence's
+/// subject rather than the mechanism.
+///
+/// A person reached several ways gets the widest true answer: `Everyone` over a
+/// group, a group over `You`. The narrower grants are still there; they explain
+/// nothing the broader one does not.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BrowseVia {
+    /// Granted to the login group: everyone who can sign in has it.
+    Everyone,
+    /// Granted to one of the caller's groups, named here so a page can say
+    /// which.
+    Group { name: String },
+    /// Granted to the caller by uid — theirs and nobody else's.
+    You,
 }
 
 /// What one `stat` says about a listed entry.
@@ -177,12 +205,27 @@ mod tests {
                 name:  "scratch".into(),
                 path:  "/scratch/users".into(),
                 grant: BrowseGrant::BrowseRegister,
+                via:   BrowseVia::Everyone,
             }],
             listing: None,
         };
         assert_eq!(
             serde_json::to_string(&answer).unwrap(),
-            r#"{"roots":[{"name":"scratch","path":"/scratch/users","grant":"browse_register"}]}"#
+            r#"{"roots":[{"name":"scratch","path":"/scratch/users","grant":"browse_register",               "via":{"kind":"everyone"}}]}"#
+                .replace(char::is_whitespace, "")
+        );
+    }
+
+    #[test]
+    fn a_reason_is_a_tagged_object_so_a_group_can_be_named() {
+        let named = serde_json::to_string(&BrowseVia::Group { name: "physics".into() }).unwrap();
+        assert_eq!(named, r#"{"kind":"group","name":"physics"}"#);
+        assert_eq!(serde_json::to_string(&BrowseVia::You).unwrap(), r#"{"kind":"you"}"#);
+        // A client reads them back as what they are, so a page can branch on
+        // the tag rather than on a string.
+        assert_eq!(
+            serde_json::from_str::<BrowseVia>(&named).unwrap(),
+            BrowseVia::Group { name: "physics".into() }
         );
     }
 

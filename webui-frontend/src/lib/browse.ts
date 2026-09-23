@@ -11,7 +11,17 @@ import { type Answer, getJson, postJson } from "./api";
 /** `browse` lists; `browse_register` also registers a directory its owner owns. */
 export type BrowseGrant = "browse" | "browse_register";
 
-export type BrowseRoot = { name: string; path: string; grant: BrowseGrant };
+/** Why a root is one of yours — a reason, not a principal.
+ *
+ *  A root open to everybody is granted to the login group underneath, but only
+ *  `admind` knows which group that is, so the service answers the sentence's
+ *  subject and this page chooses the words (design §12 Q3). */
+export type BrowseVia =
+  | { kind: "everyone" }
+  | { kind: "group"; name: string }
+  | { kind: "you" };
+
+export type BrowseRoot = { name: string; path: string; grant: BrowseGrant; via: BrowseVia };
 
 /** What one `stat` says about an entry — enough to decide locally whether a
  *  directory is registerable, without a call per row (§7.0). */

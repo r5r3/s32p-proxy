@@ -217,6 +217,11 @@
       "notYours": "gehört Ihnen nicht",
       "alreadyRegistered": "bereits registriert"
     },
+    "via": {
+      "everyone": "für alle verfügbar",
+      "group": "für die Gruppe {group} verfügbar",
+      "you": "nur für Sie verfügbar"
+    },
     "looking": "Einen Moment …",
     "lookOnly": "hier dürfen Sie schauen, nicht registrieren"
   },

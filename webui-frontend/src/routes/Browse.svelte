@@ -20,7 +20,7 @@
   import Card from "../lib/Card.svelte";
   import PasswordPrompt from "../lib/PasswordPrompt.svelte";
   import TreeNode from "../lib/TreeNode.svelte";
-  import { register } from "../lib/browse";
+  import { type BrowseVia, register } from "../lib/browse";
   import { nameProblem, suggest } from "../lib/bucketName";
   import { t } from "../lib/i18n.svelte";
   import { session } from "../lib/session.svelte";
@@ -35,6 +35,16 @@
     reveal,
     tree,
   } from "../lib/tree.svelte";
+
+  /** Why this root is one of yours (§12 Q3).
+   *
+   *  Said on every root, not only the ones that need explaining: a list where
+   *  some rows carry a reason and others do not reads as if the silent ones
+   *  were hiding something. */
+  function why(via: BrowseVia): string {
+    if (via.kind === "group") return t("browse.via.group", { group: via.name });
+    return via.kind === "everyone" ? t("browse.via.everyone") : t("browse.via.you");
+  }
 
   let jump = $state("");
   let jumping = $state(false);
@@ -154,6 +164,7 @@
             {root.name}
           </button>
           <code class="path">{root.path}</code>
+          <span class="why">{why(root.via)}</span>
           {#if root.grant === "browse"}
             <!-- Said once, on the root, rather than on every directory under
                  it: this is where the answer comes from. -->

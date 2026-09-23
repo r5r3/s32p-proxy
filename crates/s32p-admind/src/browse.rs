@@ -18,8 +18,10 @@
 //! The proxy checks the grant again on its side, independently (companion §8.4).
 //! Nothing here is the authority; it is navigation.
 
-use s32p_api::{BrowseEntry, BrowseEntryMeta, BrowseListing, BrowseQuery, BrowseRoot, ErrorCode};
-use s32p_directory::{BrowseGrant, BrowseRootView};
+use s32p_api::{
+    BrowseEntry, BrowseEntryMeta, BrowseListing, BrowseQuery, BrowseRoot, BrowseVia, ErrorCode,
+};
+use s32p_directory::{BrowseGrant, BrowseRootView, Principal};
 use s32p_support::browse_ctl::{ErrorCode as CtlErrorCode, ListResponse};
 
 use crate::proxy_channel::BrowseFailure;
@@ -154,11 +156,46 @@ pub(crate) fn containing_root<'a>(
 
 /// The roots as the answer carries them, in the order the directory gave (by
 /// name).
-pub fn roots_view(roots: &[BrowseRootView]) -> Vec<BrowseRoot> {
+///
+/// `login_group` is `auth.required_group`, and it is the whole reason this is
+/// not a straight field copy: see [`via_for`].
+pub fn roots_view(roots: &[BrowseRootView], login_group: Option<&str>) -> Vec<BrowseRoot> {
     roots
         .iter()
-        .map(|r| BrowseRoot { name: r.name.clone(), path: r.path.clone(), grant: r.grant })
+        .map(|r| BrowseRoot {
+            name:  r.name.clone(),
+            path:  r.path.clone(),
+            grant: r.grant,
+            via:   via_for(&r.via, login_group),
+        })
         .collect()
+}
+
+/// Which of the identities that carried the grant to say out loud.
+///
+/// The directory hands over every one of the caller's own identities at the
+/// winning width (`BrowseRootView::via`); this picks the **widest true**
+/// answer, because that is the one that explains the root rather than an
+/// accident of how the ACL was written:
+///
+/// - the login group means *everyone*, and a person told "you see this through
+///   the group `s3-users`" learns nothing — every account that can sign in is
+///   in it;
+/// - otherwise a group, named, since that is a fact about them worth knowing;
+/// - otherwise their uid, which is the only remaining possibility: an access
+///   key never grants browsing (companion §9.7) and the directory drops one.
+fn via_for(via: &[Principal], login_group: Option<&str>) -> BrowseVia {
+    let group_of = |p: &Principal| match p {
+        Principal::GroupName { name } => Some(name.clone()),
+        _ => None,
+    };
+    if via.iter().filter_map(group_of).any(|name| Some(name.as_str()) == login_group) {
+        return BrowseVia::Everyone;
+    }
+    match via.iter().find_map(group_of) {
+        Some(name) => BrowseVia::Group { name },
+        None => BrowseVia::You,
+    }
 }
 
 /// The worker's answer as the API carries it: the absolute path of the directory
@@ -263,6 +300,7 @@ mod tests {
             name: name.to_string(),
             path: path.to_string(),
             grant,
+            via: vec![Principal::Uid { uid: 1000 }],
         }
     }
 
@@ -272,6 +310,41 @@ mod tests {
             root("nested", "/scratch/users/alice/shared", BrowseGrant::Browse),
             root("proj", "/data/proj", BrowseGrant::Browse),
         ]
+    }
+
+    #[test]
+    fn a_root_everybody_has_says_so_instead_of_naming_the_login_group() {
+        let group = |name: &str| Principal::GroupName { name: name.to_string() };
+        let login = Some("s3-users");
+
+        // The login group is the one nobody can sign in without, so naming it
+        // would tell the person nothing they do not already know.
+        assert_eq!(via_for(&[group("s3-users")], login), BrowseVia::Everyone);
+        // …and it wins over a narrower reason, because it is the answer that
+        // stays true if the narrower grant is withdrawn.
+        assert_eq!(
+            via_for(&[group("physics"), group("s3-users")], login),
+            BrowseVia::Everyone,
+            "whatever order the ACL was written in"
+        );
+
+        assert_eq!(
+            via_for(&[group("physics")], login),
+            BrowseVia::Group { name: "physics".into() }
+        );
+        assert_eq!(via_for(&[Principal::Uid { uid: 1000 }], login), BrowseVia::You);
+        assert_eq!(
+            via_for(&[group("physics"), Principal::Uid { uid: 1000 }], login),
+            BrowseVia::Group { name: "physics".into() },
+            "a group reaches more people than a uid, so it is the wider answer"
+        );
+
+        // With no login provider there is no required group, and a grant to one
+        // is then reported as what it is.
+        assert_eq!(
+            via_for(&[group("s3-users")], None),
+            BrowseVia::Group { name: "s3-users".into() }
+        );
     }
 
     fn query(root: Option<&str>, path: Option<&str>) -> BrowseQuery {

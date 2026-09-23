@@ -54,6 +54,7 @@ import yaml
 
 from .admind import AdmindHarness
 from .directory import Bucket, Grant, OpenBaoDirectory, User, openbao_setup
+from .groups import other_group
 from .openbao import OpenBaoServer
 from .proxy import ProxyHarness
 from .tls import make_pki
@@ -63,8 +64,11 @@ LEVELS = ("login", "directory", "full")
 
 #: What the seeded directory holds. Named so that every page of the web UI has
 #: something to render: two buckets of your own, one shared with you, one whose
-#: name collides with a bucket you own (the conflicts page), and a browse root
-#: to register from.
+#: name collides with a bucket you own (the conflicts page), and up to three
+#: browse roots — one of your own to register from, one an operator put there
+#: for everybody, and one you hold through a group — so the page that says
+#: *why* a root is yours has every answer to give. The third needs a host that
+#: puts you in more than one group.
 OWN_BUCKETS = ("data", "scratch")
 SHARED_BUCKET = "from-a-colleague"
 CONFLICTING_BUCKET = "data"
@@ -369,6 +373,44 @@ class Stack:
             root_id="root-dev",
             grants=(f"uid:{me.pw_uid}:browse_register",),
         )
+
+        # The other kind of root, and the one a real site has more of: put
+        # there by an operator for everybody, and read-only.
+        #
+        # It is here because the portal now says *why* a root is yours (web UI
+        # design §12 Q3), and a stack holding only a root granted by uid can
+        # only ever say "available to you alone" — so the two states a developer
+        # most needs to look at, an everyone-root and a look-only root, could
+        # not be seen at all. There is no "everyone" principal: a root open to
+        # everybody is granted to the login group, which is what this does.
+        shared = self.root / "shared"
+        for sub in ("datasets", "datasets/2026", "reference"):
+            (shared / sub).mkdir(parents=True, exist_ok=True)
+        (shared / "reference" / "README.txt").write_text("everyone may look in here\n")
+        self.shared_root_id = directory.add_browse_root(
+            "dev-shared",
+            shared,
+            root_id="root-shared",
+            grants=(f"group:{self.required_group}:browse",),
+        )
+
+        # And the third answer the page can give: a group that is yours but is
+        # not everybody's. Only where the host gives you a second group — on
+        # one that does not there is no group to write a grant to, and seeding
+        # a root nobody can see would be worse than leaving it out.
+        self.group_root_id = None
+        self.browse_group = other_group(self.required_group)
+        if self.browse_group is not None:
+            group_dir = self.root / "group"
+            for sub in ("runs", "runs/latest"):
+                (group_dir / sub).mkdir(parents=True, exist_ok=True)
+            (group_dir / "runs" / "latest" / "out.nc").write_text("a group's directory\n")
+            self.group_root_id = directory.add_browse_root(
+                "dev-group",
+                group_dir,
+                root_id="root-group",
+                grants=(f"group:{self.browse_group}:browse_register",),
+            )
 
     def start_proxy(self) -> None:
         assert self.bao is not None

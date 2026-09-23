@@ -105,9 +105,26 @@ def test_the_directory_level_has_something_on_every_page(tmp_path):
         keys = get("/v1/credentials/self")["keys"]
         assert [k["access_key"] for k in keys] == [stack.own_key[0]]
 
-        # A place to register from.
+        # A place to register from, one an operator put there for everybody,
+        # and — where the host gives the runner a second group — one that is
+        # theirs through it. Three roots, three answers to "why is this mine",
+        # which is what the page has to render (web UI design §12 Q3).
         roots = get("/v1/browse")["roots"]
-        assert [(r["name"], r["grant"]) for r in roots] == [("dev-browse", "browse_register")]
+        expected = [
+            ("dev-browse", "browse_register", {"kind": "you"}),
+            ("dev-shared", "browse", {"kind": "everyone"}),
+        ]
+        if stack.browse_group is not None:
+            # Sorted by name, so it comes between the two above.
+            expected.insert(
+                1,
+                (
+                    "dev-group",
+                    "browse_register",
+                    {"kind": "group", "name": stack.browse_group},
+                ),
+            )
+        assert [(r["name"], r["grant"], r["via"]) for r in roots] == expected
 
 
 def test_a_half_written_env_file_is_an_error_not_a_quiet_fallback(tmp_path):

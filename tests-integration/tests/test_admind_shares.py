@@ -39,6 +39,7 @@ from botocore.client import Config
 
 from s32p_test.admind import AdmindHarness, send_signed
 from s32p_test.directory import Bucket, Grant, OpenBaoDirectory, User, openbao_setup
+from s32p_test.groups import other_group
 from s32p_test.proxy import ProxyHarness
 
 pytestmark = pytest.mark.requires_openbao
@@ -55,19 +56,6 @@ ALREADY = "already-mine"
 GOING_ID = "bkt-going"
 GOING = "going-away"
 GROUP_DELAY = 77
-
-
-def _other_group() -> str | None:
-    """A group the running user is in that is not the login group, which a
-    share may never go to. `None` on a host that gives them only one."""
-    for gid in os.getgroups():
-        try:
-            name = grp.getgrgid(gid).gr_name
-        except KeyError:
-            continue
-        if name != LOGIN_GROUP and name.replace("-", "").replace("_", "").isalnum():
-            return name
-    return None
 
 
 class _UnixHTTPConnection(http.client.HTTPConnection):
@@ -320,11 +308,15 @@ def test_a_name_the_recipient_uses_is_taken_and_another_is_suggested(world):
 
 
 def test_a_group_share_says_how_long_it_takes_and_takes_that_long(world):
-    group = _other_group()
+    group = other_group(LOGIN_GROUP)
     if group is None:
         pytest.skip("the running user is in no group besides the login group")
     _, _, proxy, _ = world
-    shown = f"{group.lower().replace('_', '-')}-{BUCKET}"
+    # `<owner>-<bucket>`, not `<group>-<bucket>`: a group sees a share under
+    # the name of whoever owns it, because "who gave me this" is the useful
+    # half and the group's own name is the one thing its members already know
+    # (companion §4.3, changed 2026-09-22).
+    shown = f"{OWNER}-{BUCKET}"
     before = _recipient_sees(world)
     assert shown not in before
 

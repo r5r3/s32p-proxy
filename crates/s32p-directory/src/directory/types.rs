@@ -321,6 +321,15 @@ pub struct BrowseRootView {
     pub path:    String,
     /// The widest of the grants that reach the person.
     pub grant:   BrowseGrant,
+    /// The caller's own identities that carried that grant, in the document's
+    /// order — a group they are in, or their uid. Usually one; a root can reach
+    /// somebody several ways.
+    ///
+    /// For explaining the root to the person looking at it. A grant to the
+    /// login group means *everyone*, but which group that is belongs to
+    /// `s32p-admind`'s configuration, so the facts are carried here and the
+    /// sentence is chosen there.
+    pub via:     Vec<Principal>,
 }
 
 /// Current time as unix seconds, for `created_at` stamps. Saturates at 0 if

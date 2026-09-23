@@ -674,6 +674,7 @@ mod tests {
             name:    name.to_string(),
             path:    path.to_string(),
             grant:   BrowseGrant::Browse,
+            via:     vec![s32p_directory::Principal::Uid { uid: 1000 }],
         }
     }
 

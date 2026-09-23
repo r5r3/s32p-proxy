@@ -592,6 +592,7 @@ mod tests {
             name: name.to_string(),
             path: path.to_string(),
             grant,
+            via: vec![Principal::Uid { uid: 1000 }],
         }
     }
 

@@ -160,6 +160,37 @@ def test_a_bookmarked_page_is_not_shown_to_a_browser_with_no_session(
 
 
 @pytest.mark.requires_openbao
+def test_a_browse_root_says_why_it_is_yours(page: Page, stocked: Stack):
+    """§12 Q3: a root carries a reason, and the page says it in words.
+
+    The roots alone need no proxy, so this renders at the `directory` level —
+    which is also why the tree below them is not opened here.
+    """
+    sign_in(page, stocked)
+    page.get_by_role("link", name="Browse").click()
+    expect(page.get_by_role("heading", name="Browse and register")).to_be_visible()
+
+    # The dev stack has one of each, and each names the audience — which is the
+    # only thing the line is for. "Yours" alone would be true of every row on
+    # the page.
+    expect(page.get_by_text("available to you alone")).to_be_visible()
+    expect(page.get_by_text("available to everyone")).to_be_visible()
+    # The everyone-root is a grant to the login group underneath, and the page
+    # must **not** say so: every account that can sign in is in that group, so
+    # naming it would explain nothing.
+    expect(
+        page.get_by_text(f"available to the group {stocked.required_group}")
+    ).to_have_count(0)
+
+    # A group that is not everybody's *is* worth naming, and is the third root
+    # wherever the host gives this account a second group.
+    if stocked.browse_group is not None:
+        expect(
+            page.get_by_text(f"available to the group {stocked.browse_group}")
+        ).to_be_visible()
+
+
+@pytest.mark.requires_openbao
 def test_a_key_is_created_through_the_pages_and_its_secret_shown_once(
     page: Page, stocked: Stack
 ):

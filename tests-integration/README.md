@@ -54,10 +54,11 @@ credential, and writes three files into its directory: `client.yaml` (for
 
 Three levels: `login` (admind and the portal — the login form and the pages
 behind it), `directory` (+ OpenBao, seeded with buckets, a share, a name
-conflict and a browse root), `full` (+ the proxy, its workers and the channel —
-S3 and browsing really work). `tests/test_dev_stack.py` starts the first two,
-and `tests/test_webui.py` signs in through the portal, so neither the harness
-nor the login path can rot unnoticed.
+conflict and the browse roots — one yours, one everybody's, one your group's),
+`full` (+ the proxy, its workers and the channel — S3 and browsing really
+work). `tests/test_dev_stack.py` starts the first two, and
+`tests/test_webui.py` signs in through the portal, so neither the harness nor
+the login path can rot unnoticed.
 
 Two things about the portal specifically. Its certificate comes from the CA the
 stack generates per run, so a browser warns the first time — the CA file is

@@ -305,7 +305,8 @@ fn main() -> Result<()> {
             let api = match browse {
                 Some(browse) => api::ApiState::new(directory).with_browse(browse),
                 None => api::ApiState::new(directory),
-            };
+            }
+            .with_login_group(cfg.auth.required_group.clone());
             let app =
                 server::router(auth_state, api, login, names, Some(credentials), registration, shares);
             server::serve(listener, tls, sources, app, server::shutdown_signal()).await

@@ -53,7 +53,7 @@ mod shares;
 
 pub use auth::{LoginRequest, LoginResponse};
 pub use browse::{
-    BrowseEntry, BrowseEntryMeta, BrowseListing, BrowseQuery, BrowseResponse, BrowseRoot,
+    BrowseEntry, BrowseEntryMeta, BrowseListing, BrowseQuery, BrowseResponse, BrowseRoot, BrowseVia,
 };
 pub use buckets::{
     BucketEntry, BucketsResponse, ConflictEntry, ConflictsResponse, RegisterRequest,

@@ -572,6 +572,7 @@ mod tests {
             name:    name.to_string(),
             path:    format!("/srv/{name}"),
             grant:   crate::BrowseGrant::Browse,
+            via:     vec![crate::Principal::Uid { uid: 1000 }],
         }
     }
 
