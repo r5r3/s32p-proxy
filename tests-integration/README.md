@@ -89,6 +89,38 @@ the host is joined to a directory service that is every colleague; on a laptop
 it is you. Nothing is faked, which is why a share made here is one that would
 work.
 
+## Driving the portal in a browser
+
+`tests/test_webui_browser.py` opens the portal in a real browser and signs in
+through the form. It is deliberately small: everything about the portal that
+exists before a browser has run anything is checked over HTTP in
+`tests/test_webui.py`, and what is left — whether a page is on the screen, and
+whether it is still on the screen after a sign-out — is what only a browser can
+answer. The bug it was written for was exactly that: the key list stayed up
+after signing out, and every HTTP test passed.
+
+**No browser is downloaded.** Playwright would normally fetch its own into a
+cache of its own, outside anything pixi provisions; instead the fixtures in
+`conftest.py` hand it the Chromium already on this machine
+(`s32p_test/browser.py` does the finding). Where there is none, the tests
+skip.
+
+```bash
+pixi run test -k webui_browser                  # the browser layer alone
+S32P_BROWSER=/usr/bin/google-chrome pixi run test -k webui_browser
+pixi run test -k webui_browser -- --headed --slowmo 300   # watch it happen
+pixi run test -k webui_browser -- --tracing=retain-on-failure  # trace for a failure
+```
+
+Chromium family only, and that is Playwright's rule rather than a choice: it
+drives Firefox and WebKit through patched builds of its own, so a system
+Firefox cannot be used at all. These tests are about our pages, not about
+browser compatibility, so one engine is the right number.
+
+The SPA is embedded in the binary, so `pixi run webui-build` (in the repository
+root) has to have run before the binaries were built — otherwise the portal
+serves a placeholder and these tests skip saying so.
+
 ## Test modes
 
 | Knob | Default | Effect |
@@ -119,6 +151,7 @@ tests-integration/
 │   ├── directory.py                # Yaml/OpenBaoDirectory — wrap `s32p-ctl --backend …`
 │   ├── openbao.py                  # OpenBaoServer — ephemeral `bao server -dev`
 │   ├── backend_fs.py               # BackendFs — direct POSIX ops on a bucket
+│   ├── browser.py                  # find the system's Chromium for the portal tests
 │   └── clients/
 │       ├── base.py                 # S3Client ABC + dataclasses + S3Error
 │       ├── capabilities.py         # Capability enum
@@ -191,6 +224,7 @@ Defined in `pytest.ini`:
 | `requires_lustre` | Needs Lustre + gateway built with `--features lustre`. |
 | `requires_openbao` | Covers the OpenBao directory backend. Auto-spawns its own `bao server -dev`; needs the `bao` binary on PATH (`S32P_BAO_BIN` to override), else skips. |
 | `requires_ldap` | Covers the LDAP login provider against a fake directory that records what `s32p-admind` sends (`s32p_test/fake_ldap.py`); skips without `ldaptor`. |
+| `requires_browser` | Drives the portal in a real browser. Needs a Chromium-family browser on PATH (`S32P_BROWSER` to override), else skips. |
 | `requires_root` | Needs to run as root (CAP_SETUID for `restricted-exec --user`). |
 | `multi_uid_only` | Skipped unless `--mode=multi-uid`. |
 | `single_uid_only` | Skipped unless `--mode=single-uid`. |

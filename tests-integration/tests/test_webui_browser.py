@@ -1,0 +1,204 @@
+"""The portal, driven the way somebody actually uses it.
+
+`test_webui.py` checks the portal over HTTP: the cookies, the CSRF token, the
+headers of §8, the relay to `admind`. All of that is the half of the product
+that exists before a browser has run anything. What it cannot reach is the
+other half — whether a page is *rendered*, and, harder, whether it is *still*
+rendered when it should not be.
+
+The bug that prompted this file was exactly that shape. Signing out from the
+key list left the key list on screen: the session was checked by each page as
+it loaded, and a page already mounted never asked again. Every HTTP test
+passed, because nothing was wrong with the HTTP. The fix moved the question
+into the shell (`App.svelte`), and the only way to hold it there is to run it.
+
+So these are few and they are all about that seam: what is on the screen after
+an act, and what is no longer on it. They are not a rendering test and not a
+browser-compatibility matrix — one Chromium, the one already installed (see
+`s32p_test.browser`), and they skip where there is none.
+"""
+
+from __future__ import annotations
+
+import pytest
+from playwright.sync_api import Page, expect
+
+from s32p_test.stack import Stack
+
+#: A machine running the whole suite is a busy one, and the default five
+#: seconds is a flake waiting for a slow first paint. Nothing here waits this
+#: long when it passes.
+expect.set_options(timeout=15_000)
+
+pytestmark = pytest.mark.requires_browser
+
+#: Records every `h1` this document has ever held, so a test can ask what was
+#: on the screen rather than only what is still on it. Installed before the
+#: navigation, because the frame worth asking about is the first one.
+#:
+#: It observes `document` and not `document.documentElement`: this runs before
+#: the parser has made an `<html>`, so the latter is still `null` and the
+#: observer would throw where nothing is watching for it.
+WATCH_HEADINGS = """
+window.__headings = [];
+const seen = () => {
+  for (const h of document.querySelectorAll('h1')) {
+    const text = h.textContent.trim();
+    if (text && !window.__headings.includes(text)) window.__headings.push(text);
+  }
+};
+new MutationObserver(seen).observe(document, { childList: true, subtree: true });
+"""
+
+
+@pytest.fixture(scope="module")
+def portal(tmp_path_factory):
+    """The portal with no directory behind it — the `login` level.
+
+    Enough for everything this file asks: the login, the shell, and which page
+    is on the screen. A page whose data needs a directory says so and still
+    renders, which is itself the state a test of the shell wants.
+    """
+    with Stack(
+        root=tmp_path_factory.mktemp("portal-browser") / "stack", level="login"
+    ) as stack:
+        if not stack.frontend_is_built:
+            pytest.skip(
+                "the portal is serving no SPA: build the frontend and rebuild the binary "
+                "(`pixi run webui-build` at the repo root, then the suite's `build` task)"
+            )
+        yield stack
+
+
+@pytest.fixture(scope="module")
+def stocked(tmp_path_factory):
+    """The portal over a real directory, which is what issuing a key needs."""
+    root = tmp_path_factory.mktemp("portal-browser-keys") / "stack"
+    with Stack(root=root, level="directory") as stack:
+        if not stack.frontend_is_built:
+            pytest.skip("the portal is serving no SPA; see the `portal` fixture")
+        yield stack
+
+
+def at(stack: Stack, path: str = "/") -> str:
+    assert stack.webui_proc is not None
+    return stack.webui_proc.base_url + path
+
+
+def sign_in(page: Page, stack: Stack) -> None:
+    """Through the form, as somebody arriving at the address would."""
+    page.goto(at(stack))
+    expect(page.get_by_role("heading", name="Sign in")).to_be_visible()
+    page.fill("#username", stack.me.pw_name)
+    page.fill("#password", stack.password)
+    page.get_by_role("button", name="Sign in").click()
+    expect(page.get_by_role("heading", name="Your buckets")).to_be_visible()
+
+
+def test_the_form_signs_somebody_in_and_the_way_out_returns_to_it(
+    page: Page, portal: Stack
+):
+    """The round trip, and the nav that only exists between the two."""
+    sign_in(page, portal)
+    # The header says who this is, which is the one place the portal does.
+    expect(page.get_by_text(portal.me.pw_name, exact=True)).to_be_visible()
+
+    page.get_by_role("button", name="Sign out").click()
+
+    expect(page.get_by_role("heading", name="Sign in")).to_be_visible()
+    expect(page.get_by_role("button", name="Sign out")).to_have_count(0)
+    # And the password was never left in the field for the next person.
+    expect(page.locator("#password")).to_have_value("")
+
+
+def test_signing_out_takes_the_page_behind_the_login_off_the_screen(
+    page: Page, portal: Stack
+):
+    """The reported bug, as a test.
+
+    Signing out from `/profile` used to leave the key list on screen, showing
+    what it had loaded while there was still a session. The shell asks the
+    question now, so the page goes with the session.
+    """
+    sign_in(page, portal)
+    page.get_by_role("link", name="Your keys").click()
+    expect(page).to_have_url(at(portal, "/profile"))
+    expect(page.get_by_role("heading", name="Your access keys")).to_be_visible()
+
+    page.get_by_role("button", name="Sign out").click()
+
+    expect(page.get_by_role("heading", name="Your access keys")).to_have_count(0)
+    expect(page.get_by_role("heading", name="Sign in")).to_be_visible()
+    expect(page).to_have_url(at(portal, "/"))
+
+
+def test_a_bookmarked_page_is_not_shown_to_a_browser_with_no_session(
+    page: Page, portal: Stack
+):
+    """The same guard from the other side: an address typed or bookmarked."""
+    page.goto(at(portal, "/"))
+    expect(page.get_by_role("heading", name="Sign in")).to_be_visible()
+
+    # Every heading this document ever holds, not only the one left at the
+    # end: the guarded page must not appear even for the frame between the
+    # load and the redirect, which is what the shell renders nothing for.
+    page.add_init_script(WATCH_HEADINGS)
+    page.goto(at(portal, "/profile"))
+
+    expect(page.get_by_role("heading", name="Sign in")).to_be_visible()
+    expect(page.get_by_role("heading", name="Your access keys")).to_have_count(0)
+    expect(page).to_have_url(at(portal, "/"))
+
+    # Asked of this document, before the navigation below leaves it: `window`
+    # goes with it, and the answer would be the next page's.
+    assert "Your access keys" not in page.evaluate("window.__headings")
+
+    # `replace`, not `push`: the back button leads to where this browser was
+    # before, never back to the address it was just turned away from.
+    page.go_back()
+    expect(page).not_to_have_url(at(portal, "/profile"))
+
+
+@pytest.mark.requires_openbao
+def test_a_key_is_created_through_the_pages_and_its_secret_shown_once(
+    page: Page, stocked: Stack
+):
+    """§7.4 end to end: the password prompt, the one view a secret appears in,
+    the acknowledgement, and the address that shows a sentence afterwards
+    rather than the secret again."""
+    sign_in(page, stocked)
+    page.get_by_role("link", name="Your keys").click()
+    expect(page.get_by_role("heading", name="Your access keys")).to_be_visible()
+
+    page.get_by_role("button", name="Create another key").click()
+    prompt = page.get_by_role("dialog")
+    prompt.get_by_label("Name ending (optional)").fill("browser")
+    prompt.get_by_label("Password").fill(stocked.password)
+    prompt.get_by_role("button", name="Continue").click()
+
+    name = f"{stocked.me.pw_name}-browser"
+    expect(page.get_by_role("heading", name="Your new access key")).to_be_visible()
+    expect(page).to_have_url(at(stocked, f"/keys/{name}/secret"))
+
+    # The secret is on the page as real text, and it is the one thing the
+    # address does not carry: the access key ID is not a secret, so a pasted
+    # URL gives nothing away (§7.4).
+    secret = (
+        page.locator(".block", has_text="Secret access key")
+        .locator("code")
+        .inner_text()
+    )
+    assert secret.strip(), "the view exists to show one"
+    assert secret not in page.url
+
+    page.get_by_role("button", name="I have saved this").click()
+    expect(page.get_by_role("heading", name="Your buckets")).to_be_visible()
+
+    # Shown once: the same address, reloaded, says what happened.
+    page.goto(at(stocked, f"/keys/{name}/secret"))
+    expect(page.get_by_role("heading", name="That secret is gone")).to_be_visible()
+    assert secret not in page.content()
+
+    # And the key it issued is a key this person holds.
+    page.goto(at(stocked, "/profile"))
+    expect(page.get_by_role("heading", name=name)).to_be_visible()

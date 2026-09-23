@@ -45,6 +45,12 @@ rclone = ">=1.69,<2"                # FUSE mount of an S3 bucket via the generic
 restic = ">=0.18,<1"                # backup tool driven against the proxy's S3 backend
 curl = ">=8.21.0,<9"
 ldaptor = ">=21.2.0,<22"
+# Drives the portal in a real browser (tests/test_webui_browser.py). It brings
+# `playwright-python` and the Node driver, but **no browser**: the fixtures in
+# `conftest.py` launch the system's Chromium (`s32p_test.browser`), so nothing
+# is fetched from outside this environment and the tests skip where there is
+# no browser.
+pytest-playwright = ">=0.9.0,<1"
 
 [feature.dev.dependencies]
 ruff = "*"

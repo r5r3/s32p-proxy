@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 
 from s32p_test.backend_fs import BackendFs
+from s32p_test.browser import launch_arguments, system_chromium
 from s32p_test.clients import S3Client, discover
 from s32p_test.clients.base import Endpoint
 from s32p_test.clients.capabilities import Capability
@@ -891,3 +892,48 @@ def tls_bucket(tls_proxy_harness) -> str:
 @pytest.fixture
 def tls_bucket_fs(tls_proxy_harness, tls_bucket) -> BackendFs:
     return BackendFs(root=tls_proxy_harness.session_dir / "buckets" / tls_bucket)
+
+
+# --------------------------------------------------------------- the browser
+#
+# Two overrides of `pytest-playwright`'s own fixtures, which is where that
+# plugin means a suite to say how its browser is obtained and what a page may
+# do. They apply only to a test that asks for a browser fixture; nothing else
+# in the suite notices them.
+
+
+@pytest.fixture(scope="session")
+def browser_type_launch_args(browser_type_launch_args: dict) -> dict:
+    """Playwright drives the browser that is already installed here.
+
+    Its own browsers are a download into a cache outside `pixi.lock`, and this
+    suite pins everything it drives. Where there is no Chromium there is
+    nothing to drive, and the tests skip — as they do without Lustre or
+    OpenBao. See `s32p_test.browser` for why the family is Chromium's.
+    """
+    chromium = system_chromium()
+    if chromium is None:
+        pytest.skip(
+            "no Chromium-family browser on PATH; install one, or set S32P_BROWSER "
+            "to a browser executable (Playwright's own, say)"
+        )
+    return {
+        **browser_type_launch_args,
+        "executable_path": chromium,
+        "args": [*browser_type_launch_args.get("args", []), *launch_arguments()],
+    }
+
+
+@pytest.fixture(scope="session")
+def browser_context_args(browser_context_args: dict) -> dict:
+    """A page that trusts this stack's certificate and speaks English.
+
+    `ignore_https_errors`, because the stack signs its own certificate with a
+    CA made per run and Chromium has no per-context trust store to put it in;
+    the TLS itself is covered by `test_webui.py`, which does verify that CA.
+
+    The locale is pinned because it chooses the language the portal renders in
+    (§6.3: the `lang` cookie, then the browser's own languages, then English),
+    and a test that asserts a sentence must not depend on the runner's.
+    """
+    return {**browser_context_args, "ignore_https_errors": True, "locale": "en-GB"}
