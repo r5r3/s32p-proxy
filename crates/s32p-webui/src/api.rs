@@ -78,6 +78,7 @@ pub fn routes(state: WebState) -> Router {
         .merge(keys::routes())
         .merge(buckets::routes())
         .merge(shares::routes())
+        .merge(crate::recipients::routes())
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
 }

@@ -13,6 +13,7 @@ mod buckets;
 mod config;
 mod keys;
 mod ratelimit;
+mod recipients;
 mod server;
 mod session;
 mod shares;

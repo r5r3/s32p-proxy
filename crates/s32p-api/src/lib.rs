@@ -50,6 +50,7 @@ mod credentials;
 mod error;
 pub mod paths;
 mod shares;
+mod suggest;
 
 pub use auth::{LoginRequest, LoginResponse};
 pub use browse::{
@@ -81,3 +82,4 @@ pub use shares::{
     AliasRequest, AliasResult, NotARecipient, Recipient, RevokedShare, ShareCheckQuery,
     ShareCheckResponse, ShareEntry, ShareRequest, ShareResult, SharesResponse,
 };
+pub use suggest::{MIN_QUERY_CHARS, SuggestQuery, SuggestResponse, Suggestion};

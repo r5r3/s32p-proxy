@@ -813,9 +813,7 @@ mod tests {
             ApiState::new(dir),
             Some(login),
             names,
-            None,
-            Some(state),
-            None,
+            crate::server::Features { registration: Some(state), ..Default::default() },
         );
         Service { router, tokens, told }
     }

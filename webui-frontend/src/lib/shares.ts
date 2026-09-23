@@ -2,7 +2,8 @@
 // §7.3), through our own backend.
 
 import { type Answer, deleteJson, getJson, postJson, putJson, send } from "./api";
-import { type Recipient, wire } from "./recipient";
+import { type Recipient, fromWire, wire } from "./recipient";
+import type { Suggestion } from "./suggest";
 
 export type AccessLevel = "read_only" | "read_write";
 
@@ -36,6 +37,28 @@ export type RevokedShare = { to: string; visible_within_secs: number };
 export type AliasResult = { bucket_id: string; name?: string; visible_within_secs: number };
 
 const of = (bucketId: string) => `/api/buckets/${encodeURIComponent(bucketId)}`;
+
+type SuggestWire = { suggestions: { to: string; display?: string }[] };
+
+/**
+ * Names somebody could share with, matching what they have typed.
+ *
+ * Entries the wire spells in a way this page cannot use are dropped rather
+ * than shown. A suggestion that could not become a share is worse than no
+ * suggestion at all: somebody would pick it and be refused, having done
+ * exactly what the page offered. `suggest.ts` says when this is worth calling.
+ */
+export async function suggestRecipients(query: string): Promise<Answer<Suggestion[]>> {
+  const answer = await getJson<SuggestWire>(`/api/recipients?q=${encodeURIComponent(query)}`);
+  if (!answer.ok) return answer;
+  const suggestions: Suggestion[] = [];
+  for (const entry of answer.value.suggestions) {
+    const to = fromWire(entry.to);
+    if (to === null || (to.kind !== "user" && to.kind !== "group")) continue;
+    suggestions.push({ to, display: entry.display });
+  }
+  return { ok: true, value: suggestions };
+}
 
 export function listShares(bucketId: string): Promise<Answer<SharesResponse>> {
   return getJson<SharesResponse>(`${of(bucketId)}/shares`);

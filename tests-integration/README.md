@@ -149,6 +149,7 @@ tests-integration/
 │   ├── admind.py                   # AdmindHarness + send_signed for the admin API
 │   ├── tls.py                      # per-run test CA and server certificate
 │   ├── fake_ldap.py                # FakeLdapServer — records binds and searches (ldaptor)
+│   ├── groups.py                   # a real group of the runner's, without enumerating
 │   ├── directory.py                # Yaml/OpenBaoDirectory — wrap `s32p-ctl --backend …`
 │   ├── openbao.py                  # OpenBaoServer — ephemeral `bao server -dev`
 │   ├── backend_fs.py               # BackendFs — direct POSIX ops on a bucket

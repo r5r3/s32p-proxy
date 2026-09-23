@@ -85,6 +85,11 @@ pub const CREDENTIAL_ROTATE: &str = "/v1/credentials/{access_key}/rotate";
 /// see (companion §10.1). A route pattern, which [`credential_scope`] fills in.
 pub const CREDENTIAL_SCOPE: &str = "/v1/credentials/{access_key}/scope";
 
+/// `GET`, signed with a **portal token only** — names a share could be made
+/// to, for the dialog that asks for one (companion §15 Q8b). The query is
+/// `q`, and [`recipients`] builds it.
+pub const RECIPIENTS: &str = "/v1/recipients";
+
 /// Every route above, for tests and for a service that wants to log its surface.
 pub const ALL: &[&str] = &[
     BUCKETS,
@@ -102,6 +107,7 @@ pub const ALL: &[&str] = &[
     CREDENTIAL,
     CREDENTIAL_ROTATE,
     CREDENTIAL_SCOPE,
+    RECIPIENTS,
 ];
 
 const ACCESS_KEY: &str = "{access_key}";
@@ -115,6 +121,15 @@ pub fn bucket(bucket_id: &str) -> String {
 /// [`ALIAS`] for one bucket.
 pub fn alias(bucket_id: &str) -> String {
     ALIAS.replace("{bucket_id}", bucket_id)
+}
+
+/// [`RECIPIENTS`] with what was typed.
+///
+/// Built here rather than concatenated by a caller because SigV4 signs the
+/// query string: a separator written literally where a value belongs is a
+/// signature the service will not verify.
+pub fn recipients(query: &crate::SuggestQuery) -> String {
+    format!("{RECIPIENTS}?q={}", query_value(&query.q))
 }
 
 /// [`BUCKET_SHARES`] for one bucket.

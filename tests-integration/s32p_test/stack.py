@@ -54,6 +54,7 @@ import yaml
 
 from .admind import AdmindHarness
 from .directory import Bucket, Grant, OpenBaoDirectory, User, openbao_setup
+from .fake_ldap import Entry, FakeLdapServer, ldaptor_available
 from .groups import other_group
 from .openbao import OpenBaoServer
 from .proxy import ProxyHarness
@@ -173,6 +174,91 @@ def _bao_binary() -> str:
     return bao
 
 
+
+class FakeSearchDirectory:
+    """A directory with made-up colleagues in it, for the share dialog to
+    suggest from.
+
+    Everybody in it is fictional except you: a share made to one of them is
+    refused by `getpwnam`, which is the point — a suggestion is never
+    authority, and this stack is where you can see that for yourself.
+    """
+
+    #: People and groups a dev stack can offer. Plainly nobody's: no site has
+    #: an `ada.lovelace`, and the group names say what they are.
+    PEOPLE = (
+        ("ada.lovelace", "Ada Lovelace"),
+        ("alan.turing", "Alan Turing"),
+        ("grace.hopper", "Grace Hopper"),
+        ("katherine.johnson", "Katherine Johnson"),
+        ("mmustermann", "Max Mustermann"),
+    )
+    GROUPS = ("dev-physics", "dev-meteorology", "dev-students", "dev-staff")
+
+    BASE = "dc=dev,dc=s32p,dc=invalid"
+
+    def __init__(self, work_dir: Path, *, pki, me: str):
+        people = f"ou=people,{self.BASE}"
+        groups = f"ou=groups,{self.BASE}"
+        entries = [
+            Entry(
+                f"uid={uid},{people}",
+                "unused",
+                attributes={"uid": [uid], "cn": [name], "objectClass": ["posixAccount"]},
+            )
+            for uid, name in self.PEOPLE
+        ]
+        # You, so the dialog can suggest the one name a share would really
+        # reach — and so the difference is visible.
+        entries.append(
+            Entry(
+                f"uid={me},{people}",
+                "unused",
+                attributes={"uid": [me], "cn": ["You, in this stack"],
+                            "objectClass": ["posixAccount"]},
+            )
+        )
+        entries += [
+            Entry(
+                f"cn={cn},{groups}",
+                "unused",
+                attributes={"cn": [cn], "objectClass": ["posixGroup"]},
+            )
+            for cn in self.GROUPS
+        ]
+        self.people_dn = people
+        self.groups_dn = groups
+        self.ca = pki.ca
+        self.server = FakeLdapServer(work_dir, cert=pki.cert, key=pki.key, entries=entries)
+
+    @property
+    def url(self) -> str:
+        return self.server.url
+
+    def start(self) -> None:
+        self.server.start()
+
+    def stop(self) -> None:
+        self.server.stop()
+
+    def config(self) -> dict:
+        """The `directory_search` block `admind` reads."""
+        return {
+            "url": self.server.url,
+            "ca_file": str(self.ca),
+            "users": {
+                "base_dn": self.people_dn,
+                "filter": "(&(objectClass=posixAccount)(|(uid=*{q}*)(cn=*{q}*)))",
+                "name_attribute": "uid",
+                "display_attribute": "cn",
+            },
+            "groups": {
+                "base_dn": self.groups_dn,
+                "filter": "(&(objectClass=posixGroup)(cn=*{q}*))",
+                "name_attribute": "cn",
+            },
+        }
+
 @dataclass
 class Stack:
     """Every process the system is made of, and the directory behind them."""
@@ -212,6 +298,7 @@ class Stack:
         self.proxy: ProxyHarness | None = None
         self.admind: AdmindHarness | None = None
         self.webui_proc: WebuiHarness | None = None
+        self.search: FakeSearchDirectory | None = None
         self.directory: OpenBaoDirectory | None = None
         self.service_key = (f"{self.me.pw_name}-webui", f"webui-{uuid.uuid4().hex}")
         self.own_key = (f"{self.me.pw_name}-dev", f"dev-{uuid.uuid4().hex}")
@@ -266,6 +353,7 @@ class Stack:
             self.start_directory()
         if self.level == "full":
             self.start_proxy()
+        self.start_directory_search(pki)
         self.start_admind(pki)
         if self.webui:
             self.start_webui(pki)
@@ -440,6 +528,29 @@ class Stack:
         )
         self.proxy.start()
 
+    def start_directory_search(self, pki) -> None:
+        """A directory to suggest names from, for the share dialog.
+
+        The portal's share dialog offers people and groups from a directory
+        search (companion §15 Q8b), and a stack with nowhere to search shows an
+        empty dropdown for ever — which looks exactly like a broken feature. So
+        the dev stack runs one, with made-up colleagues in it.
+
+        **It is not the login provider**, and this is the clearest illustration
+        of why `directory_search` is a block of its own: logins here are checked
+        against a file (`auth.static_users`), and names are searched for in
+        LDAP. A site can mix them the same way.
+
+        Skipped without `ldaptor`, which is the fake server's one dependency:
+        the rest of the stack does not need it.
+        """
+        if not ldaptor_available():
+            tracing = "the share dialog will suggest nothing"
+            print(f"  note: ldaptor is not installed, so {tracing}")
+            return
+        self.search = FakeSearchDirectory(self.root / "search", pki=pki, me=self.me.pw_name)
+        self.search.start()
+
     def start_admind(self, pki) -> None:
         extra: dict = {"auth": {"required_group": self.required_group}}
         if self.ldap is not None:
@@ -464,6 +575,8 @@ class Stack:
             extra["auth"]["static_users"] = str(users)
         if self.proxy is not None:
             extra["proxy_channel"] = {"socket": str(self.proxy.channel_socket)}
+        if self.search is not None:
+            extra["directory_search"] = self.search.config()
 
         admind_dir = self.root / "admind"
         admind_dir.mkdir(exist_ok=True)
@@ -657,6 +770,7 @@ class Stack:
         for name, part in (
             ("webui", self.webui_proc),
             ("admind", self.admind),
+            ("directory search", self.search),
             ("proxy", self.proxy),
             ("openbao", self.bao),
         ):

@@ -33,6 +33,9 @@ from typing import IO, Any
 
 PASSWORD_POLICY_OID = "1.3.6.1.4.1.42.2.27.8.5.1"
 START_TLS_OID = "1.3.6.1.4.1.1466.20037"
+#: RFC 4511's `wholeSubtree`, which a suggestion search uses and login does not.
+SCOPE_SUBTREE = 2
+
 READY_MARKER = "fake-ldap ready"
 
 
@@ -160,6 +163,27 @@ def _run(config: dict, record: IO[str]) -> None:
     def text(value) -> str:
         return value.decode() if isinstance(value, bytes) else (value or "")
 
+    def _substrings_match(value: str, parts) -> bool:
+        """`(uid=mm*ler)` against one value: an `initial`, any number of `any`
+        pieces and a `final`, each found in order."""
+        rest = value
+        for part in parts:
+            piece = text(part.value).lower()
+            if isinstance(part, pureldap.LDAPFilter_substrings_initial):
+                if not rest.startswith(piece):
+                    return False
+                rest = rest[len(piece):]
+            elif isinstance(part, pureldap.LDAPFilter_substrings_final):
+                if not rest.endswith(piece):
+                    return False
+                rest = rest[: len(rest) - len(piece)]
+            else:
+                at = rest.find(piece)
+                if at < 0:
+                    return False
+                rest = rest[at + len(piece):]
+        return True
+
     def matches(entry: dict, filter) -> bool:
         """The filter shapes an `account_filter` is written in, compared as
         directories compare them: names and values without regard to case.
@@ -180,6 +204,10 @@ def _run(config: dict, record: IO[str]) -> None:
         if isinstance(filter, pureldap.LDAPFilter_equalityMatch):
             name = text(filter.attributeDesc.value).lower()
             return text(filter.assertionValue.value).lower() in attributes.get(name, [])
+        if isinstance(filter, pureldap.LDAPFilter_substrings):
+            # `(uid=mmu*)` — the shape a suggestion search is written in.
+            name = text(filter.type).lower()
+            return any(_substrings_match(v, filter.substrings) for v in attributes.get(name, []))
         raise ValueError(f"the fake directory cannot match {type(filter).__name__}")
 
     class Handler(ldapserver.BaseLDAPServer):
@@ -215,6 +243,12 @@ def _run(config: dict, record: IO[str]) -> None:
             dn = text(request.dn)
             password = request.auth if isinstance(request.auth, bytes) else b""
             note(op="bind", dn=dn, empty_password=password == b"", controls=controls)
+            if not dn and password == b"":
+                # RFC 4513's anonymous bind. What a suggestion search opens
+                # with, and the recording above is how a test asserts that it
+                # carried no credential at all.
+                self.bound = None
+                return self.send(id, pureldap.LDAPBindResponse(resultCode=0))
             if dn and password == b"":
                 # RFC 4513's unauthenticated bind, which many servers accept.
                 self.bound = None
@@ -231,23 +265,50 @@ def _run(config: dict, record: IO[str]) -> None:
 
         def search(self, id, request):
             base = text(request.baseObject)
-            note(op="search", base=base)
+            subtree = int(request.scope) == SCOPE_SUBTREE
+            note(op="search", base=base, subtree=subtree, anonymous=self.bound is None)
+            if subtree:
+                return self.subtree(id, request, base)
             entry = entries.get(base.lower())
-            # A user may read their own entry and no other.
+            # A base search is the one login makes of the entry it just bound
+            # as: a user may read their own and no other.
             if entry is None or entry is not self.bound:
                 return self.send(id, pureldap.LDAPSearchResultDone(resultCode=32))
             if matches(entry, request.filter):
-                # The attributes asked for, of those the entry has.
-                wanted = {text(a).lower() for a in request.attributes}
-                attributes = [
-                    (name.encode(), [v.encode() for v in values])
-                    for name, values in entry["attributes"].items()
-                    if name.lower() in wanted
-                ]
-                self.send(id, pureldap.LDAPSearchResultEntry(
-                    objectName=entry["dn"], attributes=attributes
-                ))
+                self.found(id, entry, request)
             self.send(id, pureldap.LDAPSearchResultDone(resultCode=0))
+
+        def subtree(self, id, request, base):
+            """Every entry under `base` that matches — what a suggestion search
+            makes, anonymously and over entries that are nobody's own."""
+            under = [
+                entry
+                for dn, entry in entries.items()
+                if dn.endswith(base.lower()) and dn != base.lower()
+            ]
+            sent = 0
+            for entry in sorted(under, key=lambda e: e["dn"].lower()):
+                if not matches(entry, request.filter):
+                    continue
+                # `sizeLimitExceeded` beside the entries already sent, which is
+                # what a real directory does and what the client must handle.
+                if request.sizeLimit and sent >= request.sizeLimit:
+                    return self.send(id, pureldap.LDAPSearchResultDone(resultCode=4))
+                self.found(id, entry, request)
+                sent += 1
+            self.send(id, pureldap.LDAPSearchResultDone(resultCode=0))
+
+        def found(self, id, entry, request):
+            """One entry, carrying the attributes the search asked for."""
+            wanted = {text(a).lower() for a in request.attributes}
+            attributes = [
+                (name.encode(), [v.encode() for v in values])
+                for name, values in entry["attributes"].items()
+                if name.lower() in wanted
+            ]
+            self.send(id, pureldap.LDAPSearchResultEntry(
+                objectName=entry["dn"], attributes=attributes
+            ))
 
     factory = protocol.ServerFactory()
     factory.protocol = Handler

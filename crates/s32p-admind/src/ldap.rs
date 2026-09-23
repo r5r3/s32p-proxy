@@ -327,7 +327,7 @@ fn tlv(bytes: &[u8]) -> Result<(u8, &[u8], &[u8]), &'static str> {
 }
 
 /// A TLS configuration trusting the CAs in `path` and nothing else.
-fn client_config(path: &Path) -> Result<rustls::ClientConfig> {
+pub(crate) fn client_config(path: &Path) -> Result<rustls::ClientConfig> {
     let what = || format!("ldap.ca_file {}", path.display());
     let pem = std::fs::read(path).with_context(what)?;
     let mut roots = rustls::RootCertStore::empty();

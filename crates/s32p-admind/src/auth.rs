@@ -471,9 +471,7 @@ mod tests {
             crate::api::ApiState::new(dir),
             None,
             names(),
-            None,
-            None,
-            None,
+            crate::server::Features::default(),
         );
         (router, state)
     }
@@ -515,9 +513,7 @@ mod tests {
             crate::api::ApiState::new(stalled),
             None,
             names(),
-            None,
-            None,
-            None,
+            crate::server::Features::default(),
         )
     }
 
@@ -758,9 +754,7 @@ mod tests {
             crate::api::ApiState::new(stalled),
             None,
             names(),
-            None,
-            None,
-            None,
+            crate::server::Features::default(),
         );
         let request = || shaped("ANYKEY", "s3", amz_now(), Some(EMPTY_SHA256), vec![]);
 
@@ -861,9 +855,7 @@ mod tests {
             crate::api::ApiState::new(stalled),
             None,
             names(),
-            None,
-            None,
-            None,
+            crate::server::Features::default(),
         );
         let lost = format!("ASIA{}", "A".repeat(16));
         for _ in 0..5 {
@@ -899,9 +891,7 @@ mod tests {
             crate::api::ApiState::new(dir),
             None,
             names(),
-            None,
-            None,
-            None,
+            crate::server::Features::default(),
         );
 
         // Refused as an unknown key is, down to the code: a disabled key and one
@@ -982,9 +972,7 @@ mod tests {
             crate::api::ApiState::new(stalled),
             None,
             names(),
-            None,
-            None,
-            None,
+            crate::server::Features::default(),
         );
         // A resolution that never finishes holds its place.
         let alice = state.tokens.issue(4242, "alice").unwrap();

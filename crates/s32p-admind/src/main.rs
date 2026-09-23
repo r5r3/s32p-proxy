@@ -15,6 +15,7 @@ mod buckets;
 mod config;
 mod credentials;
 mod deprovision;
+mod directory_search;
 mod host_pin;
 mod keys;
 mod ldap;
@@ -22,6 +23,7 @@ mod login;
 mod provider;
 mod proxy_channel;
 mod ratelimit;
+mod recipients;
 mod registration;
 mod server;
 mod shares;
@@ -116,6 +118,7 @@ fn main() -> Result<()> {
     let names = host_pin::ServerNames::new(&cfg.server_names)?;
     let portal_tokens = Arc::new(tokens::PortalTokens::new(&cfg.auth.portal_tokens));
     let login_provider = open_login_provider(&cfg)?;
+    let recipients = open_recipients(&cfg)?;
     if login_provider.is_none() {
         tracing::info!("no login provider is configured: POST /v1/auth/login is not served");
     }
@@ -307,8 +310,13 @@ fn main() -> Result<()> {
                 None => api::ApiState::new(directory),
             }
             .with_login_group(cfg.auth.required_group.clone());
-            let app =
-                server::router(auth_state, api, login, names, Some(credentials), registration, shares);
+            let features = server::Features {
+                credentials: Some(credentials),
+                registration,
+                shares,
+                recipients: Some(recipients),
+            };
+            let app = server::router(auth_state, api, login, names, features);
             server::serve(listener, tls, sources, app, server::shutdown_signal()).await
         })
 }
@@ -321,6 +329,31 @@ fn main() -> Result<()> {
 /// `static-auth` feature and announces itself at `warn`: passwords from a file
 /// belong in a test run, and an operator reading the log should not have to
 /// wonder.
+/// Where `GET /v1/recipients` looks, when the site configured somewhere.
+///
+/// Its own block and its own connection, independent of the login provider:
+/// see [`crate::directory_search`]. A site may search one directory for names
+/// while checking passwords against another, against a file, or against
+/// something that is not LDAP at all.
+fn open_recipients(cfg: &AdmindConfig) -> Result<recipients::RecipientsState> {
+    let Some(search) = &cfg.directory_search else {
+        tracing::info!(
+            "directory_search is not configured: the portal's share dialog asks for a name and \
+             suggests none"
+        );
+        return Ok(recipients::RecipientsState::default());
+    };
+    tracing::info!(
+        url = %search.url,
+        users = search.users.is_some(),
+        groups = search.groups.is_some(),
+        "the share dialog suggests names from an anonymous directory search"
+    );
+    Ok(recipients::RecipientsState {
+        directory: Some(Arc::new(directory_search::DirectorySearch::new(search)?)),
+    })
+}
+
 fn open_login_provider(
     cfg: &AdmindConfig,
 ) -> Result<Option<(Arc<dyn provider::AuthProvider>, String)>> {

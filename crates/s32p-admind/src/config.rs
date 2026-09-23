@@ -53,6 +53,20 @@ pub struct AdmindConfig {
     #[serde(default)]
     pub ldap: Option<LdapConfig>,
 
+    /// Where the portal's share dialog looks for names to offer
+    /// (companion §15 Q8b; `crate::directory_search`). Absent: no suggestions,
+    /// and the dialog is a plain field.
+    ///
+    /// **Its own block, and deliberately not part of [`LdapConfig`].** Searching
+    /// a directory for names and binding as a person to check their password
+    /// are different jobs: one is the authentication authority and the other is
+    /// a convenience, they may be different servers, and the login provider is
+    /// meant to be swappable (§4.3's Keycloak). Nested under `ldap`,
+    /// suggestions would have been possible only where logins are checked
+    /// against LDAP — and would have vanished silently on that swap.
+    #[serde(default)]
+    pub directory_search: Option<DirectorySearchConfig>,
+
     /// Logging in, its rate limits, and the credentials it issues (companion
     /// §8.3, §8.5, §10.3).
     #[serde(default)]
@@ -430,32 +444,182 @@ pub struct LdapConfig {
     pub timeout_secs: u64,
 }
 
+/// Where the portal's share dialog looks for names to offer.
+///
+/// **Suggestions, never authority.** What comes back is offered for somebody to
+/// pick; the share itself still resolves the typed name through `getpwnam` /
+/// `getgrnam` and `sharing.deny_groups`, exactly as a name nobody suggested. A
+/// directory that answers nothing costs suggestions and nothing else.
+///
+/// **Searched anonymously**, on a connection of its own: `admind` holds no
+/// directory credential (companion §8.5) and this is not a reason to give it
+/// one. A directory that does not allow anonymous search simply answers
+/// nothing, and the operator leaves this block out.
+///
+/// The two halves are independent, so a site can offer groups and not people —
+/// and neither has anything to do with which provider checks passwords.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectorySearchConfig {
+    /// `ldaps://host[:port]`, or `ldap://host[:port]` with `starttls: true`.
+    /// TLS is required here as it is for a login bind: the query carries a
+    /// colleague's name and the answer carries more of them.
+    pub url: String,
+
+    /// StartTLS, on an `ldap://` URL.
+    #[serde(default)]
+    pub starttls: bool,
+
+    /// PEM file of the CA that signed the directory's certificate, as an
+    /// absolute path. Absent: the system's roots.
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+
+    /// How long connecting, and each operation, may take.
+    #[serde(default = "default_ldap_timeout")]
+    pub timeout_secs: u64,
+
+    #[serde(default)]
+    pub users: Option<SearchConfig>,
+
+    #[serde(default)]
+    pub groups: Option<SearchConfig>,
+}
+
+/// One anonymous search: where to look, what to match, what to read back.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchConfig {
+    /// The subtree to search. **This is where a site draws the line**: entries
+    /// outside it are never suggested, whatever anyone types.
+    pub base_dn: String,
+
+    /// The filter, with `{q}` standing for what was typed, escaped per
+    /// RFC 4515. It is the operator's, because only they know their schema:
+    /// `(&(objectClass=posixGroup)(cn=*{q}*))`, or
+    /// `(&(objectClass=posixAccount)(|(uid=*{q}*)(cn=*{q}*)))` to match a
+    /// person by login name or by the name people call them.
+    ///
+    /// **Wildcards on both sides, not just the end.** People look for the part
+    /// of a name they remember — `meteo` finds `dev-meteorology` either way,
+    /// but `hopper` finds `grace.hopper` only if the match may start in the
+    /// middle. A leading wildcard cannot use an index, so it costs the
+    /// directory a wider search; [`MAX_SUGGESTIONS`] and the server-side
+    /// `sizelimit` are what bound that.
+    ///
+    /// [`MAX_SUGGESTIONS`]: crate::directory_search::MAX_SUGGESTIONS
+    pub filter: String,
+
+    /// The attribute holding the name a share is made to — `uid` for a person,
+    /// `cn` for a group. An entry whose value is not a name this system accepts
+    /// is dropped rather than offered.
+    pub name_attribute: String,
+
+    /// An attribute to show beside the name, where one helps tell two people
+    /// apart: `cn`, say, or `displayName`. Never what the share is made to.
+    #[serde(default)]
+    pub display_attribute: Option<String>,
+}
+
 fn default_uid_attribute() -> Option<String> {
     Some("uidNumber".to_string())
 }
 
+pub const QUERY_PLACEHOLDER: &str = "{q}";
+
+impl DirectorySearchConfig {
+    fn validate(&self) -> Result<()> {
+        validate_ldap_url(&self.url, self.starttls, "directory_search")?;
+        if let Some(ca) = &self.ca_file
+            && !ca.is_absolute()
+        {
+            bail!("directory_search.ca_file {} must be an absolute path", ca.display());
+        }
+        if !(1..=MAX_LDAP_TIMEOUT_SECS).contains(&self.timeout_secs) {
+            bail!("directory_search.timeout_secs must be between 1 and {MAX_LDAP_TIMEOUT_SECS}");
+        }
+        if self.users.is_none() && self.groups.is_none() {
+            bail!(
+                "directory_search is configured with neither users nor groups: leave it out, or \
+                 name at least one"
+            );
+        }
+        if let Some(users) = &self.users {
+            users.validate("directory_search.users")?;
+        }
+        if let Some(groups) = &self.groups {
+            groups.validate("directory_search.groups")?;
+        }
+        Ok(())
+    }
+}
+
+impl SearchConfig {
+    fn validate(&self, what: &str) -> Result<()> {
+        if self.base_dn.trim().is_empty() {
+            bail!("{what}.base_dn must name the subtree to search");
+        }
+        if !(self.filter.starts_with('(') && self.filter.ends_with(')')) {
+            bail!("{what}.filter {:?} must be a filter in parentheses", self.filter);
+        }
+        // Exactly once, and no other placeholder: the same rule
+        // `user_dn_templates` is held to, and for the same reason — a filter
+        // that does not carry what was typed would match the whole subtree.
+        if self.filter.matches(QUERY_PLACEHOLDER).count() < 1 {
+            bail!(
+                "{what}.filter {:?} must contain {QUERY_PLACEHOLDER}, or it would match                  everything under base_dn whatever was typed",
+                self.filter
+            );
+        }
+        if self.filter.replace(QUERY_PLACEHOLDER, "").contains(['{', '}']) {
+            bail!(
+                "{what}.filter {:?} has a placeholder other than {QUERY_PLACEHOLDER}",
+                self.filter
+            );
+        }
+        attribute_name(&self.name_attribute, &format!("{what}.name_attribute"))?;
+        if let Some(display) = &self.display_attribute {
+            attribute_name(display, &format!("{what}.display_attribute"))?;
+        }
+        Ok(())
+    }
+}
+
+fn attribute_name(value: &str, what: &str) -> Result<()> {
+    if !value.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !value.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        bail!("{what} {value:?} is not an attribute name");
+    }
+    Ok(())
+}
+
+/// The URL rule both LDAP blocks are held to: TLS one way or the other, and a
+/// host and nothing more.
+fn validate_ldap_url(url: &str, starttls: bool, what: &str) -> Result<()> {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        bail!("{what}.url {url:?} is not a URL");
+    };
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty() || authority.contains(['/', '?', '#', '@']) {
+        bail!("{what}.url {url:?} must be scheme://host[:port] and nothing more");
+    }
+    match (scheme, starttls) {
+        ("ldaps", false) | ("ldap", true) => Ok(()),
+        ("ldaps", true) => bail!(
+            "{what}.starttls is for ldap:// URLs; an ldaps:// connection is TLS from the start"
+        ),
+        ("ldap", false) => bail!(
+            "{what}.url is plain ldap://, and what goes over it is a password or a colleague's \
+             name: use ldaps://, or set {what}.starttls"
+        ),
+        _ => bail!("{what}.url {url:?} must use ldaps:// or ldap://"),
+    }
+}
+
 impl LdapConfig {
     fn validate(&self) -> Result<()> {
-        let Some((scheme, rest)) = self.url.split_once("://") else {
-            bail!("ldap.url {:?} is not a URL", self.url);
-        };
-        let authority = rest.strip_suffix('/').unwrap_or(rest);
-        if authority.is_empty() || authority.contains(['/', '?', '#', '@']) {
-            bail!("ldap.url {:?} must be scheme://host[:port] and nothing more", self.url);
-        }
-        match (scheme, self.starttls) {
-            ("ldaps", false) | ("ldap", true) => {}
-            ("ldaps", true) => {
-                bail!(
-                    "ldap.starttls is for ldap:// URLs; an ldaps:// connection is TLS from the start"
-                )
-            }
-            ("ldap", false) => bail!(
-                "ldap.url is plain ldap://, and the bind carries the password: use ldaps://, or \
-                 set ldap.starttls"
-            ),
-            _ => bail!("ldap.url {:?} must use ldaps:// or ldap://", self.url),
-        }
+        validate_ldap_url(&self.url, self.starttls, "ldap")?;
 
         if self.user_dn_templates.is_empty() {
             bail!("ldap.user_dn_templates must name at least one DN");
@@ -503,6 +667,7 @@ impl LdapConfig {
         if !(1..=MAX_LDAP_TIMEOUT_SECS).contains(&self.timeout_secs) {
             bail!("ldap.timeout_secs must be between 1 and {MAX_LDAP_TIMEOUT_SECS}");
         }
+
         Ok(())
     }
 }
@@ -791,6 +956,12 @@ impl AdmindConfig {
             if self.auth.static_users_set() {
                 bail!("configure one login provider, ldap or auth.static_users, not both");
             }
+        }
+        // Not tied to the login provider: a site may search one directory for
+        // names while checking passwords somewhere else entirely, or — as the
+        // development stack does — while checking them against a file.
+        if let Some(search) = &self.directory_search {
+            search.validate()?;
         }
         Ok(())
     }
@@ -1161,6 +1332,71 @@ openbao:
             "{MINIMAL}{starttls}auth:\n  required_group: s3-users\n"
         ))
         .expect("StartTLS on ldap:// is TLS too");
+    }
+
+    /// The `directory_search` block, as an operator would write it. A top-level
+    /// block: nothing about it is tied to the login provider.
+    const SEARCH: &str = "directory_search:\n  url: ldaps://ldap.example.org\n  users:\n    base_dn: ou=people,dc=example,dc=org\n    filter: \"(&(objectClass=posixAccount)(|(uid=*{q}*)(cn=*{q}*)))\"\n    name_attribute: uid\n    display_attribute: cn\n  groups:\n    base_dn: ou=groups,dc=example,dc=org\n    filter: \"(&(objectClass=posixGroup)(cn=*{q}*))\"\n    name_attribute: cn\n";
+
+    #[test]
+    fn names_are_searched_for_wherever_passwords_are_checked() {
+        // No login provider at all, and the search still stands: suggesting a
+        // colleague's name and deciding whether somebody may log in are
+        // different jobs, and §4.3 means to swap the second one out.
+        let cfg = AdmindConfig::from_yaml_str(&format!("{MINIMAL}{SEARCH}")).expect("parse");
+        assert!(cfg.ldap.is_none(), "no login provider");
+        let search = cfg.directory_search.expect("a directory_search section");
+        assert_eq!(search.url, "ldaps://ldap.example.org");
+        assert_eq!(search.timeout_secs, 5);
+        let users = search.users.expect("users");
+        assert_eq!(users.base_dn, "ou=people,dc=example,dc=org");
+        assert_eq!(users.name_attribute, "uid");
+        assert_eq!(users.display_attribute.as_deref(), Some("cn"));
+        // The two halves are independent: a site may offer groups and not
+        // people, and the one configured says nothing about the other.
+        let groups = search.groups.expect("groups");
+        assert_eq!(groups.name_attribute, "cn");
+        assert_eq!(groups.display_attribute, None);
+
+        // And nothing is suggested unless a site asks for it.
+        let bare = AdmindConfig::from_yaml_str(MINIMAL).expect("parse");
+        assert!(bare.directory_search.is_none());
+    }
+
+    #[test]
+    fn a_suggestion_search_that_would_read_out_the_directory_is_refused() {
+        let filter = "filter: \"(&(objectClass=posixGroup)(cn=*{q}*))\"";
+        for (from, to, named) in [
+            // The one that matters: a filter with no placeholder matches the
+            // whole subtree whatever anyone types.
+            (filter, "filter: \"(objectClass=posixGroup)\"", "must contain {q}"),
+            (filter, "filter: \"objectClass=posixGroup\"", "in parentheses"),
+            (filter, "filter: \"(cn={name}*)\"", "must contain {q}"),
+            // With `{q}` present, a second placeholder is the one worth
+            // naming: it would be searched for literally.
+            (filter, "filter: \"(&(cn=*{q}*)(ou={dept}))\"", "placeholder other than"),
+            ("base_dn: ou=groups,dc=example,dc=org", "base_dn: \"\"", "base_dn"),
+            ("name_attribute: cn\n", "name_attribute: 1cn\n", "not an attribute name"),
+            ("display_attribute: cn", "display_attribute: \"c n\"", "not an attribute name"),
+            // TLS, as for a login bind: the query carries a colleague's name.
+            ("url: ldaps://ldap.example.org", "url: ldap://ldap.example.org", "plain ldap://"),
+            ("url: ldaps://ldap.example.org", "url: ldaps://ldap.example.org/dc=x", "nothing more"),
+            ("url: ldaps://ldap.example.org", "url: ldaps://a\n  ca_file: ca.pem", "absolute path"),
+            ("url: ldaps://ldap.example.org", "url: ldaps://a\n  timeout_secs: 0", "timeout_secs"),
+        ] {
+            let block = SEARCH.replace(from, to);
+            assert_ne!(block, SEARCH, "{from:?} must be in the fixture");
+            let err = AdmindConfig::from_yaml_str(&format!("{MINIMAL}{block}"))
+                .expect_err(&format!("must refuse {to:?}"));
+            assert!(format!("{err:#}").contains(named), "{to:?}: {err:#}");
+        }
+
+        // Configured and asking for nothing: a typo worth naming rather than a
+        // section that quietly does nothing.
+        let empty = "directory_search:\n  url: ldaps://ldap.example.org\n";
+        let err = AdmindConfig::from_yaml_str(&format!("{MINIMAL}{empty}"))
+            .expect_err("must refuse a search for neither");
+        assert!(format!("{err:#}").contains("neither users nor groups"), "{err:#}");
     }
 
     #[test]

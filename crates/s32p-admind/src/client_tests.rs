@@ -179,7 +179,8 @@ async fn serve_all(pki: &Pki, login: bool, shares: bool) -> String {
             crate::config::SharingConfig::default(),
         )
     });
-    let app = server::router(auth, ApiState::new(directory), login, names, None, None, shares);
+    let features = server::Features { shares, ..Default::default() };
+    let app = server::router(auth, ApiState::new(directory), login, names, features);
     tokio::spawn(server::serve(
         listener,
         tls,

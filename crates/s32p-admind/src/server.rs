@@ -81,6 +81,25 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 #[derive(Clone, Copy, Debug)]
 pub struct PeerAddr(pub SocketAddr);
 
+/// The routes that exist only where the deployment configured them.
+///
+/// A struct rather than four more parameters: each one is `Option<_>` of a
+/// state, they are always passed together, and at the call sites that have none
+/// — every unit test of another route — `Features::default()` says that in one
+/// word instead of four `None`s whose order has to be counted.
+#[derive(Default)]
+pub struct Features {
+    /// The key routes of companion §10.1.
+    pub credentials:  Option<CredentialState>,
+    /// Registering and unregistering a bucket (§9).
+    pub registration: Option<RegistrationState>,
+    /// Sharing, and the local names that go with it (§4.4).
+    pub shares:       Option<SharesState>,
+    /// Suggesting who to share with: present only where `ldap.suggest` names a
+    /// directory to ask (§15 Q8b).
+    pub recipients:   Option<crate::recipients::RecipientsState>,
+}
+
 /// The service: [`api::routes`], logout, the credential routes, the
 /// registration routes and the share routes behind authentication and its per-uid limits; login
 /// beside it, when a provider is configured; all of it behind the server-name
@@ -90,10 +109,9 @@ pub fn router(
     api_state: ApiState,
     login: Option<LoginState>,
     names: ServerNames,
-    credentials: Option<CredentialState>,
-    registration: Option<RegistrationState>,
-    shares: Option<SharesState>,
+    features: Features,
 ) -> Router {
+    let Features { credentials, registration, shares, recipients } = features;
     let mut routes = api::routes(api_state).merge(login::logout_routes(auth_state.tokens.clone()));
     if let Some(credentials) = credentials {
         routes = routes.merge(credentials::routes(credentials));
@@ -103,6 +121,9 @@ pub fn router(
     }
     if let Some(shares) = shares {
         routes = routes.merge(crate::shares::routes(shares));
+    }
+    if let Some(recipients) = recipients {
+        routes = routes.merge(crate::recipients::routes(recipients));
     }
     let uid_limits = auth_state.uid_limits.clone();
     let authenticated = routes

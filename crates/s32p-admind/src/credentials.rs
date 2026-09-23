@@ -677,9 +677,7 @@ mod tests {
             ApiState::new(dir),
             login,
             names,
-            Some(credentials),
-            None,
-            None,
+            crate::server::Features { credentials: Some(credentials), ..Default::default() },
         );
         Service { router, tokens, limits: rate_limits, invalidated }
     }

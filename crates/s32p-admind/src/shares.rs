@@ -844,9 +844,7 @@ mod tests {
             ApiState::new(dir),
             Some(login),
             names,
-            None,
-            None,
-            Some(state),
+            crate::server::Features { shares: Some(state), ..Default::default() },
         );
         Service { router, tokens, buckets, aliases, told }
     }

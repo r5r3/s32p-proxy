@@ -31,6 +31,7 @@ use crate::{
         AliasRequest, AliasResult, Recipient, RevokedShare, ShareCheckQuery, ShareCheckResponse,
         ShareRequest, ShareResult, SharesResponse,
     },
+    suggest::{SuggestQuery, SuggestResponse},
 };
 
 /// The region in the SigV4 scope. `admind` does not check it, but a scope needs
@@ -273,6 +274,19 @@ impl Client {
     ) -> Result<ShareCheckResponse, ClientError> {
         let path = paths::bucket_shares_check(bucket_id, &query.to, query.name.as_deref());
         self.get(token, &path).await
+    }
+
+    /// `GET /v1/recipients?q=`: names a share could be made to.
+    ///
+    /// Suggestions only — nothing here decides who may be shared with, and an
+    /// empty list is an ordinary answer, from a site that configured no
+    /// directory search as much as from a query that matched nothing.
+    pub async fn suggest(
+        &self,
+        token: &Credentials,
+        query: &SuggestQuery,
+    ) -> Result<SuggestResponse, ClientError> {
+        self.get(token, &paths::recipients(query)).await
     }
 
     /// `POST /v1/buckets/{id}/shares`: share one of the caller's buckets, if the

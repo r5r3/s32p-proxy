@@ -11,7 +11,7 @@
   import { day } from "../lib/format";
   import { t } from "../lib/i18n.svelte";
   import { reaching } from "../lib/reach";
-  import { fromWire, typed } from "../lib/recipient";
+  import { fromWire, typed, wire } from "../lib/recipient";
   import { intercept, routeParams } from "../lib/router.svelte";
   import { session } from "../lib/session.svelte";
   import {
@@ -24,7 +24,9 @@
     revokeShare,
     setAlias,
     shareBucket,
+    suggestRecipients,
   } from "../lib/shares";
+  import { type Suggestion, matching, queryFor } from "../lib/suggest";
   import { load, store } from "../lib/store.svelte";
 
   const bucketId = $derived(routeParams().id ?? "");
@@ -47,6 +49,10 @@
   let shareAs = $state("");
   let checked = $state<ShareCheckResponse | null>(null);
   let checking = $state(false);
+  /** Names offered for the recipient field. Empty is the ordinary state: a
+   *  site with no directory search and a query that matched nothing look the
+   *  same from here, on purpose (§12 Q3). */
+  let found = $state<Suggestion[]>([]);
   let busy = $state(false);
   let problem = $state<string | null>(null);
 
@@ -93,6 +99,26 @@
       checking = false;
     };
   });
+
+  // Names to offer, as the recipient field is typed into. Debounced like the
+  // check above, and for a better reason: every keystroke that reached the
+  // service would be a directory search somebody else's server pays for.
+  $effect(() => {
+    const query = asking ? queryFor(to) : null;
+    if (query === null) {
+      found = [];
+      return;
+    }
+    const timer = setTimeout(async () => {
+      const answer = await suggestRecipients(query);
+      // A failure is not worth a message: nothing the person asked for has
+      // failed — they are typing a name, and it still works without help.
+      found = answer.ok ? answer.value : [];
+    }, 250);
+    return () => clearTimeout(timer);
+  });
+
+  const offered = $derived(matching(to, found));
 
   function soon(seconds: number): string {
     return seconds === 0 ? t("share.nowVisible") : t("share.withinSeconds", { seconds });
@@ -273,7 +299,23 @@
     }}
   >
     <label for="share-to">{t("share.to")}</label>
-    <input id="share-to" bind:value={to} autocapitalize="none" spellcheck="false" />
+    <!-- A native datalist: the dropdown, the keyboard and the screen-reader
+         behaviour are the browser's to get right, not ours — and the field
+         stays a plain text field, so a name the directory never suggested can
+         still be typed. The value carries the kind, because that is what makes
+         `physics` the group and not the person of that name. -->
+    <input
+      id="share-to"
+      list="share-recipients"
+      bind:value={to}
+      autocapitalize="none"
+      spellcheck="false"
+    />
+    <datalist id="share-recipients">
+      {#each offered as suggestion (wire(suggestion.to))}
+        <option value={wire(suggestion.to)} label={suggestion.display}></option>
+      {/each}
+    </datalist>
     <p class="muted hint">{t("share.toHint")}</p>
 
     <fieldset>

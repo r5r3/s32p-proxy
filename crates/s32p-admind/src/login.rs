@@ -513,8 +513,13 @@ mod tests {
             accounts,
         });
         let names = crate::host_pin::ServerNames::new(&[HOST.to_string()]).unwrap();
-        let router =
-            crate::server::router(auth, ApiState::new(dir), login, names, None, None, None);
+        let router = crate::server::router(
+            auth,
+            ApiState::new(dir),
+            login,
+            names,
+            crate::server::Features::default(),
+        );
         Service { router, tokens, provider }
     }
 
