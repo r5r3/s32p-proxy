@@ -40,3 +40,20 @@ def other_group(login_group: str) -> str | None:
         if name != login_group and NAME.fullmatch(name):
             return name
     return None
+
+
+def real_groups() -> tuple[str, ...]:
+    """Every group the runner is in that this system could take a share to.
+
+    Names outside the charset — `domain users`, with a space — are left out:
+    nothing here would accept one, so offering it is offering a refusal.
+    """
+    names = []
+    for gid in os.getgroups():
+        try:
+            name = grp.getgrgid(gid).gr_name
+        except KeyError:
+            continue
+        if NAME.fullmatch(name) and name not in names:
+            names.append(name)
+    return tuple(names)

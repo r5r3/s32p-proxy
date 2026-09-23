@@ -55,7 +55,7 @@ import yaml
 from .admind import AdmindHarness
 from .directory import Bucket, Grant, OpenBaoDirectory, User, openbao_setup
 from .fake_ldap import Entry, FakeLdapServer, ldaptor_available
-from .groups import other_group
+from .groups import other_group, real_groups
 from .openbao import OpenBaoServer
 from .proxy import ProxyHarness
 from .tls import make_pki
@@ -176,12 +176,14 @@ def _bao_binary() -> str:
 
 
 class FakeSearchDirectory:
-    """A directory with made-up colleagues in it, for the share dialog to
-    suggest from.
+    """A directory with names in it for the share dialog to suggest from.
 
-    Everybody in it is fictional except you: a share made to one of them is
-    refused by `getpwnam`, which is the point — a suggestion is never
-    authority, and this stack is where you can see that for yourself.
+    **Real groups of yours, and made-up people.** The list only offers what a
+    share would be accepted for, so the fictional colleagues below are in the
+    directory and never suggested — which is the property worth being able to
+    watch: the directory search and the operating system are different sources,
+    and the OS is the one that decides. Your own groups are there so the
+    dialog has something to offer.
     """
 
     #: People and groups a dev stack can offer. Plainly nobody's: no site has
@@ -197,9 +199,9 @@ class FakeSearchDirectory:
 
     BASE = "dc=dev,dc=s32p,dc=invalid"
 
-    def __init__(self, work_dir: Path, *, pki, me: str):
+    def __init__(self, work_dir: Path, *, pki, me: str, groups: tuple[str, ...] = ()):
         people = f"ou=people,{self.BASE}"
-        groups = f"ou=groups,{self.BASE}"
+        groups_dn = f"ou=groups,{self.BASE}"
         entries = [
             Entry(
                 f"uid={uid},{people}",
@@ -218,16 +220,18 @@ class FakeSearchDirectory:
                             "objectClass": ["posixAccount"]},
             )
         )
+        # The made-up ones, which are never offered because no share would be
+        # accepted for them, and the runner's real ones, which are.
         entries += [
             Entry(
-                f"cn={cn},{groups}",
+                f"cn={cn},{groups_dn}",
                 "unused",
                 attributes={"cn": [cn], "objectClass": ["posixGroup"]},
             )
-            for cn in self.GROUPS
+            for cn in (*self.GROUPS, *dict.fromkeys(groups))
         ]
         self.people_dn = people
-        self.groups_dn = groups
+        self.groups_dn = groups_dn
         self.ca = pki.ca
         self.server = FakeLdapServer(work_dir, cert=pki.cert, key=pki.key, entries=entries)
 
@@ -548,7 +552,15 @@ class Stack:
             tracing = "the share dialog will suggest nothing"
             print(f"  note: ldaptor is not installed, so {tracing}")
             return
-        self.search = FakeSearchDirectory(self.root / "search", pki=pki, me=self.me.pw_name)
+        self.search = FakeSearchDirectory(
+            self.root / "search",
+            pki=pki,
+            me=self.me.pw_name,
+            # Real ones, so the dialog has something it will actually offer:
+            # the list only shows names a share would be accepted for, and the
+            # made-up colleagues in there are nobody the OS knows.
+            groups=tuple(g for g in real_groups() if g != self.required_group),
+        )
         self.search.start()
 
     def start_admind(self, pki) -> None:

@@ -310,6 +310,13 @@ fn main() -> Result<()> {
                 None => api::ApiState::new(directory),
             }
             .with_login_group(cfg.auth.required_group.clone());
+            // The suggestion list filters itself with the share routes' own
+            // rules, so a name it offers is a name they accept. Without
+            // sharing there is nothing to suggest for.
+            let recipients = recipients::RecipientsState {
+                shareable: shares.clone().map(|state| Arc::new(state) as Arc<dyn recipients::Shareable>),
+                ..recipients
+            };
             let features = server::Features {
                 credentials: Some(credentials),
                 registration,
@@ -351,6 +358,7 @@ fn open_recipients(cfg: &AdmindConfig) -> Result<recipients::RecipientsState> {
     );
     Ok(recipients::RecipientsState {
         directory: Some(Arc::new(directory_search::DirectorySearch::new(search)?)),
+        shareable: None,
     })
 }
 

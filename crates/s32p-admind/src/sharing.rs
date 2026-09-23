@@ -268,8 +268,8 @@ mod tests {
         assert_eq!(default_share_name(&group("chemistry"), "carol", "data"), "carol-data");
 
         // Characters a username may have and a bucket name may not.
-        let cased = default_share_name(&group("physics"), "Robert.Redl", "data");
-        assert_eq!(cased, "robert.redl-data");
+        let cased = default_share_name(&group("physics"), "Bob.Smith", "data");
+        assert_eq!(cased, "bob.smith-data");
         assert_eq!(default_share_name(&group("physics"), "a_b", "data"), "a-b-data");
 
         // Too long once prefixed, and an owner with no name at all: the

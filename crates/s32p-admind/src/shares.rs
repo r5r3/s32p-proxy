@@ -46,6 +46,7 @@
 
 use std::sync::Arc;
 
+use anyhow::Context;
 use axum::{
     Extension, Json, Router,
     body::Bytes,
@@ -432,7 +433,61 @@ async fn owned(
     Ok(state.buckets.get(bucket_id).await?.filter(|b| b.owner_uid == Some(uid)))
 }
 
-/// Whom `to` names, if a share may be made to them.
+/// Whom a recipient resolves to, or **why it resolves to nobody** — the reason
+/// worded as the audit log words it.
+///
+/// **The one place that decides.** The suggestion list filters itself with this
+/// same call (`crate::recipients`), so a name it offers is a name this route
+/// accepts. A list that disagreed with the route would be worse than no list at
+/// all: it would offer a name and then refuse it.
+async fn resolve(
+    state: &SharesState,
+    login: &LoginState,
+    to: &Recipient,
+    caller: u32,
+) -> anyhow::Result<Result<Target, &'static str>> {
+    match to {
+        Recipient::User(name) => match login.could_log_in(name).await.context("the person")? {
+            // Their own grant is how they read their bucket, not a share of it.
+            Some(person) if person.uid == caller => Ok(Err("the caller themselves")),
+            Some(person) => Ok(Ok(Target {
+                principal: Principal::Uid { uid: person.uid },
+                shown:     Recipient::User(person.username),
+                uid:       Some(person.uid),
+            })),
+            None => Ok(Err("not a person who could log in")),
+        },
+        Recipient::Group(name) => {
+            if validate_group_name(name).is_err() {
+                return Ok(Err("not a group name"));
+            }
+            // The lookup first, and the site's own list after it: deciding the
+            // list first answered in a fraction of the time, which read out
+            // `sharing.deny_groups` to anyone who could time two requests
+            // (5.8). It costs one NSS call for a group that is refused anyway.
+            let (groups, lookup) = (state.groups, name.clone());
+            let known = tokio::task::spawn_blocking(move || groups(&lookup))
+                .await
+                .context("the group")??;
+            if state.cfg.denies_group(name, Some(&login.required_group)) {
+                return Ok(Err("a group the site does not share with"));
+            }
+            if !known {
+                return Ok(Err("no such group"));
+            }
+            Ok(Ok(Target {
+                principal: Principal::GroupName { name: name.clone() },
+                shown:     to.clone(),
+                uid:       None,
+            }))
+        }
+        // Listed, and withdrawable, but never made.
+        Recipient::Uid(_) | Recipient::Key(_) => Ok(Err("not a kind a share is made to")),
+    }
+}
+
+/// [`resolve`], as the share routes need it: a refusal is a response, and a
+/// failed lookup is this service's problem rather than the caller's.
 #[expect(
     clippy::result_large_err,
     reason = "the refusal is the response itself, built once per refused request"
@@ -444,46 +499,32 @@ async fn recipient(
     caller: u32,
     event: &Event,
 ) -> Result<Target, Response> {
-    let refuse = |reason| Err(event.refuse(ErrorCode::InvalidRecipient, reason));
-    match to {
-        Recipient::User(name) => match login.could_log_in(name).await {
-            Ok(Some(person)) if person.uid == caller => refuse("the caller themselves"),
-            Ok(Some(person)) => Ok(Target {
-                principal: Principal::Uid { uid: person.uid },
-                shown:     Recipient::User(person.username),
-                uid:       Some(person.uid),
-            }),
-            Ok(None) => refuse("not a person who could log in"),
-            Err(e) => Err(failed(event, "looking up the recipient failed", &e)),
-        },
-        Recipient::Group(name) => {
-            if validate_group_name(name).is_err() {
-                return refuse("not a group name");
+    match resolve(state, login, to, caller).await {
+        Ok(Ok(target)) => Ok(target),
+        Ok(Err(reason)) => Err(event.refuse(ErrorCode::InvalidRecipient, reason)),
+        Err(e) => Err(failed(event, "looking up the recipient failed", &e)),
+    }
+}
+
+/// Whether a share would be accepted, for the suggestion list — the same
+/// question the routes above ask, asked without answering anybody.
+///
+/// A lookup that fails means **not offered**: a suggestion is a promise that
+/// picking it will work, and when in doubt there is no promise to make.
+#[async_trait::async_trait]
+impl crate::recipients::Shareable for SharesState {
+    async fn accepts(&self, to: &Recipient, caller: u32) -> bool {
+        let Some(login) = &self.login else {
+            return false;
+        };
+        match resolve(self, login, to, caller).await {
+            Ok(Ok(_)) => true,
+            Ok(Err(_)) => false,
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "could not check a suggested recipient");
+                false
             }
-            // The lookup first, and the site's own list after it: deciding the
-            // list first answered in a fraction of the time, which read out
-            // `sharing.deny_groups` to anyone who could time two requests
-            // (5.8). It costs one NSS call for a group that is refused anyway.
-            let (groups, lookup) = (state.groups, name.clone());
-            let known = match tokio::task::spawn_blocking(move || groups(&lookup)).await {
-                Ok(Ok(known)) => known,
-                Ok(Err(e)) => return Err(failed(event, "looking up the group failed", &e)),
-                Err(e) => return Err(failed(event, "looking up the group failed", &e.into())),
-            };
-            if state.cfg.denies_group(name, Some(&login.required_group)) {
-                return refuse("a group the site does not share with");
-            }
-            if !known {
-                return refuse("no such group");
-            }
-            Ok(Target {
-                principal: Principal::GroupName { name: name.clone() },
-                shown:     to.clone(),
-                uid:       None,
-            })
         }
-        // Listed, and withdrawable, but never made.
-        Recipient::Uid(_) | Recipient::Key(_) => refuse("not a kind a share is made to"),
     }
 }
 

@@ -51,6 +51,19 @@ use crate::{auth, directory_search::Found};
 #[derive(Clone, Default)]
 pub struct RecipientsState {
     pub directory: Option<Arc<dyn Suggests>>,
+    /// What a share would actually be accepted for. `None` where sharing is not
+    /// configured, and then nothing is suggested — a list nobody could act on.
+    pub shareable: Option<Arc<dyn Shareable>>,
+}
+
+/// Whether a share to a name would be accepted.
+///
+/// A trait so this route stays testable without a directory, and so the
+/// implementation can stay where the decision already lives — `crate::shares`
+/// answers it with the very call its own route uses.
+#[async_trait::async_trait]
+pub trait Shareable: Send + Sync {
+    async fn accepts(&self, to: &Recipient, caller: u32) -> bool;
 }
 
 /// Where suggestions come from.
@@ -100,11 +113,52 @@ async fn suggest(
         Some(directory) => directory.suggest(typed).await,
         None => (Vec::new(), Vec::new()),
     };
-    let suggestions = named(users, Recipient::User)
-        .chain(named(groups, Recipient::Group))
-        .collect::<Vec<_>>();
-    tracing::debug!(uid = who.uid, found = suggestions.len(), "suggested recipients");
+    let candidates: Vec<Suggestion> =
+        named(users, Recipient::User).chain(named(groups, Recipient::Group)).collect();
+    let found = candidates.len();
+    let suggestions = match &state.shareable {
+        Some(rules) => shareable(rules, candidates, who.uid).await,
+        None => Vec::new(),
+    };
+    tracing::debug!(uid = who.uid, found, offered = suggestions.len(), "suggested recipients");
     Json(SuggestResponse { suggestions }).into_response()
+}
+
+/// The candidates a share would really be accepted for, in the order they were
+/// found.
+///
+/// **A suggestion is a promise that picking it will work.** The directory and
+/// the operating system are different sources and they disagree: an entry may
+/// be in the searched subtree and have no account here, be barred from logging
+/// in, be a group the site does not share with — or be the person asking,
+/// whose own bucket this is. Offering such a name means offering a share that
+/// is refused the moment it is submitted, which is exactly what somebody who
+/// picked it did not do wrong.
+///
+/// The checks run together rather than one after another: each is an NSS
+/// lookup off the async workers, there are at most `2 × MAX_SUGGESTIONS` of
+/// them, and done in turn a cold `sssd` cache would make a search feel broken.
+async fn shareable(
+    rules: &Arc<dyn Shareable>,
+    candidates: Vec<Suggestion>,
+    caller: u32,
+) -> Vec<Suggestion> {
+    let mut checks = tokio::task::JoinSet::new();
+    for (index, suggestion) in candidates.iter().enumerate() {
+        let (rules, to) = (Arc::clone(rules), suggestion.to.clone());
+        checks.spawn(async move { (index, rules.accepts(&to, caller).await) });
+    }
+    // Position by position, so the answer keeps the order the directory gave
+    // however the checks finish. A check that did not finish at all leaves its
+    // entry `false`, which is the same answer a refusal gives: no promise.
+    let mut keep = vec![false; candidates.len()];
+    while let Some(done) = checks.join_next().await {
+        match done {
+            Ok((index, accepted)) => keep[index] = accepted,
+            Err(e) => tracing::warn!(error = %e, "a recipient check did not finish"),
+        }
+    }
+    candidates.into_iter().zip(keep).filter_map(|(s, ok)| ok.then_some(s)).collect()
 }
 
 /// Found entries as suggestions, dropping any whose name a share could not be
@@ -152,8 +206,58 @@ mod tests {
         Ok(Query(SuggestQuery { q: q.to_string() }))
     }
 
+    /// Shares are accepted for everyone, so a test of this route is about this
+    /// route. `crate::shares` has the tests of what is really accepted.
+    struct Everyone;
+
+    #[async_trait::async_trait]
+    impl Shareable for Everyone {
+        async fn accepts(&self, _to: &Recipient, _caller: u32) -> bool {
+            true
+        }
+    }
+
+    /// Nobody may be shared with — a directory whose names are all somebody
+    /// else's problem, which is the dev stack's situation exactly.
+    struct NoOne;
+
+    #[async_trait::async_trait]
+    impl Shareable for NoOne {
+        async fn accepts(&self, _to: &Recipient, _caller: u32) -> bool {
+            false
+        }
+    }
+
+    fn with(rules: Arc<dyn Shareable>) -> State<RecipientsState> {
+        State(RecipientsState { directory: Some(Arc::new(Anything)), shareable: Some(rules) })
+    }
+
     fn configured() -> State<RecipientsState> {
-        State(RecipientsState { directory: Some(Arc::new(Anything)) })
+        with(Arc::new(Everyone))
+    }
+
+    async fn offered(state: State<RecipientsState>) -> Vec<String> {
+        let response = suggest(state, caller(true), asking("mmu")).await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("a body");
+        let answer: SuggestResponse = serde_json::from_slice(&body).expect("json");
+        answer.suggestions.into_iter().map(|s| s.to.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_name_no_share_would_be_accepted_for_is_not_offered() {
+        // The directory and the OS are different sources and they disagree: an
+        // entry can be in the searched subtree and have no account here. A
+        // suggestion is a promise that picking it will work, so a name that
+        // would be refused is not one.
+        assert_eq!(offered(configured()).await, ["user:mmueller", "group:physics"]);
+        assert_eq!(offered(with(Arc::new(NoOne))).await, [] as [String; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_site_that_cannot_share_at_all_offers_nothing() {
+        // Sharing unconfigured: a list nobody could act on.
+        let state = State(RecipientsState { directory: Some(Arc::new(Anything)), shareable: None });
+        assert_eq!(offered(state).await, [] as [String; 0]);
     }
 
     #[tokio::test]

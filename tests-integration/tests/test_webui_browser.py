@@ -80,6 +80,17 @@ def stocked(tmp_path_factory):
         yield stack
 
 
+def offerable(stack: Stack) -> str:
+    """A name the dev stack's share dialog will really offer.
+
+    Only a real group of the runner's: the list shows what a share would be
+    accepted for, and everybody in the stack's fake directory is invented.
+    """
+    if stack.browse_group is None:
+        pytest.skip("the runner is in no group besides the login group")
+    return stack.browse_group
+
+
 def at(stack: Stack, path: str = "/") -> str:
     assert stack.webui_proc is not None
     return stack.webui_proc.base_url + path
@@ -203,6 +214,7 @@ def test_the_recipient_list_opens_whenever_there_is_something_to_offer(
     invisible. This list opens whenever it has something, which is the whole
     reason it is ours.
     """
+    group = offerable(stocked)
     sign_in(page, stocked)
     page.get_by_role("link", name="data", exact=True).first.click()
     page.get_by_role("button", name="Share with somebody").click()
@@ -210,21 +222,27 @@ def test_the_recipient_list_opens_whenever_there_is_something_to_offer(
     field = page.locator("#share-to")
     listbox = page.locator("#share-to-listbox")
     field.click()
-    field.type("user:ada", delay=120)
+    # The shape that broke the datalist: a kind prefix, typed a character at a
+    # time. `gro`, `grou` and `group` are searches that match nobody, and
+    # `group:`, `group:x`, `group:xx` are below the minimum once the prefix is
+    # stripped — so the list is empty most of the way and full at the end.
+    field.type(f"group:{group[:3]}", delay=120)
 
     expect(listbox).to_be_visible()
     expect(field).to_have_attribute("aria-expanded", "true")
-    expect(listbox.get_by_role("option")).to_have_count(1)
-    expect(listbox).to_contain_text("Ada Lovelace")
+    expect(listbox.get_by_role("option", name=f"group:{group}")).to_be_visible()
 
     # The highlight is announced, and the text does not move under the caret
     # while it travels.
+    first = listbox.get_by_role("option").first.locator(".name").inner_text()
     field.press("ArrowDown")
     expect(field).to_have_attribute("aria-activedescendant", "share-to-option-0")
-    expect(field).to_have_value("user:ada")
+    expect(field).to_have_value(f"group:{group[:3]}", timeout=1000)
 
+    # Enter takes the highlighted one — whichever the directory sorted first,
+    # not whichever this test was thinking of.
     field.press("Enter")
-    expect(field).to_have_value("user:ada.lovelace")
+    expect(field).to_have_value(first)
     expect(listbox).to_have_count(0)
 
 
@@ -232,20 +250,21 @@ def test_the_recipient_list_opens_whenever_there_is_something_to_offer(
 def test_escape_closes_the_list_and_not_the_share_dialog(page: Page, stocked: Stack):
     """The field lives inside a `<dialog>`, whose own Escape would throw away
     everything somebody had filled in. Closing the list is what was meant."""
+    typed = offerable(stocked)[:3]
     sign_in(page, stocked)
     page.get_by_role("link", name="data", exact=True).first.click()
     page.get_by_role("button", name="Share with somebody").click()
 
     field = page.locator("#share-to")
     field.click()
-    field.type("dev", delay=60)
+    field.type(typed, delay=60)
     expect(page.locator("#share-to-listbox")).to_be_visible()
 
     field.press("Escape")
     expect(page.locator("#share-to-listbox")).to_have_count(0)
     expect(page.get_by_role("dialog")).to_be_visible()
     # And nothing somebody typed was thrown away with it.
-    expect(field).to_have_value("dev")
+    expect(field).to_have_value(typed)
 
 
 @pytest.mark.requires_openbao
