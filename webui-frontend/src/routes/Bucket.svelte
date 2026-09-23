@@ -8,10 +8,11 @@
 <script lang="ts">
   import Card from "../lib/Card.svelte";
   import PasswordPrompt from "../lib/PasswordPrompt.svelte";
+  import RecipientField from "../lib/RecipientField.svelte";
   import { day } from "../lib/format";
   import { t } from "../lib/i18n.svelte";
   import { reaching } from "../lib/reach";
-  import { fromWire, typed, wire } from "../lib/recipient";
+  import { fromWire, typed } from "../lib/recipient";
   import { intercept, routeParams } from "../lib/router.svelte";
   import { session } from "../lib/session.svelte";
   import {
@@ -329,25 +330,16 @@
     }}
   >
     <label for="share-to">{t("share.to")}</label>
-    <!-- A native datalist: the dropdown, the keyboard and the screen-reader
-         behaviour are the browser's to get right, not ours — and the field
-         stays a plain text field, so a name the directory never suggested can
-         still be typed. The value carries the kind, because that is what makes
-         `physics` the group and not the person of that name. -->
-    <input
+    <!-- Still a text field: a name the directory never suggested can be typed
+         and shared with, because the search has its own `base_dn` and the OS
+         is what decides who exists (§4.2). The list is help, not a gate. -->
+    <RecipientField
       id="share-to"
-      list="share-recipients"
       bind:value={to}
-      autocapitalize="none"
-      spellcheck="false"
-      onblur={() => (left = true)}
-      oninput={() => (left = false)}
+      suggestions={offered}
+      onedit={() => (left = false)}
+      onleft={() => (left = true)}
     />
-    <datalist id="share-recipients">
-      {#each offered as suggestion (wire(suggestion.to))}
-        <option value={wire(suggestion.to)} label={suggestion.display}></option>
-      {/each}
-    </datalist>
     {#if noSuchRecipient !== null}
       <!-- Said here, before the password is asked for, rather than after the
            share is submitted. `status` and not `alert`: this appears while

@@ -250,7 +250,7 @@
     "add": "Share with somebody",
     "dialogHeading": "Share {bucket}",
     "to": "Person or group",
-    "toHint": "A name is a person. For a group, write group: and its name.",
+    "toHint": "Start typing and pick from the list. A name typed in full is a person; for a group, write group: and its name.",
     "notARecipient": "Write a person's name, or group: and a group's name.",
     "access": "They may",
     "readOnly": "Read",

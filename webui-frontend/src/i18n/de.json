@@ -250,7 +250,7 @@
     "add": "Mit jemandem teilen",
     "dialogHeading": "{bucket} teilen",
     "to": "Person oder Gruppe",
-    "toHint": "Ein Name ist eine Person. Für eine Gruppe schreiben Sie group: und ihren Namen.",
+    "toHint": "Tippen Sie los und wählen Sie aus der Liste. Ein ausgeschriebener Name ist eine Person; für eine Gruppe schreiben Sie group: und ihren Namen.",
     "notARecipient": "Schreiben Sie den Namen einer Person, oder group: und den Namen einer Gruppe.",
     "access": "Sie dürfen",
     "readOnly": "Lesen",

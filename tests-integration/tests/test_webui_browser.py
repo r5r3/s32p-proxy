@@ -191,6 +191,64 @@ def test_a_browse_root_says_why_it_is_yours(page: Page, stocked: Stack):
 
 
 @pytest.mark.requires_openbao
+def test_the_recipient_list_opens_whenever_there_is_something_to_offer(
+    page: Page, stocked: Stack
+):
+    """The bug that cost the `<datalist>` its job.
+
+    Typing `user:ada` empties the list five times on the way — `use` and `user`
+    match nobody, and `user:`, `user:a`, `user:ad` are below the minimum once
+    the prefix is stripped. A datalist popup that has closed cannot be reopened
+    from script, so the suggestion that finally arrived was in the document and
+    invisible. This list opens whenever it has something, which is the whole
+    reason it is ours.
+    """
+    sign_in(page, stocked)
+    page.get_by_role("link", name="data", exact=True).first.click()
+    page.get_by_role("button", name="Share with somebody").click()
+
+    field = page.locator("#share-to")
+    listbox = page.locator("#share-to-listbox")
+    field.click()
+    field.type("user:ada", delay=120)
+
+    expect(listbox).to_be_visible()
+    expect(field).to_have_attribute("aria-expanded", "true")
+    expect(listbox.get_by_role("option")).to_have_count(1)
+    expect(listbox).to_contain_text("Ada Lovelace")
+
+    # The highlight is announced, and the text does not move under the caret
+    # while it travels.
+    field.press("ArrowDown")
+    expect(field).to_have_attribute("aria-activedescendant", "share-to-option-0")
+    expect(field).to_have_value("user:ada")
+
+    field.press("Enter")
+    expect(field).to_have_value("user:ada.lovelace")
+    expect(listbox).to_have_count(0)
+
+
+@pytest.mark.requires_openbao
+def test_escape_closes_the_list_and_not_the_share_dialog(page: Page, stocked: Stack):
+    """The field lives inside a `<dialog>`, whose own Escape would throw away
+    everything somebody had filled in. Closing the list is what was meant."""
+    sign_in(page, stocked)
+    page.get_by_role("link", name="data", exact=True).first.click()
+    page.get_by_role("button", name="Share with somebody").click()
+
+    field = page.locator("#share-to")
+    field.click()
+    field.type("dev", delay=60)
+    expect(page.locator("#share-to-listbox")).to_be_visible()
+
+    field.press("Escape")
+    expect(page.locator("#share-to-listbox")).to_have_count(0)
+    expect(page.get_by_role("dialog")).to_be_visible()
+    # And nothing somebody typed was thrown away with it.
+    expect(field).to_have_value("dev")
+
+
+@pytest.mark.requires_openbao
 def test_the_share_dialog_says_a_name_is_nobody_before_the_password(page: Page, stocked: Stack):
     """The check runs as the field is typed into; its refusal waits for the
     field to be left.
@@ -232,7 +290,7 @@ def test_the_share_dialog_says_a_name_is_nobody_before_the_password(page: Page, 
         page.fill("#share-to", f"group:{stocked.browse_group}")
         page.locator("#share-as").click()
         expect(nobody).to_have_count(0)
-        expect(page.get_by_text("A name is a person.")).to_be_visible()
+        expect(page.get_by_text("Start typing and pick from the list.")).to_be_visible()
 
 
 @pytest.mark.requires_openbao
