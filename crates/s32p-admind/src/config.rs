@@ -1482,4 +1482,63 @@ openbao:
         let msg = format!("{err:#}");
         assert!(msg.contains("secret_id_file"), "the error should name the setting: {msg}");
     }
+
+    /// The YAML in the README's own section, parsed.
+    ///
+    /// Documentation that cannot rot silently: this service's configuration
+    /// lived only in these doc comments until 2026-09-24, and an example an
+    /// operator copies has to be one that loads. A block that stops parsing
+    /// fails here rather than at somebody's deployment.
+    fn readme_yaml_blocks() -> Vec<String> {
+        let readme = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../README.md")
+            .canonicalize()
+            .expect("the README is beside the workspace");
+        let text = std::fs::read_to_string(readme).expect("read the README");
+        let section = text
+            .split_once("## Admin service configuration")
+            .expect("the README documents this service")
+            .1;
+        // Only this section's blocks: the next top-level heading ends it.
+        let section = section.split("\n## ").next().expect("a section");
+
+        let mut blocks = Vec::new();
+        let mut rest = section;
+        while let Some((_, after)) = rest.split_once("```yaml\n") {
+            let (block, remainder) = after.split_once("```").expect("a closed fence");
+            blocks.push(block.to_string());
+            rest = remainder;
+        }
+        blocks
+    }
+
+    #[test]
+    fn every_example_in_the_readme_is_a_configuration_this_service_accepts() {
+        let blocks = readme_yaml_blocks();
+        assert_eq!(blocks.len(), 2, "a minimal example and a full one");
+        for (index, block) in blocks.iter().enumerate() {
+            AdmindConfig::from_yaml_str(block)
+                .unwrap_or_else(|e| panic!("README block {index} does not load: {e:#}"));
+        }
+    }
+
+    /// And the full one exercises the optional blocks, or it is only the
+    /// minimal one with more words.
+    #[test]
+    fn the_readmes_full_example_configures_what_it_claims_to() {
+        let blocks = readme_yaml_blocks();
+        let full = AdmindConfig::from_yaml_str(&blocks[1]).expect("the full example loads");
+
+        assert!(full.ldap.is_some(), "the login bind");
+        assert!(full.directory_search.is_some(), "the recipient search");
+        assert!(full.proxy_channel.is_some(), "the proxy's channel");
+        assert!(full.auth.required_group.is_some(), "without it, login is not served");
+        assert!(full.login_enabled(), "the example must be one where people can log in");
+        assert!(!full.allowed_source_cidrs.is_empty());
+        assert!(!full.registration.deny_paths.is_empty());
+        assert!(!full.sharing.deny_groups.is_empty());
+
+        // The pair the portal has to match (web UI §12 Q12).
+        assert_eq!(full.auth.portal_tokens.max_per_uid, 10);
+    }
 }

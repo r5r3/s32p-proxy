@@ -391,13 +391,16 @@ Separately, `{{install_bin_dir}}` is a *config-load-time* placeholder resolved o
 
 ## Configuration
 
-Primary configuration: `etc/s32p-proxy.yaml`
+Primary configuration: `etc/s32p-proxy.yaml`. This section is the **proxy's**;
+the admin service has its own file and its own section,
+[Admin service configuration](#admin-service-configuration-s32p-admind), and the
+self-service portal a third (`etc/s32p-webui.yaml`).
 
 Key sections:
 
 - `server.listen` / `server.public_scheme` (both required)
 - `server.region` (required; used as the SigV4 region and exposed to workers via `{{region}}`)
-- `server.public_endpoint` (optional; how S3 clients actually reach this proxy, e.g. `https://s3.example.com`). Used for nothing but telling people: it is reported over the `s32p-admind` channel so the self-service portal can hand somebody a working `rclone` or `aws-cli` snippet. `server.listen` is **not** this — it is a bind address, and behind TLS termination, a load balancer or a DNS alias the public URL matches neither it nor `virtual_hosted_suffixes`. Left unset, the portal says it does not know and tells people to ask an operator.
+- `server.public_endpoint` (optional; how S3 clients actually reach this proxy, e.g. `https://s3.example.com`). Used for nothing but telling people: it is reported over the `s32p-admind` channel so the self-service portal can hand somebody a working `rclone` or `aws-cli` snippet. `server.listen` is **not** this — it is a bind address, and behind TLS termination, a load balancer or a DNS alias the public URL matches neither it nor `virtual_hosted_suffixes`. Left unset, the portal says it does not know the address and tells people to use the one they already use for S3; the proxy warns at startup, which is the operator's notice.
 - `server.log_level` (logging configuration, supports RUST_LOG format)
 - `server.virtual_hosted_suffixes` (virtual-hosted-style bucket detection)
 - `server.tls_cert_path` / `server.tls_key_path` (optional; enables HTTPS on the listen address)
@@ -561,6 +564,220 @@ The indices make `buckets_for_access_key()` efficient:
 - resolve group names for the unix user
 - read index for each group name
 - load bucket docs and evaluate ACLs (authoritative)
+
+## Admin service configuration (`s32p-admind`)
+
+`s32p-admind` is the TLS-only HTTP service behind `s32p` and the self-service
+portal: it registers buckets, makes shares, issues access keys, and performs the
+LDAP bind that logins are checked against. It holds the OpenBao **write** role
+that the proxy deliberately does not.
+
+Primary configuration: `/etc/s32p/admind.yaml`, or another path with
+`--config`. Unknown keys are refused at startup rather than ignored, so a typo
+is an error and not a setting that silently does nothing.
+
+### The smallest configuration that starts
+
+```yaml
+bind: "0.0.0.0:8081"
+tls:
+  cert: /etc/s32p/tls.crt
+  key: /etc/s32p/tls.key
+# Every name a client may address this service by. A request whose Host or SNI
+# is not one of these is refused before anything else looks at it.
+server_names: ["admin.s3.example.org"]
+openbao:
+  address: "https://openbao.example.org:8200"
+  role_id_file: /etc/s32p/role-id
+  secret_id_file: /etc/s32p/secret-id
+  kv_mount: secret
+  prefix: s32p
+```
+
+That serves the read routes and nothing else. **Everything a person can *do* is
+behind an optional block**, and the service says at startup which ones it is
+without — so the log after a restart is the fastest way to find out why a route
+is missing:
+
+| Left out | What stops working |
+| --- | --- |
+| `ldap` **or** `auth.required_group` | `POST /v1/auth/login`, and with it every route that needs a password: registering, unregistering, sharing, and creating or rotating a key. **Both are needed** — see below |
+| `proxy_channel` | Browsing, the ownership check that registration needs, and the propagation figure. A credential change reaches the proxy when its cache expires instead of at once |
+| `directory_search` | The portal's share dialog stops suggesting names. A typed name still resolves through the OS, so sharing still works |
+| `credentials.deprovision` | Nothing disables a departed user's keys; `s32p-ctl user verify` reports what a sweep would have acted on |
+
+**`ldap` on its own does not switch login on.** A login provider exists only
+when `auth.required_group` is set as well, and a service without one is not an
+error — it starts, serves the read routes, and logs `no login provider is
+configured: POST /v1/auth/login is not served`. Configuring LDAP and finding
+that login answers 404 is almost always this.
+
+### A full configuration
+
+```yaml
+bind: "0.0.0.0:8081"
+tls: { cert: /etc/s32p/tls.crt, key: /etc/s32p/tls.key }
+server_names: ["admin.s3.example.org"]
+
+# Defence in depth, not authentication — the SigV4 signature is that. Empty or
+# absent accepts from anywhere. List the portal and your login nodes.
+allowed_source_cidrs: ["10.0.0.0/24", "192.0.2.7/32"]
+
+openbao:
+  address: "https://openbao.example.org:8200"
+  approle_mount: approle            # default
+  role_id_file: /etc/s32p/role-id
+  secret_id_file: /etc/s32p/secret-id
+  kv_mount: secret
+  prefix: s32p
+
+# The bind that checks a password. Nothing else here authorises anything: what
+# a person may do is decided by the OS and the directory, never by LDAP.
+ldap:
+  url: "ldaps://ldap.example.org"
+  # url: "ldap://ldap.example.org" with starttls: true is equivalent
+  starttls: false
+  # `{username}` is substituted, escaped. Several for people under more than
+  # one branch; they are tried in order until one binds.
+  user_dn_templates:
+    - "uid={username},ou=people,dc=example,dc=org"
+  ca_file: /etc/ssl/certs/example-ca.pem   # absent: the system roots
+  # Read after the bind succeeds. A person whose entry does not match is
+  # refused, whatever their password was.
+  account_filter: "(objectClass=posixAccount)"
+  # The attribute holding the uid, read right after the bind and required to
+  # equal the uid of the passwd account the login is for — so the entry that
+  # accepted the password is that account's and not another person's entry of
+  # the same name under another template. `uidNumber` unless set; `null`
+  # switches the check off, which only a single template may.
+  verify_uid_attribute: uidNumber
+  timeout_secs: 5                   # 1–30
+
+# Suggesting who to share with. A separate connection from `ldap` above, and
+# deliberately a separate block: a site may authenticate one way and hold its
+# names another, or authenticate against a directory that refuses anonymous
+# search. Binds anonymously; `admind` holds no directory credential.
+directory_search:
+  url: "ldaps://ldap.example.org"
+  starttls: false
+  ca_file: /etc/ssl/certs/example-ca.pem
+  timeout_secs: 5
+  users:
+    base_dn: "ou=people,dc=example,dc=org"
+    # `{q}` is substituted with what was typed, escaped. Wildcards on both
+    # sides: people search for the part of a name they remember.
+    filter: "(|(uid=*{q}*)(cn=*{q}*))"
+    name_attribute: uid
+    display_attribute: cn           # optional, shown beside the name
+  groups:
+    base_dn: "ou=groups,dc=example,dc=org"
+    filter: "(cn=*{q}*)"
+    name_attribute: cn
+
+auth:
+  # Required whenever a login provider is configured. The group without which
+  # nobody may use the service at all: a successful login by somebody outside
+  # it is answered `not_entitled`, not "wrong password". It is also the group a
+  # browse root open to everybody is granted to, and it may never be shared
+  # with.
+  required_group: s3-users
+  # Accounts that never log in however correct the password — operator and
+  # shared accounts. Compared case-insensitively. `root` is refused whether or
+  # not it is listed.
+  never_login: ["storage-admin"]
+  # A file of users for a deployment with no directory, e.g. a test stack.
+  # Mode 0600. The key exists only in a build with the `static-auth` feature,
+  # which release builds do not have — any other build refuses the config.
+  # static_users: /etc/s32p/users.yaml
+  portal_tokens:
+    idle_secs: 3600                 # unused this long, a token expires
+    absolute_max_secs: 43200        # 12 h; at most 30 days
+    # Tokens one uid holds at once. Past it their oldest is retired rather
+    # than the login refused, so a script looping cannot lock its owner out.
+    # Keep the portal's `session.max_per_user` equal to this.
+    max_per_uid: 10
+    max_active: 10000               # across everybody; at it, login is refused
+  rate_limit:
+    per_username:                   # a delay that doubles, never a lockout
+      base_delay_ms: 500
+      max_delay_s: 30               # at most 60
+    per_source:
+      per_minute: 60                # logins; at most 6000
+    per_uid:
+      per_minute: 120               # authenticated requests; at most 6000
+      concurrent: 4                 # at most 64
+
+credentials:
+  max_keys_per_user: 5              # at most 100
+  # Off by default. Disables the keys of an account that has stopped
+  # resolving, after two passes agree.
+  # deprovision:
+  #   sweep_interval_secs: 3600
+  #   # How long a disabled document is kept before it is deleted. `null`
+  #   # keeps it for ever — disable only, for a site where an operator makes
+  #   # every deletion. A key held for a recycled uid is never auto-deleted
+  #   # whatever this says: the document is the evidence of what happened.
+  #   grace_days: 30
+  #   # Over this, a pass disables and deletes nothing and logs at error: the
+  #   # cue that this is a directory-service problem rather than a hundred
+  #   # people leaving at once.
+  #   max_disabled_per_pass: 10
+
+registration:
+  require_owner: true               # only a directory's owner may register it
+  deny_paths: ["/etc", "/var", "/home"]   # absolute; subtrees are excluded too
+  max_buckets_per_user: 50          # at most 1000
+
+sharing:
+  max_shares_per_bucket: 100        # at most 10000
+  # Groups nobody may share with: site-wide groups that would hand a bucket to
+  # everybody. `auth.required_group` is refused whether or not it is listed,
+  # and so is any name outside the ACL principal charset — `domain users`, with
+  # its space, can never be an ACL principal and so cannot be listed here and
+  # does not need to be.
+  deny_groups: ["staff", "all-students"]
+  # How long a change the proxy is not told about takes to reach it. Used only
+  # where `proxy_channel` is absent or the proxy has not answered — with a
+  # channel, the proxy reports its own figure and that is what people are told.
+  group_propagation_secs: 120       # at most 86400
+
+# The proxy's Unix socket. Mode 0660 with this service's group; whoever can
+# connect may ask as any uid, which grants nothing a directory writer could not
+# already take.
+proxy_channel:
+  socket: /run/s32p/admind.sock
+  usage_poll_interval_secs: 300
+```
+
+### Things that will stop it starting
+
+These are checked before anything binds to a port, so they are startup errors
+rather than a route that fails later:
+
+- **`openbao.role_id_file` and `secret_id_file` must be owner-only.** Mode
+  `0600` or stricter, owned by the uid `s32p-admind` runs as. The same rule
+  applies to `tls.key` and to `auth.static_users`.
+- **`ldap.verify_uid_attribute` is required with more than one
+  `user_dn_templates` entry.** With several branches, the entry that accepted a
+  password has to be shown to belong to the passwd account the login is for.
+- **An LDAP URL is `scheme://host[:port]` and nothing more** — no DN, no path.
+  `ldaps://` with `starttls: true` is refused, as is `ldap://` without it.
+- **A search `filter` must be parenthesised and contain `{q}`**; `base_dn` and
+  `name_attribute` must be present. `ca_file` paths must be absolute.
+- **`auth.portal_tokens.max_per_uid` may not exceed `max_active`**, and no
+  limit may be zero.
+- **`registration.deny_paths` must be absolute.**
+
+### What is *not* configured here
+
+- **LDAP decides nothing but "is this password right".** Group membership,
+  ownership and every permission come from the OS and the directory
+  (`getpwnam`, `getgrouplist`) — see [Architecture](#architecture).
+- **The endpoint, region and propagation delay** a client is told about are the
+  **proxy's** (`server.public_endpoint`, `server.region`); `admind` reports what
+  the proxy tells it over `proxy_channel`.
+- **Browse roots, users and buckets** are directory contents, managed with
+  `s32p-ctl` — see [Administration CLI](#administration-cli-s32p-ctl).
 
 ---
 
