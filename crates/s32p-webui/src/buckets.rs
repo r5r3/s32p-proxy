@@ -48,7 +48,7 @@ async fn list(State(state): State<WebState>, headers: HeaderMap) -> Response {
     };
     match state.client.buckets(&session.token).await {
         Ok(buckets) => Json(buckets).into_response(),
-        Err(e) => api::failed(e),
+        Err(e) => api::relayed(&state, &session, e),
     }
 }
 
@@ -71,7 +71,7 @@ async fn browse(
     };
     match state.client.browse(&session.token, &query).await {
         Ok(answer) => Json(answer).into_response(),
-        Err(e) => api::failed(e),
+        Err(e) => api::relayed(&state, &session, e),
     }
 }
 
@@ -110,7 +110,7 @@ async fn register(
             );
             (StatusCode::CREATED, Json(made)).into_response()
         }
-        Err(e) => api::failed(e),
+        Err(e) => api::relayed(&state, &session, e),
     }
 }
 
@@ -152,7 +152,7 @@ async fn unregister(
             );
             Json(gone).into_response()
         }
-        Err(e) => api::failed(e),
+        Err(e) => api::relayed(&state, &session, e),
     }
 }
 
@@ -178,7 +178,11 @@ mod tests {
     /// `internal` — a 500 is therefore the evidence that a request *was*
     /// relayed.
     fn signed_in() -> (axum::Router, String, String) {
-        let sessions = Arc::new(Sessions::new(Duration::from_secs(600), Duration::from_secs(3600)));
+        let sessions = Arc::new(Sessions::new(
+            Duration::from_secs(600),
+            Duration::from_secs(3600),
+            crate::session::Limits::default(),
+        ));
         let issued = sessions
             .begin(None, "robert".into(), Credentials::new("ASIAPORTAL", "token-secret"))
             .expect("room for a session");

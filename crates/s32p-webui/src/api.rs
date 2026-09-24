@@ -143,6 +143,9 @@ pub fn session_for(
 /// A full store at `admind` is **not** logged again here: it writes that with
 /// its own live count, which says more than a relay could, and one condition
 /// deserves one line.
+///
+/// [`relayed`] is what a route with a session calls; this is for the two that
+/// have none.
 pub fn failed(e: ClientError) -> Response {
     match e {
         ClientError::Api(e) => {
@@ -159,6 +162,32 @@ pub fn failed(e: ClientError) -> Response {
             refuse(ErrorCode::Internal)
         }
     }
+}
+
+/// [`failed`], and **the session ends if `admind` no longer knows its token**.
+///
+/// `admind` retires a uid's oldest portal token when they pass
+/// `auth.portal_tokens.max_per_uid`, and it does not tell anybody. Without
+/// this the session here outlives the token it holds until its own idle
+/// timeout — a slot spent on an entry that can do nothing, and a person
+/// looking at a page that fails every request while appearing signed in
+/// (§12 Q12). Ending it means the shell asks `/api/session`, gets a 401, and
+/// shows the login form, which is the truth.
+///
+/// Only `invalid_credentials` does this. Every other refusal is about the
+/// request, not about the token: `not_found`, a taken name or a bad password
+/// leave the session exactly as it was.
+pub fn relayed(state: &WebState, session: &Session, e: ClientError) -> Response {
+    if let ClientError::Api(api) = &e
+        && api.error == ErrorCode::InvalidCredentials
+        && state.sessions.end(&session.id).is_some()
+    {
+        tracing::debug!(
+            user = %session.username,
+            "admind no longer knows this session's portal token; ended the session"
+        );
+    }
+    failed(e)
 }
 
 /// The one request body in this product that carries a password.
@@ -301,12 +330,31 @@ async fn login(
             // this line is the only way an operator learns of it.
             tracing::error!(
                 live = state.sessions.live(),
-                "the session store is full: nobody can sign in until a session times out \
-                 (session::MAX_SESSIONS)"
+                "the session store is full: nobody can sign in until a session times out. \
+                 Raise session.max_sessions"
             );
             return refuse(ErrorCode::TooManySessions);
         }
     };
+
+    // A session of theirs this login retired (§12 Q12). Its token is revoked
+    // here rather than left to time out, so `admind`'s store and this one hold
+    // the same set — an entry here whose token is already gone there is a slot
+    // spent on nothing. Best effort, as logout's is: the local session is gone
+    // either way, and the token expires on its own if this does not land.
+    for retired in issued.retired {
+        match state.client.logout(&retired.token).await {
+            Ok(()) => tracing::debug!(
+                user = %retired.username,
+                "retired this person's oldest session: they are at session.max_per_user"
+            ),
+            Err(e) => tracing::warn!(
+                user = %retired.username,
+                error = %format_args!("{e:#}"),
+                "could not revoke a retired session's portal token; it will expire on its own"
+            ),
+        }
+    }
 
     tracing::info!(user = %token.username, "signed in");
     let mut response = (StatusCode::OK, Json(Who { username: &token.username })).into_response();
@@ -551,6 +599,30 @@ mod tests {
         assert!(!csrf_matches_cookie(&empty), "two empty strings are not a match");
     }
 
+    /// A service holding exactly one signed-in session, and that session.
+    fn one_session() -> (WebState, Session) {
+        let sessions = Arc::new(Sessions::new(
+            Duration::from_secs(600),
+            Duration::from_secs(3600),
+            crate::session::Limits::default(),
+        ));
+        let issued = sessions
+            .begin(None, "robert".into(), Credentials::new("ASIAPORTAL", "token-secret"))
+            .expect("room for a session");
+        let state = WebState {
+            client:          Arc::new(
+                Client::new("https://127.0.0.1:1", s32p_api::Trust::SystemRoots).expect("a client"),
+            ),
+            service:         None,
+            sessions:        Arc::clone(&sessions),
+            edge:            Arc::new(Edge::new(&crate::config::EdgeRateLimit::default())),
+            trusted_proxies: Arc::new(vec![]),
+            theme:           Arc::new(Theme::load(None).expect("the built-in theme")),
+        };
+        let session = sessions.touch(&issued.id).expect("live");
+        (state, session)
+    }
+
     #[test]
     fn a_forwarded_for_is_believed_from_a_trusted_proxy_and_from_nobody_else() {
         let state = |trusted: &str| WebState {
@@ -562,6 +634,7 @@ mod tests {
             sessions:        Arc::new(Sessions::new(
                 Duration::from_secs(60),
                 Duration::from_secs(600),
+                crate::session::Limits::default(),
             )),
             edge:            Arc::new(Edge::new(&crate::config::EdgeRateLimit::default())),
             trusted_proxies: Arc::new(vec![trusted.parse::<IpNet>().expect("a network")]),
@@ -639,6 +712,40 @@ mod tests {
             assert!(cookie.contains("; Secure"), "{cookie}");
             assert!(cookie.contains("; Path=/;"), "{cookie}");
             assert!(!cookie.contains("Domain="), "{cookie}");
+        }
+    }
+
+    /// §12 Q12's other half: `admind` retires a uid's oldest portal token
+    /// without telling anybody, and the session here must not outlive it.
+    #[tokio::test]
+    async fn a_session_whose_token_admind_has_dropped_is_ended_here() {
+        let (state, session) = one_session();
+
+        let answer = relayed(
+            &state,
+            &session,
+            ClientError::Api(ApiError::new(ErrorCode::InvalidCredentials)),
+        );
+
+        assert_eq!(answer.status(), ErrorCode::InvalidCredentials.http_status());
+        assert!(
+            state.sessions.touch(&session.id).is_none(),
+            "the session outlived the token it holds"
+        );
+        assert_eq!(state.sessions.live(), 0);
+    }
+
+    /// And nothing else ends it: a refusal about the *request* leaves the
+    /// person signed in, which is the whole reason this is one code and not
+    /// every failure.
+    #[tokio::test]
+    async fn a_refusal_about_the_request_leaves_the_session_alone() {
+        for code in [ErrorCode::NotFound, ErrorCode::InvalidPassword, ErrorCode::BucketNameTaken] {
+            let (state, session) = one_session();
+
+            relayed(&state, &session, ClientError::Api(ApiError::new(code)));
+
+            assert!(state.sessions.touch(&session.id).is_some(), "{code:?} ended the session");
         }
     }
 }

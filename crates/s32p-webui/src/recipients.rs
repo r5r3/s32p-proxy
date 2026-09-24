@@ -48,6 +48,6 @@ async fn suggest(
     }
     match state.client.suggest(&session.token, &query).await {
         Ok(found) => Json(found).into_response(),
-        Err(e) => api::failed(e),
+        Err(e) => api::relayed(&state, &session, e),
     }
 }

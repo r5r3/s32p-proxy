@@ -50,7 +50,7 @@ async fn list(
     }
     match state.client.shares(&session.token, &bucket_id).await {
         Ok(shares) => Json(shares).into_response(),
-        Err(e) => api::failed(e),
+        Err(e) => api::relayed(&state, &session, e),
     }
 }
 
@@ -77,7 +77,7 @@ async fn check(
     };
     match state.client.check_share(&session.token, &bucket_id, &query).await {
         Ok(answer) => Json(answer).into_response(),
-        Err(e) => api::failed(e),
+        Err(e) => api::relayed(&state, &session, e),
     }
 }
 
@@ -113,7 +113,7 @@ async fn share(
             );
             Json(made).into_response()
         }
-        Err(e) => api::failed(e),
+        Err(e) => api::relayed(&state, &session, e),
     }
 }
 
@@ -150,7 +150,7 @@ async fn revoke(
             );
             Json(gone).into_response()
         }
-        Err(e) => api::failed(e),
+        Err(e) => api::relayed(&state, &session, e),
     }
 }
 
@@ -180,7 +180,7 @@ async fn set_alias(
             tracing::info!(user = %session.username, bucket = %bucket_id, "named a bucket");
             (StatusCode::OK, Json(named)).into_response()
         }
-        Err(e) => api::failed(e),
+        Err(e) => api::relayed(&state, &session, e),
     }
 }
 
@@ -200,6 +200,6 @@ async fn remove_alias(
     }
     match state.client.remove_alias(&session.token, &bucket_id).await {
         Ok(dropped) => Json(dropped).into_response(),
-        Err(e) => api::failed(e),
+        Err(e) => api::relayed(&state, &session, e),
     }
 }

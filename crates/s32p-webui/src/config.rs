@@ -65,6 +65,24 @@ pub struct Session {
     /// tab forgotten on a lecture-hall machine does not stay open for ever.
     #[serde(default = "default_absolute_hours")]
     pub absolute_max_hours: u64,
+    /// Sessions this process holds at once, across everybody. At it, **nobody**
+    /// can sign in until one times out, so it is a sizing figure: a site of
+    /// 5 000 people who each keep two sessions needs 10 000.
+    ///
+    /// It is not something a client can drive the service into — reaching it
+    /// takes that many concurrent successful logins, and `max_per_user` below
+    /// bounds any one person's share.
+    #[serde(default = "default_max_sessions")]
+    pub max_sessions:       usize,
+    /// Sessions one person holds at once. Beyond it their **oldest** is
+    /// retired and its portal token revoked, rather than the new login being
+    /// refused (§12 Q12).
+    ///
+    /// The default is `admind`'s `auth.portal_tokens.max_per_uid`, so the two
+    /// stores retire together instead of this one keeping entries whose tokens
+    /// `admind` has already dropped.
+    #[serde(default = "default_max_per_user")]
+    pub max_per_user:       usize,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -138,6 +156,8 @@ impl Default for Session {
         Self {
             idle_timeout_mins:  default_idle_mins(),
             absolute_max_hours: default_absolute_hours(),
+            max_sessions:       default_max_sessions(),
+            max_per_user:       default_max_per_user(),
         }
     }
 }
@@ -162,6 +182,12 @@ const fn default_idle_mins() -> u64 {
 }
 const fn default_absolute_hours() -> u64 {
     12
+}
+const fn default_max_sessions() -> usize {
+    10_000
+}
+const fn default_max_per_user() -> usize {
+    10
 }
 const fn default_base_delay_ms() -> u64 {
     250
@@ -194,6 +220,26 @@ impl Config {
     fn check(&self) -> Result<()> {
         if self.session.idle_timeout_mins == 0 || self.session.absolute_max_hours == 0 {
             bail!("session.idle_timeout_mins and session.absolute_max_hours must not be zero");
+        }
+        // A zero of either kind refuses every login, which is a service that
+        // starts and does nothing — worth saying at startup rather than to the
+        // first person who tries to sign in.
+        if self.session.max_sessions == 0 {
+            bail!("session.max_sessions must not be zero: nobody could sign in");
+        }
+        if self.session.max_per_user == 0 {
+            bail!("session.max_per_user must not be zero: nobody could sign in");
+        }
+        // Not an error a running service could show: a per-person limit above
+        // the global one is simply the global one, and an operator who wrote it
+        // meant something by it. `admind` refuses the same pair for the same
+        // reason (`auth.portal_tokens`).
+        if self.session.max_per_user > self.session.max_sessions {
+            bail!(
+                "session.max_per_user ({}) must not exceed session.max_sessions ({})",
+                self.session.max_per_user,
+                self.session.max_sessions
+            );
         }
         // Checked, not plain, arithmetic: a number of minutes near `u64::MAX`
         // parses as YAML perfectly well, and would otherwise panic in a debug
@@ -228,6 +274,13 @@ impl Config {
 
     pub fn absolute_max(&self) -> Duration {
         Duration::from_secs(self.session.absolute_max_hours.saturating_mul(3600))
+    }
+
+    pub fn session_limits(&self) -> crate::session::Limits {
+        crate::session::Limits {
+            max_sessions: self.session.max_sessions,
+            max_per_user: self.session.max_per_user,
+        }
     }
 }
 
@@ -369,6 +422,32 @@ admin_api:
         )
         .expect_err("an operator who kept the old section must be told, not ignored");
         assert!(format!("{why:#}").contains("s3"), "{why:#}");
+    }
+
+    /// §12 Q12: the pair has to be a pair, and neither half may be zero.
+    #[test]
+    fn the_session_limits_are_checked_before_anything_binds_to_a_port() {
+        let with =
+            |lines: &str| parse(&MINIMAL.replace("admin_api:", &format!("{lines}admin_api:")));
+
+        let defaults = with("").expect("a minimal configuration is enough");
+        assert_eq!(defaults.session.max_sessions, 10_000);
+        assert_eq!(
+            defaults.session.max_per_user, 10,
+            "admind's auth.portal_tokens.max_per_uid, so the two stores retire together"
+        );
+
+        for (lines, named) in [
+            ("session:\n  max_sessions: 0\n", "session.max_sessions"),
+            ("session:\n  max_per_user: 0\n", "session.max_per_user"),
+            ("session:\n  max_sessions: 5\n  max_per_user: 6\n", "session.max_per_user"),
+        ] {
+            let why = with(lines).expect_err("a service that could sign nobody in");
+            assert!(format!("{why:#}").contains(named), "{lines}: {why:#}");
+        }
+
+        let ok = with("session:\n  max_sessions: 40000\n  max_per_user: 4\n").expect("a big site");
+        assert_eq!((ok.session.max_sessions, ok.session.max_per_user), (40_000, 4));
     }
 
     #[test]

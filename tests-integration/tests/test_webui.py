@@ -887,3 +887,52 @@ def test_what_this_deployment_looks_like_needs_a_session(portal):
     out = anonymous.get(url(portal, "/api/s3"))
     assert out.status_code == 401, out.text
     assert out.json()["error"] == "invalid_credentials", out.text
+
+
+@pytest.fixture(scope="module")
+def crowded(tmp_path_factory):
+    """A portal that lets one person hold two sessions.
+
+    The shipped limit is ten, which is ten logins to prove one retirement; two
+    is the same rule with the number made small — as `throttled` does for the
+    edge ceiling.
+    """
+    with Stack(
+        root=tmp_path_factory.mktemp("crowded") / "stack",
+        level="login",
+        webui_config={"session": {"max_sessions": 50, "max_per_user": 2}},
+    ) as stack:
+        yield stack
+
+
+def test_one_person_signing_in_again_and_again_never_fills_the_store(crowded):
+    """§12 Q12, end to end. A client that discards its cookie used to
+    accumulate sessions without limit, and a full store then refused
+    **everybody**.
+
+    Each `browser()` is a fresh cookie jar, which is what a script looping — or
+    a client with storage turned off — looks like from here: no session cookie
+    is presented, so nothing of theirs is replaced. Twelve of those against a
+    store bounded at fifty: before this, twelve entries; now, two.
+    """
+    jars = []
+    for attempt in range(12):
+        # Every one of them succeeds. That is the property: this client can no
+        # longer drive the service into refusing logins — its own or anybody's.
+        jars.append(_signed_in(crowded))
+        assert jars[-1].get(url(crowded, "/api/session")).status_code == 200, attempt
+
+    # And exactly the newest two stand, because their oldest is what gives way
+    # and the login being made never is.
+    live = [
+        index
+        for index, jar in enumerate(jars)
+        if jar.get(url(crowded, "/api/session")).status_code == 200
+    ]
+    assert live == [10, 11], live
+
+    # The retired ones are told the plain thing, and the same thing an expired
+    # session is told: there is nothing here that says why.
+    gone = jars[0].get(url(crowded, "/api/session"))
+    assert gone.status_code == 401, gone.text
+    assert gone.json()["error"] == "invalid_credentials", gone.text

@@ -43,6 +43,6 @@ async fn facts(State(state): State<WebState>, headers: HeaderMap) -> Response {
     };
     match state.client.s3_facts(&session.token).await {
         Ok(facts) => Json(facts).into_response(),
-        Err(e) => api::failed(e),
+        Err(e) => api::relayed(&state, &session, e),
     }
 }

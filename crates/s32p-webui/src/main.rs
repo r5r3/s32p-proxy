@@ -107,7 +107,11 @@ fn main() -> Result<()> {
         );
     }
 
-    let sessions = Arc::new(session::Sessions::new(cfg.idle_timeout(), cfg.absolute_max()));
+    let sessions = Arc::new(session::Sessions::new(
+        cfg.idle_timeout(),
+        cfg.absolute_max(),
+        cfg.session_limits(),
+    ));
     let edge = Arc::new(ratelimit::Edge::new(&cfg.login.edge_rate_limit));
     let state = api::WebState {
         client: Arc::new(client),

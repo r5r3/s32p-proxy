@@ -60,7 +60,7 @@ async fn list(State(state): State<WebState>, headers: HeaderMap) -> Response {
     };
     match state.client.keys(&session.token).await {
         Ok(keys) => Json(keys).into_response(),
-        Err(e) => api::failed(e),
+        Err(e) => api::relayed(&state, &session, e),
     }
 }
 
@@ -87,7 +87,7 @@ async fn create(
             tracing::info!(user = %session.username, key = %key.access_key, "created a key");
             issued(StatusCode::CREATED, &key)
         }
-        Err(e) => api::failed(e),
+        Err(e) => api::relayed(&state, &session, e),
     }
 }
 
@@ -108,7 +108,7 @@ async fn rotate(
             tracing::info!(user = %session.username, key = %key.access_key, "rotated a key");
             issued(StatusCode::OK, &key)
         }
-        Err(e) => api::failed(e),
+        Err(e) => api::relayed(&state, &session, e),
     }
 }
 
@@ -128,7 +128,7 @@ async fn remove(
             tracing::info!(user = %session.username, key = %access_key, "deleted a key");
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(e) => api::failed(e),
+        Err(e) => api::relayed(&state, &session, e),
     }
 }
 
@@ -164,7 +164,7 @@ async fn scope(
             );
             Json(key).into_response()
         }
-        Err(e) => api::failed(e),
+        Err(e) => api::relayed(&state, &session, e),
     }
 }
 
@@ -232,7 +232,11 @@ mod tests {
     /// anyway would come back `internal` and fail the test that expects it not
     /// to have gone.
     fn signed_in() -> (Router, String, String) {
-        let sessions = Arc::new(Sessions::new(Duration::from_secs(600), Duration::from_secs(3600)));
+        let sessions = Arc::new(Sessions::new(
+            Duration::from_secs(600),
+            Duration::from_secs(3600),
+            crate::session::Limits::default(),
+        ));
         let issued = sessions
             .begin(None, "robert".into(), Credentials::new("ASIAPORTAL", "token-secret"))
             .expect("room for a session");
