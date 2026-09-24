@@ -9,6 +9,7 @@
   import Card from "../lib/Card.svelte";
   import PasswordPrompt from "../lib/PasswordPrompt.svelte";
   import RecipientField from "../lib/RecipientField.svelte";
+  import { unregisterBucket } from "../lib/buckets";
   import { day } from "../lib/format";
   import { t } from "../lib/i18n.svelte";
   import { reaching } from "../lib/reach";
@@ -73,6 +74,18 @@
   // Your own name for a bucket somebody shared with you.
   let alias = $state("");
   let naming = $state(false);
+
+  // Unregistering. `busy` and `problem` are shared with the share dialog above
+  // — only one of the two can be open, because each is opened by a button the
+  // other's dialog covers.
+  let removing = $state(false);
+  /** The outcome, held once the bucket is gone.
+   *
+   *  It is gone from the store as well by then, so without this the page would
+   *  fall through to *no such bucket* — a 404 shown to the person who has just
+   *  removed it, in place of the two things they are owed: that the files are
+   *  still there, and when S3 stops answering. */
+  let gone = $state<{ name: string; path?: string; endsWithinSecs: number } | null>(null);
 
   $effect(() => {
     if (session.user === null) return;
@@ -187,6 +200,30 @@
     await readShares(bucketId);
   }
 
+  async function unregister(password: string): Promise<void> {
+    busy = true;
+    problem = null;
+    // Read before the call: the reload below drops the bucket, and the
+    // sentence about its files is about a bucket that no longer exists.
+    const path = bucket?.data_path;
+    const answer = await unregisterBucket(bucketId, password);
+    busy = false;
+    if (!answer.ok) {
+      problem = answer.failure.message;
+      return;
+    }
+    removing = false;
+    gone = {
+      name: answer.value.name,
+      path,
+      endsWithinSecs: answer.value.ends_within_secs,
+    };
+    // The whole list again, not an exact removal as a deleted key gets: a
+    // bucket this one was shadowing (§7.3) becomes visible the moment the name
+    // is free, and nothing here can know which one that is.
+    await load();
+  }
+
   async function name(event: SubmitEvent): Promise<void> {
     event.preventDefault();
     naming = true;
@@ -215,7 +252,22 @@
 </script>
 
 <Card wide>
-  {#if !store.known}
+  {#if gone !== null}
+    <!-- §12 Q4 in three lines: what happened, what did not, and when S3 stops
+         answering. No link to site documentation — this project does not
+         control it and a dead link is worse than the sentence. -->
+    <h1>{t("bucket.unregistered", { name: gone.name })}</h1>
+    <p>{t("bucket.filesRemain")}</p>
+    {#if gone.path !== undefined}
+      <p><code>{gone.path}</code></p>
+    {/if}
+    <p class="muted">
+      {gone.endsWithinSecs === 0
+        ? t("bucket.accessEndsNow")
+        : t("bucket.accessEndsWithin", { seconds: gone.endsWithinSecs })}
+    </p>
+    <p class="back"><a href="/" onclick={intercept}>{t("bucket.back")}</a></p>
+  {:else if !store.known}
     <p class="muted">{t("profile.loading")}</p>
   {:else if bucket === null && conflict === null}
     <h1>{t("bucket.notFound")}</h1>
@@ -296,6 +348,16 @@
       <button type="button" class="action" onclick={() => (asking = true)}>
         {t("share.add")}
       </button>
+
+      <!-- Last on the page and set apart, because it is the one act here that
+           cannot be undone with another click. -->
+      <section class="dangerous">
+        <h2>{t("bucket.unregisterSection")}</h2>
+        <p class="muted">{t("bucket.unregisterExplain")}</p>
+        <button type="button" class="danger" onclick={() => (removing = true)}>
+          {t("bucket.unregister")}
+        </button>
+      </section>
     {:else}
       <!-- Not yours. The one thing you decide about it is what to call it — an
            alias outranks every name a share offers, and yields only to your own
@@ -398,6 +460,20 @@
       {/if}
     </p>
   </PasswordPrompt>
+{:else if removing}
+  <!-- The warning says what it costs *before* the button does anything (§3.6),
+       and what it does not cost: the files. -->
+  <PasswordPrompt
+    heading={t("bucket.unregisterHeading", { bucket: bucket?.name ?? bucketId })}
+    warning={t("bucket.unregisterWarning")}
+    {busy}
+    {problem}
+    onconfirm={unregister}
+    oncancel={() => {
+      removing = false;
+      problem = null;
+    }}
+  />
 {/if}
 
 <style>
@@ -537,5 +613,17 @@
 
   .back {
     margin-top: var(--space-5);
+  }
+
+  /* Set apart by a rule rather than by colour: the section is not a warning,
+     it is the end of the page. The warning is on the dialog, where the act is. */
+  .dangerous {
+    border-top: 1px solid var(--color-border);
+    margin-top: var(--space-5);
+    padding-top: var(--space-4);
+  }
+
+  .dangerous .danger {
+    margin-left: 0;
   }
 </style>

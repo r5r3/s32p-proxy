@@ -242,7 +242,16 @@
     "notFound": "No such bucket",
     "notFoundBody": "It is not one of yours, and nobody has shared it with you — or its name has changed since this page was opened.",
     "back": "Back to your buckets",
-    "path": "Directory"
+    "path": "Directory",
+    "unregister": "Unregister",
+    "unregisterExplain": "It stops being an S3 bucket. The files stay exactly where they are — s32p never deletes data.",
+    "unregisterHeading": "Unregister {bucket}",
+    "unregisterWarning": "Everybody you shared it with loses access, and so do your own keys. The directory and its contents are untouched, and you can register it again later.",
+    "unregistered": "{name} is no longer a bucket.",
+    "filesRemain": "Its files are untouched, exactly where they were.",
+    "accessEndsNow": "S3 clients have stopped reaching it.",
+    "accessEndsWithin": "S3 clients stop reaching it within {seconds, plural, one {# second} other {# seconds}}.",
+    "unregisterSection": "Unregister this bucket"
   },
   "share": {
     "heading": "Shared with",

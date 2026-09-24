@@ -23,6 +23,7 @@ from __future__ import annotations
 import pytest
 from playwright.sync_api import Page, expect
 
+from s32p_test.directory import Bucket, Grant
 from s32p_test.stack import Stack
 
 #: A machine running the whole suite is a busy one, and the default five
@@ -355,3 +356,60 @@ def test_a_key_is_created_through_the_pages_and_its_secret_shown_once(
     # And the key it issued is a key this person holds.
     page.goto(at(stocked, "/profile"))
     expect(page.get_by_role("heading", name=name)).to_be_visible()
+
+
+def test_a_bucket_is_unregistered_through_the_pages_and_says_what_stayed(
+    page: Page, stocked: Stack
+):
+    """The one act on the bucket page that another click cannot undo.
+
+    What is checked here is the screen *after* it. The entry leaves the store
+    the moment the list reloads, so without a branch of its own the page falls
+    through to *No such bucket* — a 404 shown to the person who has just
+    removed it, in place of the two things they are owed: that the files are
+    still there, and when S3 stops answering.
+
+    On a bucket of its own, because there is no way back: registering it again
+    needs a proxy to prove the directory is theirs, and this stack runs none.
+    """
+    path = stocked.root / "buckets" / "browser-leaving"
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "keep.txt").write_text("still here afterwards\n")
+    stocked.directory.add_bucket(
+        Bucket(
+            name="browser-leaving",
+            data_path=path,
+            grants=(Grant("uid", str(stocked.me.pw_uid), "read_write"),),
+            bucket_id="bkt-browser-leaving",
+            owner_uid=stocked.me.pw_uid,
+        )
+    )
+
+    sign_in(page, stocked)
+    page.goto(at(stocked, "/buckets/bkt-browser-leaving"))
+    expect(page.get_by_role("heading", name="browser-leaving")).to_be_visible()
+
+    page.get_by_role("button", name="Unregister", exact=True).click()
+    prompt = page.get_by_role("dialog")
+    # What it costs, said before the button does anything — and what it does
+    # not cost, which is the whole of §12 Q4.
+    expect(
+        prompt.get_by_text("The directory and its contents are untouched")
+    ).to_be_visible()
+    prompt.get_by_label("Password").fill(stocked.password)
+    prompt.get_by_role("button", name="Continue").click()
+
+    expect(
+        page.get_by_role("heading", name="browser-leaving is no longer a bucket")
+    ).to_be_visible()
+    expect(page.get_by_text("Its files are untouched")).to_be_visible()
+    # The path, so nobody has to go looking for what was left behind.
+    expect(page.get_by_text(str(path), exact=True)).to_be_visible()
+
+    # And the promise is true of the disk, not only of the sentence.
+    assert (path / "keep.txt").read_text() == "still here afterwards\n"
+    assert path.is_dir()
+
+    page.get_by_role("link", name="Back to your buckets").click()
+    expect(page.get_by_role("heading", name="Your buckets")).to_be_visible()
+    expect(page.get_by_text("browser-leaving", exact=True)).to_have_count(0)

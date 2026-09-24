@@ -374,6 +374,18 @@ fn signed_out() -> Response {
     response
 }
 
+/// A bucket id that may be put into a signed path, or the refusal.
+///
+/// `paths::bucket` and its neighbours substitute the value into the path and
+/// do not escape it, so an id holding `?` would end the path and leave `admind`
+/// acting on what came before it, and one holding `/` would address another
+/// route outright. The answer is `not_found`, which is also what `admind`
+/// answers for a bucket that is not the caller's — so no answer here says
+/// whether an id exists.
+pub fn bucket_in_path(bucket_id: &str) -> Result<(), ErrorCode> {
+    s32p_api::validate_bucket_id(bucket_id).map_err(|_| ErrorCode::NotFound)
+}
+
 /// An error in the wire shape `admind` uses, so the SPA maps one catalogue of
 /// codes and not two.
 pub fn refuse(code: ErrorCode) -> Response {

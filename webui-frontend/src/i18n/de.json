@@ -242,7 +242,16 @@
     "notFound": "Kein solcher Bucket",
     "notFoundBody": "Er gehört Ihnen nicht, und niemand hat ihn mit Ihnen geteilt — oder sein Name hat sich geändert, seit diese Seite geöffnet wurde.",
     "back": "Zurück zu Ihren Buckets",
-    "path": "Verzeichnis"
+    "path": "Verzeichnis",
+    "unregister": "Abmelden",
+    "unregisterExplain": "Er ist dann kein S3-Bucket mehr. Die Dateien bleiben genau dort, wo sie sind — s32p löscht keine Daten.",
+    "unregisterHeading": "{bucket} abmelden",
+    "unregisterWarning": "Alle, mit denen Sie ihn geteilt haben, verlieren den Zugriff, Ihre eigenen Schlüssel ebenso. Das Verzeichnis und sein Inhalt bleiben unberührt, und Sie können es später erneut anmelden.",
+    "unregistered": "{name} ist kein Bucket mehr.",
+    "filesRemain": "Die Dateien sind unberührt, genau dort, wo sie waren.",
+    "accessEndsNow": "S3-Clients erreichen ihn nicht mehr.",
+    "accessEndsWithin": "S3-Clients erreichen ihn noch bis zu {seconds, plural, one {# Sekunde} other {# Sekunden}}.",
+    "unregisterSection": "Diesen Bucket abmelden"
   },
   "share": {
     "heading": "Geteilt mit",

@@ -10,7 +10,8 @@
 //!   do not escape it. A recipient holding `?` would end the path and leave
 //!   `admind` acting on what came before it — withdrawing a different grant —
 //!   and one holding `/` would address another route outright. `Recipient`'s
-//!   own parser is the charset rule, so parsing *is* the check.
+//!   own parser is the charset rule, so parsing *is* the check; the bucket id's
+//!   is `api::bucket_in_path`, which `buckets.rs` uses for the same reason.
 //! - **The password is refused empty here**, as on every other route that
 //!   carries one: an empty password is an anonymous bind at the far end, and
 //!   this one does not leave the building.
@@ -22,11 +23,9 @@ use axum::{
     routing::{delete, get, put},
 };
 use http::{HeaderMap, StatusCode};
-use s32p_api::{
-    AliasRequest, ErrorCode, Recipient, ShareCheckQuery, ShareRequest, validate_bucket_id,
-};
+use s32p_api::{AliasRequest, ErrorCode, Recipient, ShareCheckQuery, ShareRequest};
 
-use crate::api::{self, Intent, WebState, refuse};
+use crate::api::{self, Intent, WebState, bucket_in_path as bucket, refuse};
 
 pub fn routes() -> Router<WebState> {
     Router::new()
@@ -34,14 +33,6 @@ pub fn routes() -> Router<WebState> {
         .route("/api/buckets/{bucket_id}/shares/check", get(check))
         .route("/api/buckets/{bucket_id}/shares/{recipient}", delete(revoke))
         .route("/api/aliases/{bucket_id}", put(set_alias).delete(remove_alias))
-}
-
-/// A bucket id that may be put into a signed path, or the refusal.
-///
-/// `not_found`, which is what `admind` answers for a bucket that is not the
-/// caller's — so no answer here says whether an id exists.
-fn bucket(bucket_id: &str) -> Result<(), ErrorCode> {
-    validate_bucket_id(bucket_id).map_err(|_| ErrorCode::NotFound)
 }
 
 /// `GET /api/buckets/{id}/shares` — who this bucket is shared with.

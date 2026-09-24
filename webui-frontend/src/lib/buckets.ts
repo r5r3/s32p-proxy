@@ -4,7 +4,7 @@
 // is confined to bucket *ids* and nobody chooses from a list of ids. Phase 3
 // renders the rest.
 
-import { type Answer, getJson } from "./api";
+import { type Answer, deleteJson, getJson } from "./api";
 
 /** The uid is the identity; the name is for display and is absent when the uid
  *  has no passwd entry — normal for a group-managed or service-owned bucket. */
@@ -49,4 +49,33 @@ export type BucketsResponse = { buckets: BucketEntry[]; conflicts: ConflictEntry
 
 export function listBuckets(): Promise<Answer<BucketsResponse>> {
   return getJson<BucketsResponse>("/api/buckets");
+}
+
+/** What a bucket's removal took with it. `ends_within_secs` is an upper bound
+ *  on when S3 stops answering for it — `0` once the proxy has confirmed it
+ *  dropped what it held. */
+export type UnregisteredBucket = {
+  bucket_id: string;
+  name: string;
+  ends_within_secs: number;
+};
+
+/**
+ * Take a bucket out of the service (§7.2, design §12 Q4).
+ *
+ * The password, because this ends access for the owner *and* for everybody
+ * they shared it with — every grant goes with the bucket. It removes nothing
+ * from the disk: the directory and its files are exactly where they were, and
+ * the page that calls this has to say so.
+ */
+export function unregisterBucket(
+  bucketId: string,
+  password: string,
+): Promise<Answer<UnregisteredBucket>> {
+  return deleteJson<UnregisteredBucket>(
+    `/api/buckets/${encodeURIComponent(bucketId)}`,
+    {
+      password,
+    },
+  );
 }

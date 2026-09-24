@@ -18,8 +18,9 @@ import re
 import pytest
 import requests
 
+from s32p_test.directory import Bucket, Grant
 from s32p_test.paths import REPO_ROOT
-from s32p_test.stack import Stack
+from s32p_test.stack import COLLEAGUE_UID, Stack
 
 #: A theme that is obviously nobody's, kept with the crate's other test
 #: fixtures. A real site theme is never in this repository (design §6.2).
@@ -757,3 +758,97 @@ def test_a_shadowed_bucket_is_given_a_name_and_the_name_taken_back(portal):
     assert dropped.status_code == 200, dropped.text
     body = session.get(url(portal, "/api/buckets")).json()
     assert hidden in [conflict["bucket_id"] for conflict in body["conflicts"]], "shadowed again"
+
+
+@pytest.mark.requires_openbao
+def test_a_bucket_is_unregistered_through_the_portal_and_its_files_are_not(portal):
+    """§7.2's last act and §12 Q4's promise in one: the bucket goes, the
+    directory stays.
+
+    On a bucket seeded here rather than one of the module's, because there is
+    no way back — registering it again is the proxy's to prove and this stack
+    runs none, so a test that removed a shared fixture would take it from every
+    test after it.
+    """
+    session = _signed_in(portal)
+    path = portal.root / "buckets" / "leaving"
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "keep.txt").write_text("still here afterwards\n")
+    portal.directory.add_bucket(
+        Bucket(
+            name="leaving",
+            data_path=path,
+            grants=(
+                Grant("uid", str(portal.me.pw_uid), "read_write"),
+                # Somebody else's access, so that what ends is not only the
+                # owner's: every grant goes with the bucket.
+                Grant("uid", str(COLLEAGUE_UID), "read_only"),
+            ),
+            bucket_id="bkt-leaving",
+            owner_uid=portal.me.pw_uid,
+        )
+    )
+
+    listed = session.get(url(portal, "/api/buckets"))
+    assert "bkt-leaving" in [b["bucket_id"] for b in listed.json()["buckets"]], listed.text
+
+    gone = session.delete(
+        url(portal, "/api/buckets/bkt-leaving"),
+        json={"password": portal.password},
+        headers=csrf_of(session),
+    )
+    assert gone.status_code == 200, gone.text
+    # The name, because the page says it back — the bucket id is not what
+    # anybody called it.
+    assert gone.json()["name"] == "leaving", gone.text
+    assert gone.json()["ends_within_secs"] >= 0, gone.text
+
+    listed = session.get(url(portal, "/api/buckets"))
+    assert "bkt-leaving" not in [b["bucket_id"] for b in listed.json()["buckets"]], listed.text
+
+    # The sentence the page prints, asserted rather than trusted.
+    assert (path / "keep.txt").read_text() == "still here afterwards\n"
+    assert path.is_dir()
+
+    # And once is once: the second call is `not_found`, which is also what a
+    # bucket belonging to somebody else answers.
+    again = session.delete(
+        url(portal, "/api/buckets/bkt-leaving"),
+        json={"password": portal.password},
+        headers=csrf_of(session),
+    )
+    assert again.status_code == 404, again.text
+    assert again.json()["error"] == "not_found", again.text
+
+
+@pytest.mark.requires_openbao
+def test_what_unregistering_refuses_before_it_relays_anything(portal):
+    """None of these reaches `admind`, which is the point: a bucket id goes
+    into a **signed path** by substitution, and the password is what authorises
+    the act at the far end."""
+    session = _signed_in(portal)
+    body = {"password": portal.password}
+
+    for aimed in ["..", "..%2Fcredentials%2Fself", "a%2Fb", "bkt-data%3Fx%3D1"]:
+        answer = session.delete(
+            url(portal, f"/api/buckets/{aimed}"), json=body, headers=csrf_of(session)
+        )
+        assert answer.status_code in (404, 405), f"{aimed}: {answer.status_code} {answer.text}"
+
+    empty = session.delete(
+        url(portal, "/api/buckets/bkt-data"),
+        json={"password": ""},
+        headers=csrf_of(session),
+    )
+    assert empty.status_code == 403 and empty.json()["error"] == "invalid_password", empty.text
+
+    forged = session.delete(url(portal, "/api/buckets/bkt-data"), json=body)
+    assert forged.status_code == 400 and forged.json()["error"] == "malformed_request", forged.text
+
+    anonymous = browser(portal)
+    out = anonymous.delete(url(portal, "/api/buckets/bkt-data"), json=body)
+    assert out.status_code == 401 and out.json()["error"] == "invalid_credentials", out.text
+
+    # None of that removed it.
+    listed = session.get(url(portal, "/api/buckets"))
+    assert "bkt-data" in [b["bucket_id"] for b in listed.json()["buckets"]], listed.text
