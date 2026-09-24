@@ -16,6 +16,13 @@ html {
   /* `Page`'s bar is sticky, so anything scrolled to — an anchor, a field the
    * browser or a test brings into view — would otherwise land underneath it. */
   scroll-padding-top: 4rem;
+  /* Reserve the scrollbar's width whether or not there is one. Every container
+   * in the portal is centred, so a list that grows past the fold takes the
+   * scrollbar's width out of the viewport and shifts the whole page sideways by
+   * half of it — including the bar, which is supposed to be the one thing that
+   * stays put. Opening a modal does the same in reverse. On a platform with
+   * overlay scrollbars this costs nothing. */
+  scrollbar-gutter: stable;
 }
 
 body {

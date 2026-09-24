@@ -413,3 +413,27 @@ def test_a_bucket_is_unregistered_through_the_pages_and_says_what_stayed(
     page.get_by_role("link", name="Back to your buckets").click()
     expect(page.get_by_role("heading", name="Your buckets")).to_be_visible()
     expect(page.get_by_text("browser-leaving", exact=True)).to_have_count(0)
+
+
+def test_the_scrollbar_has_room_reserved_whether_or_not_there_is_one(
+    page: Page, stocked: Stack
+):
+    """Every container in the portal is centred, so the width a scrollbar takes
+    is width the centring gives back on one side only: a list that grows past
+    the fold moved the whole page — the sticky bar included — by half a
+    scrollbar. `scrollbar-gutter: stable` reserves the room either way.
+
+    **This asserts the declaration, not the behaviour, and that is a
+    compromise.** The honest test measures the bar in a viewport that scrolls
+    against one that does not — but the Chromium this suite drives has overlay
+    scrollbars, so `document.documentElement.clientWidth` is the full viewport
+    whether the page scrolls or not and the shift cannot be observed here at
+    all. What is left worth pinning is that the property does not quietly go
+    away, since the platforms where it matters are the ones nobody runs the
+    tests on.
+    """
+    sign_in(page, stocked)
+    reserved = page.evaluate(
+        "() => getComputedStyle(document.documentElement).scrollbarGutter"
+    )
+    assert reserved == "stable", "a centred layout shifts when a scrollbar arrives"
