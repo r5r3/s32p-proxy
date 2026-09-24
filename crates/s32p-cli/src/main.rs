@@ -720,6 +720,12 @@ fn explain(error: ClientError, call: Call) -> anyhow::Error {
             "the service has no such endpoint; it may be older than this s32p"
         }
         (ErrorCode::Overloaded, _) => "the service is busy; try again shortly",
+        // Not "try again shortly", which is what `Overloaded` says: this one
+        // clears when somebody's session times out, not in a moment. The
+        // service's own log says so to whoever runs it.
+        (ErrorCode::TooManySessions, _) => {
+            "the service is holding as many sessions as it may; try again later"
+        }
         (ErrorCode::TooManyRequests, _) => {
             "you are sending requests faster than the service allows; wait a moment and try again"
         }

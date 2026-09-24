@@ -1336,6 +1336,27 @@ fn main() -> Result<()> {
     let channel_workers = workers.clone();
     server.add_service(background_service("worker-shutdown", WorkerShutdownService { workers }));
     if let Some((listener, socket)) = admind_channel {
+        let facts = proxy_facts(&cfg);
+        // Said here because nobody else will say it. The portal cannot hand
+        // anybody a working client configuration without this, and the person
+        // who finds that out is a user staring at `<endpoint>` — who is told to
+        // use the address they already use for S3, and is asked to carry no
+        // message here. So this line is the whole of the operator's notice.
+        match &facts.endpoint {
+            Some(endpoint) => tracing::info!(
+                endpoint,
+                region = %facts.region,
+                propagation_secs = facts.propagation_secs,
+                "the admind channel reports this deployment's S3 facts"
+            ),
+            None => tracing::warn!(
+                region = %facts.region,
+                propagation_secs = facts.propagation_secs,
+                "server.public_endpoint is not set: the self-service portal cannot show anybody \
+                 a ready-to-use client configuration, and prints a placeholder for the address \
+                 instead. Set it to the address S3 clients use for this proxy"
+            ),
+        }
         server.add_service(background_service(
             "admind-channel",
             admind_channel::AdmindChannelService::new(
@@ -1346,7 +1367,7 @@ fn main() -> Result<()> {
                     directory: channel_directory,
                     workers: channel_workers,
                     usage,
-                    facts: proxy_facts(&cfg),
+                    facts,
                 },
             ),
         ));

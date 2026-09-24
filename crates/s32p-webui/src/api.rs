@@ -131,9 +131,29 @@ pub fn session_for(
 /// one of them (§6.3) and this service inventing a second vocabulary would
 /// mean two catalogues. Anything else is this deployment's problem and not the
 /// browser's: it goes to the log, where an operator can act on it.
+///
+/// **One of `admind`'s refusals means something different here than it does
+/// there, and so is logged here too.** `misdirected_request` is, from
+/// `admind`'s side, a client that used a name it does not answer to — the
+/// client's own doing, and `debug` there. From this side it is *our*
+/// `admin_api.url`, which is this deployment's misconfiguration and nobody
+/// else's. The browser is told only that the storage service cannot be
+/// reached, and is asked to pass nothing on, so this line is the whole record.
+///
+/// A full store at `admind` is **not** logged again here: it writes that with
+/// its own live count, which says more than a relay could, and one condition
+/// deserves one line.
 pub fn failed(e: ClientError) -> Response {
     match e {
-        ClientError::Api(e) => refuse(e.error),
+        ClientError::Api(e) => {
+            if e.error == ErrorCode::MisdirectedRequest {
+                tracing::error!(
+                    "admind refused our address as one of its server names: admin_api.url does \
+                     not match a name it serves"
+                );
+            }
+            refuse(e.error)
+        }
         e => {
             tracing::error!(error = %format_args!("{e:#}"), "the admin API could not be reached");
             refuse(ErrorCode::Internal)
@@ -277,8 +297,14 @@ async fn login(
     ) {
         Ok(issued) => issued,
         Err(_full) => {
-            tracing::error!(live = state.sessions.live(), "the session store is full");
-            return refuse(ErrorCode::Overloaded);
+            // The person is told to try later and asked for nothing else, so
+            // this line is the only way an operator learns of it.
+            tracing::error!(
+                live = state.sessions.live(),
+                "the session store is full: nobody can sign in until a session times out \
+                 (session::MAX_SESSIONS)"
+            );
+            return refuse(ErrorCode::TooManySessions);
         }
     };
 

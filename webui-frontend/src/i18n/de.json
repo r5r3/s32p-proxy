@@ -45,10 +45,10 @@
     "body_hash_mismatch": "Die Anfrage hat sich auf dem Weg zum Dienst verändert. Bitte versuchen Sie es erneut.",
     "not_found": "Das gibt es nicht, oder es ist nichts, was Sie sehen dürfen.",
     "not_entitled": "Dieser Dienst steht Ihrem Konto nicht offen.",
-    "internal": "Auf dem Server ist etwas schiefgegangen. Bitte versuchen Sie es erneut; wenn es bleibt, melden Sie es.",
+    "internal": "Auf dem Server ist etwas schiefgegangen. Bitte versuchen Sie es in Kürze erneut.",
     "overloaded": "Der Dienst ist gerade ausgelastet. Bitte versuchen Sie es gleich noch einmal.",
     "too_many_attempts": "Zu viele Versuche. Bitte warten Sie {seconds, plural, one {# Sekunde} other {# Sekunden}} und versuchen Sie es dann erneut.",
-    "misdirected_request": "Dieses Portal ist mit der falschen Adresse des Speicherdienstes konfiguriert.",
+    "misdirected_request": "Dieses Portal erreicht den Speicherdienst nicht. Bitte versuchen Sie es in Kürze erneut.",
     "invalid_password": "Dieses Passwort ist nicht richtig.",
     "portal_token_required": "Das ist nur möglich, solange Sie hier angemeldet sind.",
     "key_name_taken": "Sie haben bereits einen Schlüssel mit diesem Namen.",
@@ -69,7 +69,8 @@
     "share_name_taken": "Auf der anderen Seite gibt es bereits einen Bucket mit diesem Namen. Teilen Sie ihn unter einem anderen Namen.",
     "invalid_recipient": "Damit lässt sich dieser Bucket nicht teilen: möglich sind Personen, die sich an diesem Dienst anmelden können, und Gruppen, die Ihre Einrichtung zum Teilen zulässt.",
     "too_many_shares": "Dieser Bucket ist mit so vielen Stellen geteilt, wie möglich ist. Mit einer Gruppe zu teilen ist hier meist der bessere Weg.",
-    "own_bucket": "Dieser Bucket gehört bereits Ihnen. Benennen Sie ihn um, statt ihn mit sich selbst zu teilen."
+    "own_bucket": "Dieser Bucket gehört bereits Ihnen. Benennen Sie ihn um, statt ihn mit sich selbst zu teilen.",
+    "too_many_sessions": "Dieser Dienst kann zurzeit niemanden anmelden. Bitte versuchen Sie es in Kürze erneut."
   },
   "keys": {
     "prompt": {
@@ -93,7 +94,7 @@
     "copyFailed": "Dieser Browser hat das Kopieren durch die Seite nicht erlaubt. Bitte markieren Sie den Text und kopieren Sie ihn selbst.",
     "acknowledge": "Ich habe es gespeichert",
     "snippets": "Zum Einfügen in einen Client",
-    "noEndpoint": "Diesem Portal wurde die Adresse des S3-Dienstes nicht mitgeteilt; in den Vorlagen steht daher <endpoint> an ihrer Stelle. Fragen Sie Ihren Betreiber danach.",
+    "noEndpoint": "Diesem Portal ist die Adresse des S3-Dienstes nicht bekannt; in den Vorlagen steht daher <endpoint> an ihrer Stelle. Tragen Sie dort die Adresse ein, die Sie für S3 verwenden.",
     "goneHeading": "Dieses Geheimnis ist fort",
     "goneBody": "Ein Geheimnis existiert in genau einer Antwort — in der, die es ausgegeben hat — und diese Seite hält es nicht mehr. Neu laden bringt es nicht zurück. Erneuern Sie den Schlüssel für ein neues Geheimnis, oder erstellen Sie einen weiteren.",
     "back": "Zurück zu Ihren Schlüsseln"
@@ -168,7 +169,7 @@
       "title": "Einen Client verbinden",
       "body": "Richten Sie rclone, die aws-CLI oder einen anderen S3-Client mit Ihrem Schlüssel ein. Dieser Schritt erledigt sich selbst, sobald eine Anfrage ihn benutzt hat.",
       "where": "Richten Sie den Client auf {endpoint}, Region {region}.",
-      "noEndpoint": "Diesem Portal wurde die Adresse des S3-Dienstes nicht mitgeteilt. Fragen Sie Ihren Betreiber danach."
+      "noEndpoint": "Diesem Portal ist die Adresse des S3-Dienstes nicht bekannt. Verwenden Sie die Adresse, die Sie ohnehin für S3 nutzen."
     },
     "share": {
       "title": "Einen Bucket mit einer Kollegin teilen",

@@ -72,6 +72,16 @@ pub enum ErrorCode {
     /// aimed at one caller — a client cannot act on "you are sending too much"
     /// and "everyone is" the same way (companion §8.3).
     Overloaded,
+    /// The service holds as many sessions as it may, so it can sign nobody in.
+    ///
+    /// **Distinct from [`Self::Overloaded`], and the difference is the advice.**
+    /// `Overloaded` is work queued at this instant: it clears in seconds and a
+    /// retry is the right thing to do. This clears only when a session times
+    /// out, which can be an hour — so telling somebody to try again in a moment
+    /// would be false. It is an operator's condition, and the two stores that
+    /// answer it say so in their own logs; nothing is asked of the person who
+    /// met it.
+    TooManySessions,
     /// This caller has spent its allowance of attempts — logins, and
     /// authentications that failed; the `Retry-After` header says, in seconds,
     /// when there is room for another.
@@ -230,6 +240,7 @@ impl ErrorCode {
         ErrorCode::NotEntitled,
         ErrorCode::Internal,
         ErrorCode::Overloaded,
+        ErrorCode::TooManySessions,
         ErrorCode::TooManyAttempts,
         ErrorCode::MisdirectedRequest,
         ErrorCode::InvalidPassword,
@@ -268,6 +279,7 @@ impl ErrorCode {
             ErrorCode::NotEntitled => "not_entitled",
             ErrorCode::Internal => "internal",
             ErrorCode::Overloaded => "overloaded",
+            ErrorCode::TooManySessions => "too_many_sessions",
             ErrorCode::TooManyAttempts => "too_many_attempts",
             ErrorCode::MisdirectedRequest => "misdirected_request",
             ErrorCode::InvalidPassword => "invalid_password",
@@ -310,7 +322,9 @@ impl ErrorCode {
             ErrorCode::NotFound => StatusCode::NOT_FOUND,
             ErrorCode::NotEntitled => StatusCode::FORBIDDEN,
             ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
-            ErrorCode::Overloaded | ErrorCode::BrowseUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::Overloaded | ErrorCode::TooManySessions | ErrorCode::BrowseUnavailable => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             ErrorCode::NotADirectory => StatusCode::CONFLICT,
             ErrorCode::DirectoryTooLarge => StatusCode::UNPROCESSABLE_ENTITY,
             ErrorCode::PermissionDenied => StatusCode::FORBIDDEN,
@@ -444,6 +458,7 @@ mod tests {
                 | ErrorCode::NotEntitled
                 | ErrorCode::Internal
                 | ErrorCode::Overloaded
+                | ErrorCode::TooManySessions
                 | ErrorCode::TooManyAttempts
                 | ErrorCode::MisdirectedRequest
                 | ErrorCode::InvalidPassword
@@ -469,7 +484,7 @@ mod tests {
                 | ErrorCode::OwnBucket => {}
             }
         }
-        assert_eq!(ErrorCode::ALL.len(), 32, "a new variant belongs in ALL too");
+        assert_eq!(ErrorCode::ALL.len(), 33, "a new variant belongs in ALL too");
 
         // No duplicates, and no two variants sharing a wire form.
         let mut seen: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();
@@ -488,5 +503,18 @@ mod tests {
                 "{code} maps to {status}, which is not an error"
             );
         }
+    }
+
+    /// The two "nothing is wrong with your request, come back later" codes are
+    /// a pair, and the difference between them is the only reason both exist.
+    #[test]
+    fn a_busy_service_and_a_full_one_are_not_the_same_answer() {
+        // Both are 503: a client retrying either is not doing anything wrong.
+        assert_eq!(ErrorCode::Overloaded.http_status(), ErrorCode::TooManySessions.http_status());
+        // But they are distinct on the wire, because the advice differs —
+        // `overloaded` clears in seconds, a full store clears when a session
+        // times out, which can be an hour.
+        assert_ne!(ErrorCode::Overloaded.as_str(), ErrorCode::TooManySessions.as_str());
+        assert_eq!(ErrorCode::TooManySessions.as_str(), "too_many_sessions");
     }
 }

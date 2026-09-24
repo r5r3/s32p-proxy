@@ -55,6 +55,12 @@ impl PortalTokens {
         }
     }
 
+    /// How many tokens are live. For the one log line that reports the store
+    /// full: an operator raising the cap wants to see what it was.
+    pub fn live(&self) -> usize {
+        self.store.len()
+    }
+
     pub fn issue(&self, uid: u32, username: &str) -> Result<PortalToken, StoreFull> {
         self.store.issue(uid, Holder { username: username.to_string() }, self.lifetime)
     }

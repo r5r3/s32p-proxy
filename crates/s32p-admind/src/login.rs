@@ -244,7 +244,16 @@ async fn login(State(state): State<LoginState>, request: Request) -> Response {
 
     // 9. The token.
     let Ok(token) = state.tokens.issue(person.uid, &person.username) else {
-        return event.refuse(ErrorCode::Overloaded, "portal token store full");
+        // `error`, and not the `debug` a refusal usually gets: nobody can log
+        // in until a token times out, and the person who met it is told to try
+        // later and nothing else. This line is the only way an operator finds
+        // out, so it names the setting to raise.
+        tracing::error!(
+            live = state.tokens.live(),
+            "the portal token store is full: no login can be issued a token until one times out. \
+             Raise auth.portal_tokens.max_active"
+        );
+        return event.refuse(ErrorCode::TooManySessions, "portal token store full");
     };
     event.token = Some(token.access_key.clone());
     event.succeed(StatusCode::OK);
@@ -713,14 +722,22 @@ mod tests {
         assert_eq!(answer, (StatusCode::INTERNAL_SERVER_ERROR, code(ErrorCode::Internal)));
     }
 
+    /// A full store is **not** `overloaded` (2026-09-24, web UI §6.3).
+    ///
+    /// Both are 503 and neither is the caller's fault, but the advice differs:
+    /// `overloaded` clears in seconds and a retry is right, while this clears
+    /// only when somebody's token times out. The person is told to come back
+    /// later and asked for nothing else; the log beside this refusal is what an
+    /// operator acts on.
     #[tokio::test(start_paused = true)]
-    async fn a_full_token_store_is_overloaded() {
+    async fn a_full_token_store_is_its_own_answer_and_not_overloaded() {
         let tokens =
             PortalTokenConfig { max_active: 1, max_per_uid: 1, ..PortalTokenConfig::default() };
         let service = service_with(Setup { tokens, ..Setup::default() });
         log_in(&service, "alice").await;
         let answer = attempt(&service, "dave", "right").await;
-        assert_eq!(answer, (StatusCode::SERVICE_UNAVAILABLE, code(ErrorCode::Overloaded)));
+        assert_eq!(answer, (StatusCode::SERVICE_UNAVAILABLE, code(ErrorCode::TooManySessions)));
+        assert_ne!(answer.1, code(ErrorCode::Overloaded), "the two carry different advice");
     }
 
     #[tokio::test(start_paused = true)]
