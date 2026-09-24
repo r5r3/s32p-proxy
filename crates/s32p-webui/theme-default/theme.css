@@ -6,13 +6,20 @@
  * design §6.2). A deployment that configures `theme.dir` replaces this file
  * and nothing else it does not mention — every other file falls back here.
  *
- * A site's own file is typically thirty lines:
+ * A site's own file is typically thirty lines. The token names follow Primer's
+ * roles (web UI design §6.4): `fg-accent` is the colour of a link, and
+ * `btn-primary-bg` the ground of the one action a page is about, which are two
+ * decisions and not one.
  *
- *   :root { --color-accent: #8c1a1a; --color-accent-hover: #6f1414; }
- *   @media (prefers-color-scheme: dark) {
- *     :root:not([data-theme="light"]) { --color-accent: #e08d8d; … }
+ *   :root {
+ *     --color-fg-accent: #8c1a1a;
+ *     --color-btn-primary-bg: #8c1a1a;
+ *     --color-btn-primary-bg-hover: #6f1414;
  *   }
- *   :root[data-theme="dark"] { --color-accent: #e08d8d; … }
+ *   @media (prefers-color-scheme: dark) {
+ *     :root:not([data-theme="light"]) { --color-fg-accent: #e08d8d; … }
+ *   }
+ *   :root[data-theme="dark"] { --color-fg-accent: #e08d8d; … }
  *
  * All three blocks, or the brand colour renders on the dark ground.
  * `pixi run check-theme -- /etc/s32p/theme` says so before your users do.

@@ -8,8 +8,9 @@
      otherwise assemble by hand, and — for the reload that loses it — a page
      that says what happened instead of looking broken. -->
 <script lang="ts">
-  import Card from "../lib/Card.svelte";
+  import Button from "../lib/Button.svelte";
   import CopyBlock from "../lib/CopyBlock.svelte";
+  import Page from "../lib/Page.svelte";
   import { t } from "../lib/i18n.svelte";
   import { forget, issuedFor } from "../lib/issued.svelte";
   import { intercept, navigate, routeParams } from "../lib/router.svelte";
@@ -71,7 +72,7 @@
   }
 </script>
 
-<Card>
+<Page>
   {#if shown === null}
     <!-- A reload, a bookmark, or the back button after acknowledging. All the
          same thing, and all of them need the same sentence rather than a blank
@@ -104,45 +105,30 @@
       <CopyBlock label="~/.aws/config" text={awsConfig} />
     </details>
 
-    <button type="button" onclick={acknowledge}>{t("secret.acknowledge")}</button>
+    <Button variant="primary" onclick={acknowledge}>{t("secret.acknowledge")}</Button>
   {/if}
-</Card>
+</Page>
 
 <style>
   .warning {
-    background: var(--color-danger-quiet);
-    border-radius: var(--radius-sm);
-    color: var(--color-danger);
-    padding: var(--space-3);
+    background: var(--color-bg-danger-muted);
+    border-radius: var(--radius-default);
+    color: var(--color-fg-danger);
+    padding: var(--space-md);
   }
 
   .hint {
-    color: var(--color-text-muted);
-    font-size: var(--text-sm);
+    color: var(--color-fg-muted);
+    font-size: var(--text-size-caption);
   }
 
   summary {
     cursor: pointer;
-    font-weight: 600;
-    margin-bottom: var(--space-3);
+    font-weight: var(--text-weight-semibold);
+    margin-bottom: var(--space-md);
   }
 
   details {
-    margin-bottom: var(--space-5);
-  }
-
-  button {
-    background: var(--color-accent);
-    border: none;
-    border-radius: var(--radius-sm);
-    color: var(--color-text-inverted);
-    cursor: pointer;
-    font: inherit;
-    font-weight: 600;
-    padding: var(--space-3) var(--space-5);
-  }
-
-  button:hover {
-    background: var(--color-accent-hover);
+    margin-bottom: var(--space-xl);
   }
 </style>

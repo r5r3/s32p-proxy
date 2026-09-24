@@ -6,7 +6,9 @@
      bucket with … as …* — with the conflict check inline, **before** anybody
      types their password rather than after. -->
 <script lang="ts">
-  import Card from "../lib/Card.svelte";
+  import Button from "../lib/Button.svelte";
+  import Field from "../lib/Field.svelte";
+  import Page from "../lib/Page.svelte";
   import PasswordPrompt from "../lib/PasswordPrompt.svelte";
   import RecipientField from "../lib/RecipientField.svelte";
   import { unregisterBucket } from "../lib/buckets";
@@ -251,7 +253,7 @@
   }
 </script>
 
-<Card wide>
+<Page>
   {#if gone !== null}
     <!-- §12 Q4 in three lines: what happened, what did not, and when S3 stops
          answering. No link to site documentation — this project does not
@@ -331,9 +333,9 @@
                     · {day(entry.created_at)}
                   {/if}
                 </span>
-                <button type="button" class="danger" onclick={() => void withdraw(entry)}>
+                <Button size="small" variant="danger" class="away" onclick={() => void withdraw(entry)}>
                   {t("share.revoke")}
-                </button>
+                </Button>
               </div>
               {#if who !== null && who.kind !== "user" && who.kind !== "group"}
                 <!-- A grant an operator wrote, or one a departure left behind.
@@ -345,18 +347,18 @@
         </ul>
       {/if}
 
-      <button type="button" class="action" onclick={() => (asking = true)}>
+      <Button variant="primary" class="add" onclick={() => (asking = true)}>
         {t("share.add")}
-      </button>
+      </Button>
 
       <!-- Last on the page and set apart, because it is the one act here that
            cannot be undone with another click. -->
       <section class="dangerous">
         <h2>{t("bucket.unregisterSection")}</h2>
         <p class="muted">{t("bucket.unregisterExplain")}</p>
-        <button type="button" class="danger" onclick={() => (removing = true)}>
+        <Button variant="danger" onclick={() => (removing = true)}>
           {t("bucket.unregister")}
-        </button>
+        </Button>
       </section>
     {:else}
       <!-- Not yours. The one thing you decide about it is what to call it — an
@@ -365,20 +367,26 @@
       <h2>{t("alias.heading")}</h2>
       <p class="muted">{t("alias.explain")}</p>
       <form class="naming" onsubmit={name}>
-        <label for="alias">{t("alias.name")}</label>
         <div class="row">
-          <input id="alias" bind:value={alias} autocapitalize="none" spellcheck="false" />
-          <button type="submit" disabled={naming || alias.trim() === ""}>{t("alias.save")}</button>
-          <button type="button" onclick={() => void unname()} disabled={naming}>
-            {t("alias.remove")}
-          </button>
+          <Field
+            id="alias"
+            class="grow"
+            label={t("alias.name")}
+            bind:value={alias}
+            autocapitalize="none"
+            spellcheck="false"
+          />
+          <Button type="submit" disabled={naming || alias.trim() === ""} busy={naming}>
+            {t("alias.save")}
+          </Button>
+          <Button onclick={() => void unname()} disabled={naming}>{t("alias.remove")}</Button>
         </div>
       </form>
     {/if}
 
     <p class="back"><a href="/" onclick={intercept}>{t("bucket.back")}</a></p>
   {/if}
-</Card>
+</Page>
 
 {#if asking}
   <PasswordPrompt
@@ -439,8 +447,13 @@
       </label>
     </fieldset>
 
-    <label for="share-as">{t("share.asLabel")}</label>
-    <input id="share-as" bind:value={shareAs} autocapitalize="none" spellcheck="false" />
+    <Field
+      id="share-as"
+      label={t("share.asLabel")}
+      bind:value={shareAs}
+      autocapitalize="none"
+      spellcheck="false"
+    />
     <p class="muted hint">
       {#if typed(to) === null}
         {t("share.toHint")}
@@ -478,39 +491,39 @@
 
 <style>
   .muted {
-    color: var(--color-text-muted);
-    font-size: var(--text-sm);
+    color: var(--color-fg-muted);
+    font-size: var(--text-size-caption);
   }
 
   .problem {
-    background: var(--color-danger-quiet);
-    border-radius: var(--radius-sm);
-    color: var(--color-danger);
-    padding: var(--space-2) var(--space-3);
+    background: var(--color-bg-danger-muted);
+    border-radius: var(--radius-default);
+    color: var(--color-fg-danger);
+    padding: var(--space-sm) var(--space-md);
   }
 
   .notice {
-    background: var(--color-success-quiet);
-    border-radius: var(--radius-sm);
-    color: var(--color-success);
-    padding: var(--space-3);
+    background: var(--color-bg-success-muted);
+    border-radius: var(--radius-default);
+    color: var(--color-fg-success);
+    padding: var(--space-md);
   }
 
   h2 {
-    font-size: var(--text-lg);
-    margin-top: var(--space-5);
+    font-size: var(--text-size-title);
+    margin-top: var(--space-xl);
   }
 
   dl {
     display: grid;
-    gap: var(--space-1) var(--space-4);
+    gap: var(--space-xs) var(--space-lg);
     grid-template-columns: max-content 1fr;
-    margin: var(--space-4) 0;
+    margin: var(--space-lg) 0;
   }
 
   dt {
-    color: var(--color-text-muted);
-    font-size: var(--text-sm);
+    color: var(--color-fg-muted);
+    font-size: var(--text-size-caption);
   }
 
   dd {
@@ -525,105 +538,80 @@
   }
 
   .shares li {
-    border-top: 1px solid var(--color-border);
-    padding: var(--space-3) 0;
+    border-top: var(--border-width) solid var(--color-border-muted);
+    padding: var(--space-md) 0;
   }
 
   .row {
     align-items: baseline;
     display: flex;
     flex-wrap: wrap;
-    gap: var(--space-3);
+    gap: var(--space-md);
   }
 
   .who {
-    font-weight: 600;
+    font-weight: var(--text-weight-semibold);
   }
 
-  .naming label,
   fieldset legend,
   label {
     display: block;
-    font-size: var(--text-sm);
-    font-weight: 600;
-    margin-bottom: var(--space-2);
+    font-size: var(--text-size-caption);
+    font-weight: var(--text-weight-semibold);
+    margin-bottom: var(--space-sm);
   }
 
   .choice {
-    font-weight: 400;
+    font-weight: var(--text-weight-normal);
   }
 
   fieldset {
     border: none;
-    margin: 0 0 var(--space-4);
+    margin: 0 0 var(--space-lg);
     padding: 0;
   }
 
-  input {
-    background: var(--color-surface);
-    border: 1px solid var(--color-border-strong);
-    border-radius: var(--radius-sm);
-    color: var(--color-text);
-    font: inherit;
-    padding: var(--space-2) var(--space-3);
-    width: 100%;
-  }
-
-  input[type="radio"] {
-    width: auto;
-  }
-
   .hint {
-    margin: var(--space-2) 0 var(--space-4);
+    margin: var(--space-sm) 0 var(--space-lg);
   }
 
-  button {
-    background: none;
-    border: 1px solid var(--color-border-strong);
-    border-radius: var(--radius-sm);
-    color: var(--color-text);
-    cursor: pointer;
-    font: inherit;
-    font-size: var(--text-sm);
-    padding: var(--space-1) var(--space-3);
-  }
-
-  button:hover:not(:disabled) {
-    background: var(--color-surface-sunken);
-  }
-
-  .danger {
-    border-color: var(--color-danger);
-    color: var(--color-danger);
+  /* The withdraw control sits at the far end of the row it belongs to. */
+  :global(.away) {
     margin-left: auto;
   }
 
-  .action {
-    border-color: var(--color-accent);
-    color: var(--color-accent);
-    margin-top: var(--space-4);
+  :global(.add) {
+    margin-top: var(--space-lg);
   }
 
   .link {
+    background: none;
     border: none;
-    color: var(--color-accent);
+    color: var(--color-fg-accent);
+    cursor: pointer;
+    font: inherit;
     padding: 0;
     text-decoration: underline;
   }
 
   .back {
-    margin-top: var(--space-5);
+    margin-top: var(--space-xl);
   }
 
   /* Set apart by a rule rather than by colour: the section is not a warning,
      it is the end of the page. The warning is on the dialog, where the act is. */
   .dangerous {
-    border-top: 1px solid var(--color-border);
-    margin-top: var(--space-5);
-    padding-top: var(--space-4);
+    border-top: var(--border-width) solid var(--color-border-default);
+    margin-top: var(--space-xl);
+    padding-top: var(--space-lg);
   }
 
-  .dangerous .danger {
-    margin-left: 0;
+  .naming .row {
+    align-items: flex-end;
+  }
+
+  .naming :global(.grow) {
+    flex: 1;
+    min-width: 12rem;
   }
 </style>

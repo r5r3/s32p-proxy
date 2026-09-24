@@ -1,42 +1,31 @@
-<!-- The page shape: something in the middle, under the site's logo and above
-     whatever the site says about itself.
-     `wide` is for a page that is a list rather than a paragraph — the profile
-     page's keys do not fit in a measure meant for prose. -->
+<!-- The shell for a page that is one short thing (design §6.4): signing in, a
+     refusal, a wrong address. Centred in the viewport, because there is nothing
+     below the fold and nothing that grows.
+
+     Everything that is a list uses `Page` instead. Both shells existed as this
+     one file until 2026-09-24, which is why a bucket list used to float in the
+     middle of the screen. -->
 <script lang="ts">
   import type { Snippet } from "svelte";
 
   import LanguageChoice from "./LanguageChoice.svelte";
   import { t } from "./i18n.svelte";
   import { intercept } from "./router.svelte";
-  import { endSession, session } from "./session.svelte";
   import { siteStrings } from "./site.svelte";
 
-  let { children, wide = false }: { children: Snippet; wide?: boolean } = $props();
+  let { children }: { children: Snippet } = $props();
 
   const site = $derived(siteStrings());
 </script>
 
 <main>
-  <header>
+  <a class="mark" href="/" onclick={intercept}>
     <!-- Served from /theme/, with per-file fallback to the built-in mark, and
          as an image: an SVG is never inlined into this document (§6.2). -->
     <img src="/theme/logo.svg" alt={site.product_name ?? t("app.name")} height="32" />
+  </a>
 
-    <!-- The only navigation phase 2 needs: who you are, the one page there is,
-         and the way out. -->
-    {#if session.user !== null}
-      <nav>
-        <span class="who">{session.user.username}</span>
-        <a href="/" onclick={intercept}>{t("nav.buckets")}</a>
-        <a href="/browse" onclick={intercept}>{t("nav.browse")}</a>
-        <a href="/getting-started" onclick={intercept}>{t("nav.start")}</a>
-        <a href="/profile" onclick={intercept}>{t("nav.keys")}</a>
-        <button type="button" onclick={endSession}>{t("nav.signOut")}</button>
-      </nav>
-    {/if}
-  </header>
-
-  <div class="card" class:wide>
+  <div class="card">
     {@render children()}
   </div>
 
@@ -63,74 +52,46 @@
     flex-direction: column;
     justify-content: center;
     min-height: 100dvh;
-    padding: var(--space-5);
+    padding: var(--space-xl);
   }
 
-  header {
-    align-items: center;
+  .mark {
     display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-4);
-    justify-content: center;
-    padding-bottom: var(--space-5);
-  }
-
-  nav {
-    align-items: baseline;
-    display: flex;
-    font-size: var(--text-sm);
-    gap: var(--space-4);
-  }
-
-  .who {
-    color: var(--color-text-muted);
-  }
-
-  nav button {
-    background: none;
-    border: none;
-    color: var(--color-accent);
-    cursor: pointer;
-    font: inherit;
-    padding: 0;
-    text-decoration: underline;
+    padding-bottom: var(--space-xl);
   }
 
   .card {
-    background: var(--color-surface);
-    border: 1px solid var(--color-border);
-    border-radius: var(--radius-lg);
-    box-shadow: var(--shadow-card);
+    background: var(--color-bg-default);
+    border: var(--border-width) solid var(--color-border-default);
+    border-radius: var(--radius-large);
+    box-shadow: var(--shadow-resting-small);
     max-width: var(--measure);
-    padding: var(--space-6);
+    padding: var(--space-xxl);
     width: 100%;
   }
 
-  .wide {
-    max-width: var(--measure-wide);
-  }
-
   footer {
+    align-items: center;
     display: flex;
     flex-direction: column;
-    gap: var(--space-2);
-    padding-top: var(--space-4);
+    gap: var(--space-sm);
+    padding-top: var(--space-lg);
     text-align: center;
   }
 
   .site {
-    color: var(--color-text-muted);
-    font-size: var(--text-sm);
+    color: var(--color-fg-muted);
+    font-size: var(--text-size-caption);
     margin: 0;
   }
 
   .links {
     display: flex;
-    gap: var(--space-4);
+    gap: var(--space-lg);
     justify-content: center;
   }
 
   .links a {
-    font-size: var(--text-sm);
+    font-size: var(--text-size-caption);
   }
 </style>

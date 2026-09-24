@@ -6,6 +6,7 @@
 <script lang="ts">
   import { untrack } from "svelte";
 
+  import Button from "./Button.svelte";
   import type { BucketEntry } from "./buckets";
   import { t } from "./i18n.svelte";
 
@@ -93,24 +94,22 @@
     {/if}
 
     <div class="actions">
-      <button type="button" class="quiet" onclick={oncancel} disabled={busy}>
-        {t("profile.cancel")}
-      </button>
-      <button type="submit" disabled={busy}>{t("profile.save")}</button>
+      <Button onclick={oncancel} disabled={busy}>{t("profile.cancel")}</Button>
+      <Button type="submit" variant="primary" disabled={busy} {busy}>{t("profile.save")}</Button>
     </div>
   </form>
 </dialog>
 
 <style>
   dialog {
-    background: var(--color-surface);
-    border: 1px solid var(--color-border);
-    border-radius: var(--radius-lg);
-    box-shadow: var(--shadow-raised);
-    color: var(--color-text);
+    background: var(--color-bg-default);
+    border: var(--border-width) solid var(--color-border-default);
+    border-radius: var(--radius-large);
+    box-shadow: var(--shadow-floating-medium);
+    color: var(--color-fg-default);
     max-width: var(--measure);
-    padding: var(--space-5);
-    width: calc(100% - var(--space-6));
+    padding: var(--space-xl);
+    width: calc(100% - var(--space-xxl));
   }
 
   dialog::backdrop {
@@ -118,26 +117,26 @@
   }
 
   h2 {
-    font-size: var(--text-lg);
+    font-size: var(--text-size-title);
   }
 
   .why,
   .hint {
-    color: var(--color-text-muted);
-    font-size: var(--text-sm);
+    color: var(--color-fg-muted);
+    font-size: var(--text-size-caption);
   }
 
   .choice {
     display: block;
-    margin-bottom: var(--space-2);
+    margin-bottom: var(--space-sm);
   }
 
   ul {
     list-style: none;
-    margin: var(--space-3) 0 0;
+    margin: var(--space-md) 0 0;
     max-height: 40vh;
     overflow-y: auto;
-    padding: 0 0 0 var(--space-5);
+    padding: 0 0 0 var(--space-xl);
   }
 
   .dimmed {
@@ -145,48 +144,22 @@
   }
 
   li {
-    margin-bottom: var(--space-1);
+    margin-bottom: var(--space-xs);
   }
 
   .problem {
-    background: var(--color-danger-quiet);
-    border-radius: var(--radius-sm);
-    color: var(--color-danger);
-    margin: var(--space-3) 0 0;
-    padding: var(--space-2) var(--space-3);
+    background: var(--color-bg-danger-muted);
+    border-radius: var(--radius-default);
+    color: var(--color-fg-danger);
+    margin: var(--space-md) 0 0;
+    padding: var(--space-sm) var(--space-md);
   }
 
   .actions {
     display: flex;
-    gap: var(--space-3);
+    gap: var(--space-md);
     justify-content: flex-end;
-    margin-top: var(--space-5);
+    margin-top: var(--space-xl);
   }
 
-  button {
-    background: var(--color-accent);
-    border: none;
-    border-radius: var(--radius-sm);
-    color: var(--color-text-inverted);
-    cursor: pointer;
-    font: inherit;
-    font-weight: 600;
-    padding: var(--space-2) var(--space-4);
-  }
-
-  button:hover:not(:disabled) {
-    background: var(--color-accent-hover);
-  }
-
-  .quiet {
-    background: none;
-    border: 1px solid var(--color-border-strong);
-    color: var(--color-text);
-    font-weight: 400;
-  }
-
-  button:disabled {
-    cursor: progress;
-    opacity: 0.7;
-  }
 </style>

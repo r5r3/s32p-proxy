@@ -8,7 +8,9 @@
      a rotation is never on this page; it is handed to §7.4's view, which is the
      only place one is ever shown. -->
 <script lang="ts">
-  import Card from "../lib/Card.svelte";
+  import Button from "../lib/Button.svelte";
+  import Field from "../lib/Field.svelte";
+  import Page from "../lib/Page.svelte";
   import PasswordPrompt from "../lib/PasswordPrompt.svelte";
   import ScopeEditor from "../lib/ScopeEditor.svelte";
   import { day, moment } from "../lib/format";
@@ -124,7 +126,7 @@
   }
 </script>
 
-<Card wide>
+<Page>
   <h1>{t("profile.heading")}</h1>
 
   {#if !store.known}
@@ -164,15 +166,15 @@
           </dl>
 
           <div class="actions">
-            <button type="button" onclick={() => (asking = { what: "rotate", key })}>
+            <Button size="small" onclick={() => (asking = { what: "rotate", key })}>
               {t("profile.rotate")}
-            </button>
-            <button type="button" onclick={() => (asking = { what: "scope", key })}>
+            </Button>
+            <Button size="small" onclick={() => (asking = { what: "scope", key })}>
               {t("profile.scope")}
-            </button>
-            <button type="button" class="danger" onclick={() => (asking = { what: "delete", key })}>
+            </Button>
+            <Button size="small" variant="danger" onclick={() => (asking = { what: "delete", key })}>
               {t("profile.delete")}
-            </button>
+            </Button>
           </div>
         </li>
       {/each}
@@ -180,14 +182,14 @@
 
     <p class="muted hint">{t("profile.lastUsedHint")}</p>
 
-    <button type="button" class="action" disabled={full} onclick={() => (asking = { what: "create" })}>
+    <Button variant="primary" class="create" disabled={full} onclick={() => (asking = { what: "create" })}>
       {t("profile.create")}
-    </button>
+    </Button>
     {#if full}
       <p class="muted hint">{t("profile.full", { max: held.max_keys })}</p>
     {/if}
   {/if}
-</Card>
+</Page>
 
 {#if asking?.what === "create"}
   <PasswordPrompt
@@ -198,15 +200,19 @@
     onconfirm={create}
     oncancel={close}
   >
-    <label for="suffix">{t("profile.suffix")}</label>
-    <input id="suffix" bind:value={suffix} autocapitalize="none" spellcheck="false" />
-    <p class="suffix-hint">
-      {t("profile.suffixHint", {
+    <Field
+      id="suffix"
+      class="suffix"
+      label={t("profile.suffix")}
+      hint={t("profile.suffixHint", {
         example: suffix.trim() === ""
           ? (session.user?.username ?? "")
           : `${session.user?.username ?? ""}-${suffix.trim()}`,
       })}
-    </p>
+      bind:value={suffix}
+      autocapitalize="none"
+      spellcheck="false"
+    />
   </PasswordPrompt>
 {:else if asking?.what === "rotate"}
   {@const key = asking.key}
@@ -243,63 +249,63 @@
 
 <style>
   .muted {
-    color: var(--color-text-muted);
-    font-size: var(--text-sm);
+    color: var(--color-fg-muted);
+    font-size: var(--text-size-caption);
   }
 
   .hint {
-    margin-top: var(--space-4);
+    margin-top: var(--space-lg);
   }
 
   .problem {
-    background: var(--color-danger-quiet);
-    border-radius: var(--radius-sm);
-    color: var(--color-danger);
-    padding: var(--space-2) var(--space-3);
+    background: var(--color-bg-danger-muted);
+    border-radius: var(--radius-default);
+    color: var(--color-fg-danger);
+    padding: var(--space-sm) var(--space-md);
   }
 
   .keys {
     list-style: none;
-    margin: var(--space-5) 0 0;
+    margin: var(--space-xl) 0 0;
     padding: 0;
   }
 
   .key {
-    border-top: 1px solid var(--color-border);
-    padding: var(--space-4) 0;
+    border-top: var(--border-width) solid var(--color-border-muted);
+    padding: var(--space-lg) 0;
   }
 
   .name {
     align-items: baseline;
     display: flex;
-    gap: var(--space-3);
+    gap: var(--space-md);
   }
 
   h2 {
     font-family: var(--font-mono);
-    font-size: var(--text-base);
+    font-size: var(--text-size-title-small);
     margin: 0;
     word-break: break-all;
   }
 
   .disabled {
-    background: var(--color-danger-quiet);
-    border-radius: var(--radius-sm);
-    color: var(--color-danger);
-    font-size: var(--text-sm);
-    padding: 0 var(--space-2);
+    background: var(--color-bg-danger-muted);
+    border-radius: var(--radius-default);
+    color: var(--color-fg-danger);
+    font-size: var(--text-size-caption);
+    padding: 0 var(--space-sm);
   }
 
   dl {
     display: grid;
-    gap: var(--space-1) var(--space-4);
+    gap: var(--space-xs) var(--space-lg);
     grid-template-columns: max-content 1fr;
-    margin: var(--space-3) 0;
+    margin: var(--space-md) 0;
   }
 
   dt {
-    color: var(--color-text-muted);
-    font-size: var(--text-sm);
+    color: var(--color-fg-muted);
+    font-size: var(--text-size-caption);
   }
 
   dd {
@@ -310,68 +316,14 @@
   .actions {
     display: flex;
     flex-wrap: wrap;
-    gap: var(--space-2);
+    gap: var(--space-sm);
   }
 
-  button {
-    background: none;
-    border: 1px solid var(--color-border-strong);
-    border-radius: var(--radius-sm);
-    color: var(--color-text);
-    cursor: pointer;
-    font: inherit;
-    font-size: var(--text-sm);
-    padding: var(--space-1) var(--space-3);
+  :global(.create) {
+    margin-top: var(--space-xl);
   }
 
-  button:hover:not(:disabled) {
-    background: var(--color-surface-sunken);
-  }
-
-  .danger {
-    border-color: var(--color-danger);
-    color: var(--color-danger);
-  }
-
-  .action {
-    background: var(--color-accent);
-    border-color: var(--color-accent);
-    color: var(--color-text-inverted);
-    font-size: var(--text-base);
-    font-weight: 600;
-    margin-top: var(--space-5);
-    padding: var(--space-2) var(--space-5);
-  }
-
-  .action:hover:not(:disabled) {
-    background: var(--color-accent-hover);
-  }
-
-  .action:disabled {
-    cursor: not-allowed;
-    opacity: 0.6;
-  }
-
-  label {
-    display: block;
-    font-size: var(--text-sm);
-    font-weight: 600;
-    margin-bottom: var(--space-2);
-  }
-
-  #suffix {
-    background: var(--color-surface);
-    border: 1px solid var(--color-border-strong);
-    border-radius: var(--radius-sm);
-    color: var(--color-text);
-    font: inherit;
-    padding: var(--space-2) var(--space-3);
-    width: 100%;
-  }
-
-  .suffix-hint {
-    color: var(--color-text-muted);
-    font-size: var(--text-sm);
-    margin: var(--space-2) 0 var(--space-4);
+  :global(.suffix) {
+    margin-bottom: var(--space-lg);
   }
 </style>

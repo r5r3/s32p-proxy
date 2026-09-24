@@ -9,128 +9,193 @@
  * Sizes, spacings and typefaces are defined once: they do not change with the
  * colour scheme.
  *
- * The default theme has an identity of its own — warm paper and a deep green —
- * rather than a washed-out version of anybody's corporate palette. A public
- * default that looks like a placeholder is a default nobody deploys, and a code
- * path nobody exercises is one that breaks unnoticed.
+ * The names follow GitHub's Primer (design §6.4): a role says what a colour is
+ * *for* — `fg-muted`, `border-emphasis`, `btn-primary-bg` — rather than what it
+ * looks like. That is the half of Primer worth having, because a named decision
+ * is one a page cannot quietly re-invent. Nothing is installed; the primitives
+ * were read and the two dozen roles we use written out here by hand. The
+ * `--color-` prefix stays in front of Primer's role name because `check-theme`
+ * keys the three-palette rule off it.
+ *
+ * The values are ours, not Primer's. The default theme has an identity of its
+ * own — warm paper and a deep green — rather than a washed-out version of
+ * anybody's corporate palette, or a recognisable copy of somebody else's
+ * product. A public default that looks like a placeholder is a default nobody
+ * deploys, and a code path nobody exercises is one that breaks unnoticed.
  */
 
 :root {
-  /* Surfaces, from the page backwards to what sits on top of it. */
-  --color-bg: #f4f3ef;
-  --color-surface: #fffefb;
-  --color-surface-sunken: #eceae3;
-  --color-border: #d8d5cb;
-  --color-border-strong: #b4b0a3;
+  /* --- Canvas: the page, the surfaces on it, the quiet fills inside those. */
+  --color-bg-default: #fffefb;
+  --color-bg-inset: #f4f3ef;
+  --color-bg-muted: #eceae3;
 
-  /* Text. `muted` is for what may be skipped, never for what must be read. */
-  --color-text: #1c2024;
-  --color-text-muted: #5c6168;
-  --color-text-inverted: #fbfdfb;
+  /* --- Text. `muted` is for what may be skipped, never for what must be read.
+   * `on-emphasis` is text on a filled accent or danger ground. */
+  --color-fg-default: #1c2024;
+  --color-fg-muted: #5c6168;
+  --color-fg-on-emphasis: #fbfdfb;
+  --color-fg-accent: #2f6f5e;
+  --color-fg-danger: #9b2c23;
+  --color-fg-success: #2f6f3f;
 
-  /* The one colour that means "this is the action". */
-  --color-accent: #2f6f5e;
-  --color-accent-hover: #255a4c;
-  --color-accent-quiet: #e3efea;
+  /* --- Borders. `muted` separates rows inside a surface, `default` bounds the
+   * surface itself, `emphasis` is for a control you are meant to type into. */
+  --color-border-default: #d8d5cb;
+  --color-border-muted: #e6e3da;
+  --color-border-emphasis: #b4b0a3;
 
-  /* States. Danger is also what a destructive confirmation is built from. */
-  --color-danger: #9b2c23;
-  --color-danger-quiet: #f7e6e4;
-  --color-success: #2f6f3f;
-  --color-success-quiet: #e4efe6;
+  /* --- Status grounds. `muted` is a tinted background behind a message;
+   * `emphasis` is the filled version, which only destructive hover uses. */
+  --color-bg-accent-muted: #e3efea;
+  --color-bg-danger-muted: #f7e6e4;
+  --color-bg-danger-emphasis: #9b2c23;
+  --color-bg-success-muted: #e4efe6;
+
+  /* --- Buttons. Primer's default button is a filled control rather than an
+   * outline, which is what makes a row of them read as one toolbar. */
+  --color-btn-bg: #f4f2ec;
+  --color-btn-bg-hover: #eae7de;
+  --color-btn-primary-bg: #2f6f5e;
+  --color-btn-primary-bg-hover: #255a4c;
+
   --color-focus: #1d6fb8;
 
   /* Behind a modal. A surface like any other, so a theme can darken or lighten
    * it with the rest rather than being stuck with ours. */
   --color-backdrop: rgba(28, 32, 36, 0.4);
 
-  --shadow-card: 0 1px 2px rgba(28, 32, 36, 0.06), 0 4px 12px rgba(28, 32, 36, 0.05);
-  --shadow-raised: 0 2px 6px rgba(28, 32, 36, 0.1), 0 12px 32px rgba(28, 32, 36, 0.12);
+  --shadow-resting-small: 0 1px 1px rgba(28, 32, 36, 0.04), 0 1px 3px rgba(28, 32, 36, 0.06);
+  --shadow-floating-medium: 0 2px 6px rgba(28, 32, 36, 0.1), 0 12px 32px rgba(28, 32, 36, 0.12);
 
-  /* Typography. The stacks are system faces: a licensed corporate typeface is
-   * a deployment artifact and belongs in the theme directory, never here. */
+  /* --- Typography. The stacks are system faces: a licensed corporate typeface
+   * is a deployment artifact and belongs in the theme directory, never here.
+   * Primer's own stack leads with Mona Sans, which is GitHub's to license, so
+   * what we take is the scale and not the face. */
   --font-body: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
-  --text-sm: 0.8125rem;
-  --text-base: 1rem;
-  --text-lg: 1.25rem;
-  --text-xl: 1.75rem;
-  --line-tight: 1.25;
-  --line-body: 1.6;
 
-  --space-1: 0.25rem;
-  --space-2: 0.5rem;
-  --space-3: 0.75rem;
-  --space-4: 1rem;
-  --space-5: 1.5rem;
-  --space-6: 2rem;
-  --space-7: 3rem;
+  /* Primer's scale. The body size is 14px, not 16: an application is read in
+   * glances rather than in paragraphs, and the tighter size is most of what
+   * makes an interface read as a tool instead of as a brochure. */
+  --text-size-caption: 0.75rem;
+  --text-size-body: 0.875rem;
+  --text-size-body-large: 1rem;
+  --text-size-title-small: 1rem;
+  --text-size-title: 1.25rem;
+  --text-size-title-large: 2rem;
 
-  --radius-sm: 4px;
-  --radius-md: 8px;
-  --radius-lg: 14px;
+  --text-weight-normal: 400;
+  --text-weight-medium: 500;
+  --text-weight-semibold: 600;
+
+  --text-lineHeight-tight: 1.25;
+  --text-lineHeight-snug: 1.375;
+  --text-lineHeight-normal: 1.5;
+  --text-lineHeight-relaxed: 1.625;
+
+  /* Primer's spacing scale, which stops at 24px. `xxl` is ours, for the page
+   * gutter and a card's padding — the two places a 24px ceiling is too tight. */
+  --space-xxs: 0.125rem;
+  --space-xs: 0.25rem;
+  --space-sm: 0.5rem;
+  --space-md: 0.75rem;
+  --space-lg: 1rem;
+  --space-xl: 1.5rem;
+  --space-xxl: 2rem;
+
+  --radius-small: 0.1875rem;
+  --radius-default: 0.375rem;
+  --radius-large: 0.75rem;
+  --radius-full: 624.9375rem;
+
+  --border-width: 0.0625rem;
+  --border-width-thick: 0.125rem;
+  --focus-outline-width: 0.125rem;
+  --focus-outline-offset: -0.125rem;
 
   /* Long German compounds need the room; prose stops being readable past it. */
   --measure: 62ch;
   /* For a page that is a list rather than a paragraph, where the limit is the
    * screen and not the eye. */
   --measure-wide: 56rem;
+
+  /* Primer's breakpoints, for reference and for a theme to read. A custom
+   * property cannot be used inside `@media`, so the components repeat these as
+   * literals; this is the list they are repeating. */
+  --breakpoint-small: 34rem;
+  --breakpoint-medium: 48rem;
+  --breakpoint-large: 63.25rem;
 }
 
 @media (prefers-color-scheme: dark) {
   /* Guarded, so that an explicit light choice wins over the browser's
    * preference. The `[data-theme="dark"]` block below is the mirror of it. */
   :root:not([data-theme="light"]) {
-    --color-bg: #14171b;
-    --color-surface: #1b1f25;
-    --color-surface-sunken: #101317;
-    --color-border: #2c323a;
-    --color-border-strong: #454d57;
+    --color-bg-default: #1b1f25;
+    --color-bg-inset: #14171b;
+    --color-bg-muted: #101317;
 
-    --color-text: #e9ecef;
-    --color-text-muted: #a0a8b2;
-    --color-text-inverted: #12161a;
+    --color-fg-default: #e9ecef;
+    --color-fg-muted: #a0a8b2;
+    --color-fg-on-emphasis: #fbfdfb;
+    --color-fg-accent: #63bda5;
+    --color-fg-danger: #e2867c;
+    --color-fg-success: #7cc08d;
 
-    --color-accent: #63bda5;
-    --color-accent-hover: #7bcfb8;
-    --color-accent-quiet: #1c2b28;
+    --color-border-default: #2c323a;
+    --color-border-muted: #23282f;
+    --color-border-emphasis: #454d57;
 
-    --color-danger: #e2867c;
-    --color-danger-quiet: #2c1c1a;
-    --color-success: #7cc08d;
-    --color-success-quiet: #1b2a1f;
+    --color-bg-accent-muted: #1c2b28;
+    --color-bg-danger-muted: #2c1c1a;
+    --color-bg-danger-emphasis: #b8443a;
+    --color-bg-success-muted: #1b2a1f;
+
+    --color-btn-bg: #22272e;
+    --color-btn-bg-hover: #2b3038;
+    --color-btn-primary-bg: #2f7d67;
+    --color-btn-primary-bg-hover: #38927a;
+
     --color-focus: #6cb3ef;
 
     --color-backdrop: rgba(0, 0, 0, 0.6);
 
-    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.5), 0 4px 12px rgba(0, 0, 0, 0.35);
-    --shadow-raised: 0 2px 6px rgba(0, 0, 0, 0.55), 0 12px 32px rgba(0, 0, 0, 0.45);
+    --shadow-resting-small: 0 1px 1px rgba(0, 0, 0, 0.4), 0 1px 3px rgba(0, 0, 0, 0.3);
+    --shadow-floating-medium: 0 2px 6px rgba(0, 0, 0, 0.55), 0 12px 32px rgba(0, 0, 0, 0.45);
   }
 }
 
 :root[data-theme="dark"] {
-  --color-bg: #14171b;
-  --color-surface: #1b1f25;
-  --color-surface-sunken: #101317;
-  --color-border: #2c323a;
-  --color-border-strong: #454d57;
+  --color-bg-default: #1b1f25;
+  --color-bg-inset: #14171b;
+  --color-bg-muted: #101317;
 
-  --color-text: #e9ecef;
-  --color-text-muted: #a0a8b2;
-  --color-text-inverted: #12161a;
+  --color-fg-default: #e9ecef;
+  --color-fg-muted: #a0a8b2;
+  --color-fg-on-emphasis: #fbfdfb;
+  --color-fg-accent: #63bda5;
+  --color-fg-danger: #e2867c;
+  --color-fg-success: #7cc08d;
 
-  --color-accent: #63bda5;
-  --color-accent-hover: #7bcfb8;
-  --color-accent-quiet: #1c2b28;
+  --color-border-default: #2c323a;
+  --color-border-muted: #23282f;
+  --color-border-emphasis: #454d57;
 
-  --color-danger: #e2867c;
-  --color-danger-quiet: #2c1c1a;
-  --color-success: #7cc08d;
-  --color-success-quiet: #1b2a1f;
+  --color-bg-accent-muted: #1c2b28;
+  --color-bg-danger-muted: #2c1c1a;
+  --color-bg-danger-emphasis: #b8443a;
+  --color-bg-success-muted: #1b2a1f;
+
+  --color-btn-bg: #22272e;
+  --color-btn-bg-hover: #2b3038;
+  --color-btn-primary-bg: #2f7d67;
+  --color-btn-primary-bg-hover: #38927a;
+
   --color-focus: #6cb3ef;
 
   --color-backdrop: rgba(0, 0, 0, 0.6);
 
-  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.5), 0 4px 12px rgba(0, 0, 0, 0.35);
-  --shadow-raised: 0 2px 6px rgba(0, 0, 0, 0.55), 0 12px 32px rgba(0, 0, 0, 0.45);
+  --shadow-resting-small: 0 1px 1px rgba(0, 0, 0, 0.4), 0 1px 3px rgba(0, 0, 0, 0.3);
+  --shadow-floating-medium: 0 2px 6px rgba(0, 0, 0, 0.55), 0 12px 32px rgba(0, 0, 0, 0.45);
 }

@@ -28,6 +28,6 @@
 
 <style>
   .hint {
-    color: var(--color-text-muted);
+    color: var(--color-fg-muted);
   }
 </style>

@@ -17,7 +17,9 @@
 
      One call per expansion, never one per row (§7.0). -->
 <script lang="ts">
-  import Card from "../lib/Card.svelte";
+  import Button from "../lib/Button.svelte";
+  import Field from "../lib/Field.svelte";
+  import Page from "../lib/Page.svelte";
   import PasswordPrompt from "../lib/PasswordPrompt.svelte";
   import TreeNode from "../lib/TreeNode.svelte";
   import { type BrowseVia, register } from "../lib/browse";
@@ -118,12 +120,12 @@
   }
 </script>
 
-<Card wide>
+<Page>
   <div class="head">
     <h1>{t("browse.heading")}</h1>
-    <button type="button" onclick={() => void refreshTree()} disabled={tree.loadingRoots}>
+    <Button size="small" onclick={() => void refreshTree()} disabled={tree.loadingRoots} busy={tree.loadingRoots}>
       {tree.loadingRoots ? t("buckets.refreshing") : t("buckets.refresh")}
-    </button>
+    </Button>
   </div>
 
   {#if made !== null}
@@ -136,10 +138,16 @@
   {/if}
 
   <form class="jump" onsubmit={goTo}>
-    <label for="jump">{t("browse.jump")}</label>
     <div class="row">
-      <input id="jump" bind:value={jump} placeholder="/scratch/users/you" spellcheck="false" />
-      <button type="submit" disabled={jumping}>{t("browse.go")}</button>
+      <Field
+        id="jump"
+        class="grow"
+        label={t("browse.jump")}
+        bind:value={jump}
+        placeholder="/scratch/users/you"
+        spellcheck="false"
+      />
+      <Button type="submit" disabled={jumping} busy={jumping}>{t("browse.go")}</Button>
     </div>
     {#if jumpProblem !== null}
       <p class="problem" role="alert">{jumpProblem}</p>
@@ -181,7 +189,7 @@
       </li>
     {/each}
   </ul>
-</Card>
+</Page>
 
 {#if asking !== null}
   {@const where = asking}
@@ -197,78 +205,65 @@
     }}
   >
     <p class="muted"><code>{where.path}</code></p>
-    <label for="bucket-name">{t("register.name.label")}</label>
-    <input id="bucket-name" bind:value={name} autocapitalize="none" spellcheck="false" />
-    <p class="muted rule">{t("register.name.rule")}</p>
+    <Field
+      id="bucket-name"
+      label={t("register.name.label")}
+      hint={t("register.name.rule")}
+      bind:value={name}
+      autocapitalize="none"
+      spellcheck="false"
+    />
   </PasswordPrompt>
 {/if}
 
 <style>
   .muted,
   .why {
-    color: var(--color-text-muted);
-    font-size: var(--text-sm);
+    color: var(--color-fg-muted);
+    font-size: var(--text-size-caption);
   }
 
   .problem {
-    background: var(--color-danger-quiet);
-    border-radius: var(--radius-sm);
-    color: var(--color-danger);
-    margin: var(--space-2) 0 0;
-    padding: var(--space-2) var(--space-3);
+    background: var(--color-bg-danger-muted);
+    border-radius: var(--radius-default);
+    color: var(--color-fg-danger);
+    margin: var(--space-sm) 0 0;
+    padding: var(--space-sm) var(--space-md);
   }
 
   .made {
-    background: var(--color-success-quiet);
-    border-radius: var(--radius-sm);
-    color: var(--color-success);
-    padding: var(--space-3);
+    background: var(--color-bg-success-muted);
+    border-radius: var(--radius-default);
+    color: var(--color-fg-success);
+    padding: var(--space-md);
   }
 
   .head {
     align-items: baseline;
     display: flex;
-    gap: var(--space-4);
+    gap: var(--space-lg);
     justify-content: space-between;
   }
 
-  .head button {
-    background: none;
-    border: 1px solid var(--color-border-strong);
-    border-radius: var(--radius-sm);
-    color: var(--color-text);
-    cursor: pointer;
-    font: inherit;
-    font-size: var(--text-sm);
-    padding: var(--space-1) var(--space-3);
-  }
-
   .jump {
-    margin-bottom: var(--space-5);
-  }
-
-  .jump label {
-    display: block;
-    font-size: var(--text-sm);
-    font-weight: 600;
-    margin-bottom: var(--space-2);
+    margin-bottom: var(--space-xl);
   }
 
   .row {
     align-items: baseline;
     display: flex;
     flex-wrap: wrap;
-    gap: var(--space-3);
+    gap: var(--space-md);
   }
 
-  input {
-    background: var(--color-surface);
-    border: 1px solid var(--color-border-strong);
-    border-radius: var(--radius-sm);
-    color: var(--color-text);
-    font: inherit;
-    padding: var(--space-2) var(--space-3);
-    width: 100%;
+  /* The field takes the room; the button stays its own width. */
+  .jump .row {
+    align-items: flex-end;
+  }
+
+  .jump :global(.grow) {
+    flex: 1;
+    min-width: 14rem;
   }
 
   .roots {
@@ -278,17 +273,17 @@
   }
 
   .roots > li {
-    border-top: 1px solid var(--color-border);
-    padding: var(--space-3) 0;
+    border-top: var(--border-width) solid var(--color-border-default);
+    padding: var(--space-md) 0;
   }
 
   .twist {
     background: none;
     border: none;
-    color: var(--color-accent);
+    color: var(--color-fg-accent);
     cursor: pointer;
     font: inherit;
-    font-weight: 600;
+    font-weight: var(--text-weight-semibold);
     padding: 0;
     text-align: left;
   }
@@ -298,29 +293,9 @@
   }
 
   .path {
-    color: var(--color-text-muted);
-    font-size: var(--text-sm);
+    color: var(--color-fg-muted);
+    font-size: var(--text-size-caption);
     overflow-wrap: anywhere;
   }
 
-  button[type="submit"] {
-    background: none;
-    border: 1px solid var(--color-border-strong);
-    border-radius: var(--radius-sm);
-    color: var(--color-text);
-    cursor: pointer;
-    font: inherit;
-    padding: var(--space-2) var(--space-4);
-  }
-
-  label {
-    display: block;
-    font-size: var(--text-sm);
-    font-weight: 600;
-    margin-bottom: var(--space-2);
-  }
-
-  .rule {
-    margin: var(--space-2) 0 var(--space-4);
-  }
 </style>

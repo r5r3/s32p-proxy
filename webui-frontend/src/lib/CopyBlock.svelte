@@ -5,6 +5,7 @@
      attribute — so selecting and copying it by hand works when the clipboard
      API does not, which is what the fallback line says. -->
 <script lang="ts">
+  import Button from "./Button.svelte";
   import { t } from "./i18n.svelte";
 
   let { label, text }: { label: string; text: string } = $props();
@@ -26,9 +27,9 @@
 <div class="block">
   <div class="head">
     <span class="label">{label}</span>
-    <button type="button" onclick={copy}>
+    <Button size="small" onclick={copy}>
       {state === "copied" ? t("secret.copied") : t("secret.copy")}
-    </button>
+    </Button>
   </div>
   <pre><code>{text}</code></pre>
   {#if state === "failed"}
@@ -38,44 +39,29 @@
 
 <style>
   .block {
-    margin-bottom: var(--space-4);
+    margin-bottom: var(--space-lg);
   }
 
   .head {
     align-items: baseline;
     display: flex;
-    gap: var(--space-3);
+    gap: var(--space-md);
     justify-content: space-between;
   }
 
   .label {
-    color: var(--color-text-muted);
+    color: var(--color-fg-muted);
     font-family: var(--font-mono);
-    font-size: var(--text-sm);
-  }
-
-  button {
-    background: none;
-    border: 1px solid var(--color-border-strong);
-    border-radius: var(--radius-sm);
-    color: var(--color-text);
-    cursor: pointer;
-    font: inherit;
-    font-size: var(--text-sm);
-    padding: var(--space-1) var(--space-3);
-  }
-
-  button:hover {
-    background: var(--color-surface-sunken);
+    font-size: var(--text-size-caption);
   }
 
   pre {
-    background: var(--color-surface-sunken);
-    border: 1px solid var(--color-border);
-    border-radius: var(--radius-sm);
-    margin: var(--space-2) 0 0;
+    background: var(--color-bg-muted);
+    border: var(--border-width) solid var(--color-border-default);
+    border-radius: var(--radius-default);
+    margin: var(--space-sm) 0 0;
     overflow-x: auto;
-    padding: var(--space-3);
+    padding: var(--space-md);
   }
 
   code {
@@ -85,8 +71,8 @@
   }
 
   .failed {
-    color: var(--color-danger);
-    font-size: var(--text-sm);
-    margin: var(--space-2) 0 0;
+    color: var(--color-fg-danger);
+    font-size: var(--text-size-caption);
+    margin: var(--space-sm) 0 0;
   }
 </style>

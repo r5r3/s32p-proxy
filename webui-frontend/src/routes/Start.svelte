@@ -7,7 +7,7 @@
      because the two sentences it carries about what this product does are
      worth being able to go back to. -->
 <script lang="ts">
-  import Card from "../lib/Card.svelte";
+  import Page from "../lib/Page.svelte";
   import GettingStarted from "../lib/GettingStarted.svelte";
   import { t } from "../lib/i18n.svelte";
   import { session } from "../lib/session.svelte";
@@ -22,7 +22,7 @@
   const list = $derived(steps(store.keys, store.buckets));
 </script>
 
-<Card wide>
+<Page>
   <h1>{t("start.heading")}</h1>
 
   {#if store.trouble !== null}
@@ -35,20 +35,20 @@
     {/if}
     <GettingStarted steps={list} />
   {/if}
-</Card>
+</Page>
 
 <style>
   .problem {
-    background: var(--color-danger-quiet);
-    border-radius: var(--radius-sm);
-    color: var(--color-danger);
-    padding: var(--space-2) var(--space-3);
+    background: var(--color-bg-danger-muted);
+    border-radius: var(--radius-default);
+    color: var(--color-fg-danger);
+    padding: var(--space-sm) var(--space-md);
   }
 
   .settled {
-    background: var(--color-success-quiet);
-    border-radius: var(--radius-sm);
-    color: var(--color-success);
-    padding: var(--space-3);
+    background: var(--color-bg-success-muted);
+    border-radius: var(--radius-default);
+    color: var(--color-fg-success);
+    padding: var(--space-md);
   }
 </style>

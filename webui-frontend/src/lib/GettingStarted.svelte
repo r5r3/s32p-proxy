@@ -73,77 +73,83 @@
 <style>
   ol {
     margin: 0;
-    padding-left: var(--space-5);
+    padding-left: var(--space-xl);
   }
 
   li {
-    margin-bottom: var(--space-5);
+    margin-bottom: var(--space-xl);
   }
 
   .done {
-    color: var(--color-text-muted);
+    color: var(--color-fg-muted);
   }
 
   h3 {
     align-items: baseline;
     display: flex;
     flex-wrap: wrap;
-    font-size: var(--text-base);
-    gap: var(--space-3);
-    margin-bottom: var(--space-2);
+    font-size: var(--text-size-body);
+    gap: var(--space-md);
+    margin-bottom: var(--space-sm);
   }
 
   .state {
-    background: var(--color-surface-sunken);
-    border-radius: var(--radius-sm);
-    color: var(--color-text-muted);
-    font-size: var(--text-sm);
-    font-weight: 400;
-    padding: 0 var(--space-2);
+    background: var(--color-bg-muted);
+    border-radius: var(--radius-default);
+    color: var(--color-fg-muted);
+    font-size: var(--text-size-caption);
+    font-weight: var(--text-weight-normal);
+    padding: 0 var(--space-sm);
   }
 
   .is-done {
-    background: var(--color-success-quiet);
-    color: var(--color-success);
+    background: var(--color-bg-success-muted);
+    color: var(--color-fg-success);
   }
 
   p {
-    margin-bottom: var(--space-2);
+    margin-bottom: var(--space-sm);
   }
 
   .load-bearing {
-    background: var(--color-accent-quiet);
-    border-radius: var(--radius-sm);
-    padding: var(--space-3);
+    background: var(--color-bg-accent-muted);
+    border-radius: var(--radius-default);
+    padding: var(--space-md);
   }
 
   .elsewhere {
-    color: var(--color-text-muted);
-    font-size: var(--text-sm);
-    margin-top: var(--space-3);
+    color: var(--color-fg-muted);
+    font-size: var(--text-size-caption);
+    margin-top: var(--space-md);
   }
 
   pre {
-    background: var(--color-surface-sunken);
-    border: 1px solid var(--color-border);
-    border-radius: var(--radius-sm);
+    background: var(--color-bg-muted);
+    border: var(--border-width) solid var(--color-border-default);
+    border-radius: var(--radius-default);
     margin: 0;
     overflow-x: auto;
-    padding: var(--space-2) var(--space-3);
+    padding: var(--space-sm) var(--space-md);
   }
 
+  /* A link, not a button — it navigates — but it is the step's one action, so
+     it wears `Button`'s primary clothes and has to match them exactly. */
   .action {
-    background: var(--color-accent);
-    border-radius: var(--radius-sm);
-    color: var(--color-text-inverted);
-    display: inline-block;
-    font-weight: 600;
-    margin-top: var(--space-2);
-    padding: var(--space-2) var(--space-4);
-    text-decoration: none;
+    align-items: center;
+    background: var(--color-btn-primary-bg);
+    border: var(--border-width) solid transparent;
+    border-radius: var(--radius-default);
+    color: var(--color-fg-on-emphasis);
+    display: inline-flex;
+    font-weight: var(--text-weight-medium);
+    line-height: var(--text-lineHeight-tight);
+    margin-top: var(--space-sm);
+    min-height: 2rem;
+    padding: 0 var(--space-md);
   }
 
   .action:hover {
-    background: var(--color-accent-hover);
+    background: var(--color-btn-primary-bg-hover);
+    text-decoration: none;
   }
 </style>

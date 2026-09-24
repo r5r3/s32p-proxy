@@ -167,27 +167,35 @@
     position: relative;
   }
 
+  /* A combobox, so it keeps its own markup — but it has to be the same object
+     as `Field`'s input to the eye, or one form has two kinds of text box. */
   input {
-    background: var(--color-surface);
-    border: 1px solid var(--color-border-strong);
-    border-radius: var(--radius-sm);
-    color: var(--color-text);
+    background: var(--color-bg-default);
+    border: var(--border-width) solid var(--color-border-emphasis);
+    border-radius: var(--radius-default);
+    color: var(--color-fg-default);
     font: inherit;
-    padding: var(--space-2) var(--space-3);
+    font-size: var(--text-size-body);
+    min-height: 2rem;
+    padding: 0 var(--space-md);
     width: 100%;
   }
 
+  input:focus-visible {
+    outline-offset: var(--focus-outline-offset);
+  }
+
   ul {
-    background: var(--color-surface);
-    border: 1px solid var(--color-border-strong);
-    border-radius: var(--radius-sm);
-    box-shadow: var(--shadow-raised);
+    background: var(--color-bg-default);
+    border: var(--border-width) solid var(--color-border-emphasis);
+    border-radius: var(--radius-default);
+    box-shadow: var(--shadow-floating-medium);
     left: 0;
     list-style: none;
-    margin: var(--space-1) 0 0;
+    margin: var(--space-xs) 0 0;
     max-height: 15rem;
     overflow-y: auto;
-    padding: var(--space-1);
+    padding: var(--space-xs);
     position: absolute;
     right: 0;
     top: 100%;
@@ -195,25 +203,25 @@
   }
 
   li {
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius-default);
     cursor: pointer;
     display: flex;
-    gap: var(--space-3);
+    gap: var(--space-md);
     justify-content: space-between;
-    padding: var(--space-2) var(--space-3);
+    padding: var(--space-sm) var(--space-md);
   }
 
   li.active {
-    background: var(--color-accent-quiet);
+    background: var(--color-bg-accent-muted);
   }
 
   .name {
     font-family: var(--font-mono);
-    font-size: var(--text-sm);
+    font-size: var(--text-size-caption);
   }
 
   .display {
-    color: var(--color-text-muted);
-    font-size: var(--text-sm);
+    color: var(--color-fg-muted);
+    font-size: var(--text-size-caption);
   }
 </style>

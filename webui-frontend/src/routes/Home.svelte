@@ -12,7 +12,9 @@
      here is a line pointing at it for somebody who has not finished, so a new
      account does not land on an empty list with nowhere to go. -->
 <script lang="ts">
-  import Card from "../lib/Card.svelte";
+  import Button from "../lib/Button.svelte";
+  import Field from "../lib/Field.svelte";
+  import Page from "../lib/Page.svelte";
   import type { BucketEntry, ConflictEntry, NameSource } from "../lib/buckets";
   import { t } from "../lib/i18n.svelte";
   import { ordered, reaching } from "../lib/reach";
@@ -91,14 +93,14 @@
 {:else if session.user === null}
   <Login />
 {:else}
-  <Card wide>
+  <Page>
     <div class="head">
       <h1>{t("buckets.heading")}</h1>
       <!-- Somebody else's share can appear here with no action by the person
            looking at it (§7.0). A button is honest; polling would not be. -->
-      <button type="button" onclick={() => void load()} disabled={store.loading}>
+      <Button size="small" onclick={() => void load()} disabled={store.loading} busy={store.loading}>
         {store.loading ? t("buckets.refreshing") : t("buckets.refresh")}
-      </button>
+      </Button>
     </div>
 
     {#if store.trouble !== null}
@@ -169,15 +171,18 @@
               <!-- Inline, as §7.3 asks: the name is the only thing to decide
                    and the page should not send anybody elsewhere to decide it. -->
               <form onsubmit={(event) => void rename(event, conflict.bucket_id)}>
-                <label for="rename-{conflict.bucket_id}">{t("buckets.giveAName")}</label>
                 <div class="rename">
-                  <input
+                  <Field
                     id="rename-{conflict.bucket_id}"
+                    class="grow"
+                    label={t("buckets.giveAName")}
                     bind:value={names[conflict.bucket_id]}
                     autocapitalize="none"
                     spellcheck="false"
                   />
-                  <button type="submit" disabled={renaming !== null}>{t("alias.save")}</button>
+                  <Button type="submit" disabled={renaming !== null} busy={renaming !== null}>
+                    {t("alias.save")}
+                  </Button>
                 </div>
               </form>
             </li>
@@ -185,124 +190,89 @@
         </ul>
       {/if}
     {/if}
-  </Card>
+  </Page>
 {/if}
 
 <style>
   .head {
     align-items: baseline;
     display: flex;
-    gap: var(--space-4);
+    gap: var(--space-lg);
     justify-content: space-between;
   }
 
   .muted {
-    color: var(--color-text-muted);
+    color: var(--color-fg-muted);
   }
 
   .problem {
-    background: var(--color-danger-quiet);
-    border-radius: var(--radius-sm);
-    color: var(--color-danger);
-    padding: var(--space-2) var(--space-3);
+    background: var(--color-bg-danger-muted);
+    border-radius: var(--radius-default);
+    color: var(--color-fg-danger);
+    padding: var(--space-sm) var(--space-md);
   }
 
   .buckets {
     list-style: none;
-    margin: var(--space-4) 0 0;
+    margin: var(--space-lg) 0 0;
     padding: 0;
   }
 
   li {
-    border-top: 1px solid var(--color-border);
-    padding: var(--space-4) 0;
+    border-top: var(--border-width) solid var(--color-border-muted);
+    padding: var(--space-lg) 0;
   }
 
   .name {
     align-items: baseline;
     display: flex;
     flex-wrap: wrap;
-    gap: var(--space-3);
+    gap: var(--space-md);
   }
 
   h2 {
-    font-size: var(--text-base);
+    font-size: var(--text-size-title-small);
     margin: 0;
     overflow-wrap: anywhere;
   }
 
   .tag {
-    background: var(--color-surface-sunken);
-    border-radius: var(--radius-sm);
-    color: var(--color-text-muted);
-    font-size: var(--text-sm);
-    padding: 0 var(--space-2);
+    background: var(--color-bg-muted);
+    border-radius: var(--radius-default);
+    color: var(--color-fg-muted);
+    font-size: var(--text-size-caption);
+    padding: 0 var(--space-sm);
   }
 
   .needs-name {
-    background: var(--color-accent-quiet);
-    color: var(--color-text);
+    background: var(--color-bg-accent-muted);
+    color: var(--color-fg-default);
   }
 
   .detail {
-    color: var(--color-text-muted);
-    font-size: var(--text-sm);
-    margin: var(--space-2) 0 0;
+    color: var(--color-fg-muted);
+    font-size: var(--text-size-caption);
+    margin: var(--space-sm) 0 0;
   }
 
   .detail code {
     overflow-wrap: anywhere;
   }
 
-  label {
-    color: var(--color-text-muted);
-    display: block;
-    font-size: var(--text-sm);
-    font-weight: 600;
-    margin: var(--space-3) 0 var(--space-2);
-  }
-
   .rename {
+    align-items: flex-end;
     display: flex;
-    gap: var(--space-2);
+    gap: var(--space-sm);
+    margin-top: var(--space-md);
     max-width: var(--measure);
   }
 
-  .rename input {
-    background: var(--color-surface);
-    border: 1px solid var(--color-border-strong);
-    border-radius: var(--radius-sm);
-    color: var(--color-text);
-    font: inherit;
-    padding: var(--space-2) var(--space-3);
-    width: 100%;
-  }
-
-  .rename button {
-    white-space: nowrap;
+  .rename :global(.grow) {
+    flex: 1;
   }
 
   h2 a {
     text-decoration: none;
   }
 
-  button {
-    background: none;
-    border: 1px solid var(--color-border-strong);
-    border-radius: var(--radius-sm);
-    color: var(--color-text);
-    cursor: pointer;
-    font: inherit;
-    font-size: var(--text-sm);
-    padding: var(--space-1) var(--space-3);
-  }
-
-  button:hover:not(:disabled) {
-    background: var(--color-surface-sunken);
-  }
-
-  button:disabled {
-    cursor: progress;
-    opacity: 0.7;
-  }
 </style>

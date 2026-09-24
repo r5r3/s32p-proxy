@@ -5,16 +5,16 @@
  * file, and so that nothing here could ever be mistaken for a site's design.
  */
 :root {
-  --color-accent: #ff00ff;
-  --color-accent-hover: #cc00cc;
+  --color-fg-accent: #ff00ff;
+  --color-btn-primary-bg-hover: #cc00cc;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --color-accent: #ff66ff;
-    --color-accent-hover: #ff99ff;
+    --color-fg-accent: #ff66ff;
+    --color-btn-primary-bg-hover: #ff99ff;
   }
 }
 :root[data-theme="dark"] {
-  --color-accent: #ff66ff;
-  --color-accent-hover: #ff99ff;
+  --color-fg-accent: #ff66ff;
+  --color-btn-primary-bg-hover: #ff99ff;
 }

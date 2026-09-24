@@ -3,7 +3,9 @@
      `admind` and keeps the portal token. Nothing here ever sees a token, and
      the password is not kept after the request that carries it. -->
 <script lang="ts">
+  import Button from "../lib/Button.svelte";
   import Card from "../lib/Card.svelte";
+  import Field from "../lib/Field.svelte";
   import { postJson } from "../lib/api";
   import { t } from "../lib/i18n.svelte";
   import { pending } from "../lib/pending.svelte";
@@ -45,9 +47,9 @@
   <p class="hint">{t("login.hint")}</p>
 
   <form onsubmit={submit}>
-    <label for="username">{t("login.username")}</label>
-    <input
+    <Field
       id="username"
+      label={t("login.username")}
       name="username"
       autocomplete="username"
       autocapitalize="none"
@@ -56,9 +58,9 @@
       bind:value={username}
     />
 
-    <label for="password">{t("login.password")}</label>
-    <input
+    <Field
       id="password"
+      label={t("login.password")}
       name="password"
       type="password"
       autocomplete="current-password"
@@ -70,63 +72,36 @@
       <p class="problem" role="alert">{problem}</p>
     {/if}
 
-    <button type="submit" disabled={busy}>{busy ? t("login.working") : t("login.submit")}</button>
+    <Button type="submit" variant="primary" disabled={busy} {busy} class="submit">
+      {busy ? t("login.working") : t("login.submit")}
+    </Button>
   </form>
 </Card>
 
 <style>
   .hint {
-    color: var(--color-text-muted);
-    font-size: var(--text-sm);
+    color: var(--color-fg-muted);
+    font-size: var(--text-size-caption);
   }
 
   form {
     display: flex;
     flex-direction: column;
-    gap: var(--space-2);
-  }
-
-  label {
-    font-size: var(--text-sm);
-    font-weight: 600;
-    margin-top: var(--space-3);
-  }
-
-  input {
-    background: var(--color-surface);
-    border: 1px solid var(--color-border-strong);
-    border-radius: var(--radius-sm);
-    color: var(--color-text);
-    font: inherit;
-    padding: var(--space-2) var(--space-3);
+    gap: var(--space-lg);
   }
 
   .problem {
-    background: var(--color-danger-quiet);
-    border-radius: var(--radius-sm);
-    color: var(--color-danger);
-    margin: var(--space-3) 0 0;
-    padding: var(--space-2) var(--space-3);
+    background: var(--color-bg-danger-muted);
+    border-radius: var(--radius-default);
+    color: var(--color-fg-danger);
+    margin: 0;
+    padding: var(--space-sm) var(--space-md);
   }
 
-  button {
-    background: var(--color-accent);
-    border: none;
-    border-radius: var(--radius-sm);
-    color: var(--color-text-inverted);
-    cursor: pointer;
-    font: inherit;
-    font-weight: 600;
-    margin-top: var(--space-5);
-    padding: var(--space-3);
-  }
-
-  button:hover:not(:disabled) {
-    background: var(--color-accent-hover);
-  }
-
-  button:disabled {
-    cursor: progress;
-    opacity: 0.7;
+  /* The one action on the page, and the page is nothing else: full width, as
+     Primer has a form's primary action when it is the form's only one. */
+  form :global(.submit) {
+    margin-top: var(--space-sm);
+    width: 100%;
   }
 </style>

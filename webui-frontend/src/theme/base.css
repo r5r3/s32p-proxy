@@ -1,4 +1,9 @@
-/* The element defaults every page inherits. Tokens only — see tokens.css. */
+/* The element defaults every page inherits. Tokens only — see tokens.css.
+ *
+ * The type scale is Primer's (design §6.4). It is here, once, rather than in
+ * each page's `<style>`: before this file had it, `h1` was never given a size
+ * at all and `h2` was pinned to body size in two different pages, so a page was
+ * one large title above a flat grey field with no middle tier to read. */
 
 *,
 *::before,
@@ -8,44 +13,74 @@
 
 html {
   color-scheme: light dark;
+  /* `Page`'s bar is sticky, so anything scrolled to — an anchor, a field the
+   * browser or a test brings into view — would otherwise land underneath it. */
+  scroll-padding-top: 4rem;
 }
 
 body {
   margin: 0;
-  background: var(--color-bg);
-  color: var(--color-text);
+  background: var(--color-bg-inset);
+  color: var(--color-fg-default);
   font-family: var(--font-body);
-  font-size: var(--text-base);
-  line-height: var(--line-body);
+  font-size: var(--text-size-body);
+  line-height: var(--text-lineHeight-normal);
   -webkit-font-smoothing: antialiased;
 }
 
+/* Three tiers, and they have to be distinguishable at a glance: a page title,
+ * a section within it, and a named thing inside that section. Weight carries
+ * as much of the difference as size does, which is why the weights are
+ * explicit rather than left to the browser's bold. */
 h1,
 h2,
 h3 {
-  line-height: var(--line-tight);
-  margin: 0 0 var(--space-3);
+  line-height: var(--text-lineHeight-tight);
+  margin: 0 0 var(--space-md);
+}
+
+h1 {
+  font-size: var(--text-size-title-large);
+  font-weight: var(--text-weight-semibold);
+  letter-spacing: -0.01em;
+}
+
+h2 {
+  font-size: var(--text-size-title);
+  font-weight: var(--text-weight-semibold);
+}
+
+h3 {
+  font-size: var(--text-size-title-small);
+  font-weight: var(--text-weight-semibold);
 }
 
 p {
-  margin: 0 0 var(--space-4);
+  margin: 0 0 var(--space-lg);
   max-width: var(--measure);
 }
 
+/* Primer's links: colour alone at rest, underline on hover. An interface with
+ * a dozen underlined links in it reads as a document rather than as an app. */
 a {
-  color: var(--color-accent);
+  color: var(--color-fg-accent);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
 }
 
 code,
 kbd,
 samp {
   font-family: var(--font-mono);
-  font-size: var(--text-sm);
+  font-size: var(--text-size-caption);
 }
 
 /* One visible focus ring for everything, because the portal is usable by
  * keyboard or it is not usable by some of the people it is for. */
 :focus-visible {
-  outline: 2px solid var(--color-focus);
+  outline: var(--focus-outline-width) solid var(--color-focus);
   outline-offset: 2px;
 }

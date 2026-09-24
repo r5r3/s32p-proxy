@@ -19,30 +19,36 @@
 </nav>
 
 <style>
+  /* Primer's SegmentedControl, in miniature: one track, the chosen segment
+     raised out of it. Two underlined links side by side never said which of
+     them was the state and which was the action. */
   .choice {
-    display: flex;
-    gap: var(--space-2);
-    justify-content: center;
+    background: var(--color-bg-muted);
+    border-radius: var(--radius-default);
+    display: inline-flex;
+    gap: var(--space-xxs);
+    padding: var(--space-xxs);
   }
 
   button {
     background: none;
-    border: none;
-    border-radius: var(--radius-sm);
-    color: var(--color-text-muted);
+    border: var(--border-width) solid transparent;
+    border-radius: var(--radius-small);
+    color: var(--color-fg-muted);
     cursor: pointer;
     font: inherit;
-    font-size: var(--text-sm);
-    padding: var(--space-1) var(--space-2);
+    font-size: var(--text-size-caption);
+    padding: var(--space-xxs) var(--space-sm);
   }
 
   button:hover {
-    color: var(--color-text);
+    color: var(--color-fg-default);
   }
 
   .chosen {
-    color: var(--color-text);
-    text-decoration: underline;
-    text-underline-offset: 3px;
+    background: var(--color-bg-default);
+    border-color: var(--color-border-default);
+    color: var(--color-fg-default);
+    font-weight: var(--text-weight-medium);
   }
 </style>

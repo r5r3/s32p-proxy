@@ -5,6 +5,7 @@
      listing, so opening a node costs one call and a row costs none (§7.0). -->
 <script lang="ts">
   import TreeNode from "./TreeNode.svelte";
+  import Button from "./Button.svelte";
   import type { BrowseEntry, BrowseRoot } from "./browse";
   import { day } from "./format";
   import { t } from "./i18n.svelte";
@@ -76,13 +77,9 @@
           {/if}
 
           {#if verdict.can}
-            <button
-              type="button"
-              class="action"
-              onclick={() => onregister(verdict.path, entry.name)}
-            >
+            <Button size="small" class="register-here" onclick={() => onregister(verdict.path, entry.name)}>
               {t("browse.register")}
-            </button>
+            </Button>
           {:else if verdict.why !== "notADirectory"}
             <span class="why">{t(`browse.why.${verdict.why}`)}</span>
           {/if}
@@ -100,9 +97,9 @@
   {/if}
 
   {#if listing.next !== undefined}
-    <button type="button" onclick={() => void fetchMore(root.name, path)} disabled={here.loading}>
+    <Button size="small" onclick={() => void fetchMore(root.name, path)} disabled={here.loading} busy={here.loading}>
       {t("browse.more")}
-    </button>
+    </Button>
   {/if}
 {:else if here.loading}
   <p class="meta">{t("browse.looking")}</p>
@@ -110,27 +107,27 @@
 
 <style>
   ul {
-    border-left: 1px solid var(--color-border);
+    border-left: var(--border-width) solid var(--color-border-default);
     list-style: none;
     margin: 0;
-    padding: 0 0 0 var(--space-4);
+    padding: 0 0 0 var(--space-lg);
   }
 
   li {
-    padding: var(--space-1) 0;
+    padding: var(--space-xs) 0;
   }
 
   .row {
     align-items: baseline;
     display: flex;
     flex-wrap: wrap;
-    gap: var(--space-3);
+    gap: var(--space-md);
   }
 
   .twist {
     background: none;
     border: none;
-    color: var(--color-accent);
+    color: var(--color-fg-accent);
     cursor: pointer;
     font: inherit;
     padding: 0;
@@ -142,47 +139,31 @@
   }
 
   .file {
-    color: var(--color-text-muted);
+    color: var(--color-fg-muted);
   }
 
   .meta,
   .why {
-    color: var(--color-text-muted);
-    font-size: var(--text-sm);
+    color: var(--color-fg-muted);
+    font-size: var(--text-size-caption);
   }
 
   .empty {
-    padding-left: var(--space-4);
+    padding-left: var(--space-lg);
   }
 
   .failed {
-    background: var(--color-danger-quiet);
-    border-radius: var(--radius-sm);
-    color: var(--color-danger);
-    font-size: var(--text-sm);
-    margin: var(--space-2) 0 var(--space-2) var(--space-4);
-    padding: var(--space-2) var(--space-3);
+    background: var(--color-bg-danger-muted);
+    border-radius: var(--radius-default);
+    color: var(--color-fg-danger);
+    font-size: var(--text-size-caption);
+    margin: var(--space-sm) 0 var(--space-sm) var(--space-lg);
+    padding: var(--space-sm) var(--space-md);
   }
 
-  button {
-    background: none;
-    border: 1px solid var(--color-border-strong);
-    border-radius: var(--radius-sm);
-    color: var(--color-text);
-    cursor: pointer;
-    font: inherit;
-    font-size: var(--text-sm);
-    padding: var(--space-1) var(--space-3);
-  }
-
-  .action {
-    border-color: var(--color-accent);
-    color: var(--color-accent);
+  /* The register control sits at the far end of its row, away from the name
+     it is about, so that a column of them lines up down the tree. */
+  :global(.register-here) {
     margin-left: auto;
-  }
-
-  button:disabled {
-    cursor: progress;
-    opacity: 0.7;
   }
 </style>
