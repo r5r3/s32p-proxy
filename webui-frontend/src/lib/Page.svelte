@@ -21,10 +21,13 @@
   const site = $derived(siteStrings());
   const here = $derived(currentPath());
 
+  // *Getting started* leads, because it is where somebody who has not done any
+  // of this yet has to begin — and the first item is the one place a menu is
+  // read without being searched.
   const links = $derived([
+    { href: "/getting-started", label: t("nav.start") },
     { href: "/", label: t("nav.buckets") },
     { href: "/browse", label: t("nav.browse") },
-    { href: "/getting-started", label: t("nav.start") },
     { href: "/profile", label: t("nav.keys") },
   ]);
 
