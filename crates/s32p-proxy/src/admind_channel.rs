@@ -15,6 +15,10 @@
 //!   resolved to see, and every worker running as them.
 //! - *Usage.* `admind` polls what the proxy counted per key ([`crate::usage`])
 //!   and writes it as `last_used_at`.
+//! - *Facts.* The three things about this deployment that only the proxy
+//!   holds — where clients reach it, what they sign for, and how long a change
+//!   it is not told about takes to arrive. Composed once at startup, because
+//!   all three come from the configuration this process was started with.
 //!
 //! The socket's mode, `0660` with `admind`'s group, is the whole access check:
 //! whoever can connect may ask as any uid. That grants nothing a directory
@@ -45,7 +49,7 @@ use s32p_directory::Directory;
 use s32p_support::{
     browse_ctl::{CtlError, ErrorCode},
     channel::{
-        self, InvalidateRequest, InvalidateResponse, InvalidateTarget, UidListRequest,
+        self, InvalidateRequest, InvalidateResponse, InvalidateTarget, ProxyFacts, UidListRequest,
         UidStatRequest,
     },
 };
@@ -151,6 +155,9 @@ pub struct Channel {
     pub directory: Arc<dyn Directory>,
     pub workers:   Arc<WorkerManager>,
     pub usage:     Arc<UsageCounts>,
+    /// Fixed for this process: every field comes from the configuration it was
+    /// started with, so there is nothing to recompute per call.
+    pub facts:     ProxyFacts,
 }
 
 /// Serves the channel once the server runs, and stops the browse workers when it
@@ -228,6 +235,7 @@ async fn handle(req: Request<Incoming>, channel: &Channel) -> Response<Full<Byte
         channel::CHANNEL_STAT_PATH,
         channel::CHANNEL_INVALIDATE_PATH,
         channel::CHANNEL_USAGE_PATH,
+        channel::CHANNEL_FACTS_PATH,
     ];
     if !known.contains(&endpoint.as_str()) {
         return refused(CtlError::new(ErrorCode::NotFound, format!("no endpoint {endpoint:?}")));
@@ -236,6 +244,9 @@ async fn handle(req: Request<Incoming>, channel: &Channel) -> Response<Full<Byte
         return refused(CtlError::new(ErrorCode::MethodNotAllowed, "the channel takes POST"));
     }
 
+    if endpoint == channel::CHANNEL_FACTS_PATH {
+        return answer(StatusCode::OK, &channel.facts);
+    }
     if endpoint == channel::CHANNEL_USAGE_PATH {
         let report = channel.usage.drain();
         tracing::debug!(
@@ -413,6 +424,11 @@ mod tests {
             workers: WorkerManager::new(workers, server, String::new(), Arc::clone(&directory)),
             directory,
             usage: Arc::new(UsageCounts::new()),
+            facts: ProxyFacts {
+                endpoint:         None,
+                region:           "us-east-1".into(),
+                propagation_secs: 120,
+            },
         }
     }
 

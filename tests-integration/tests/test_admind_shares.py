@@ -55,6 +55,11 @@ BUCKET = "owners-data"
 ALREADY = "already-mine"
 GOING_ID = "bkt-going"
 GOING = "going-away"
+#: `sharing.group_propagation_secs`. Since 2026-09-24 it is the **fallback**
+#: (web UI §12 Q13): where there is a proxy channel, `admind` asks the proxy
+#: what its own caches cost and answers with that. This fixture has one, so
+#: this number is deliberately *not* what the tests below expect — it is here
+#: so that a figure the proxy happened to share would not pass by accident.
 GROUP_DELAY = 77
 
 
@@ -68,6 +73,22 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
         sock.settimeout(self.timeout)
         sock.connect(self._unix_path)
         self.sock = sock
+
+
+def _proxy_says_within(sock: Path) -> int:
+    """How long the proxy says a change it is not told about takes to arrive.
+
+    Asked of the proxy rather than worked out here, because the point of
+    §12 Q13 is that this figure has exactly one source.
+    """
+    conn = _UnixHTTPConnection(sock)
+    try:
+        conn.request("POST", "/v1/facts", headers={"content-type": "application/json"})
+        response = conn.getresponse()
+        assert response.status == 200
+        return int(json.loads(response.read())["propagation_secs"])
+    finally:
+        conn.close()
 
 
 def _drop_proxy_cache(sock: Path, uid: int) -> None:
@@ -328,7 +349,12 @@ def test_a_group_share_says_how_long_it_takes_and_takes_that_long(world):
     )
     assert r.status_code == 201, r.text
     assert r.json()["share"]["share_as"] == shown
-    assert r.json()["visible_within_secs"] == GROUP_DELAY
+    # The **proxy's** figure, not `sharing.group_propagation_secs` — which was
+    # the same sum hand-copied, and is now what answers only where there is no
+    # channel (§12 Q13).
+    within = _proxy_says_within(proxy.channel_socket)
+    assert within != GROUP_DELAY, "the fixture's fallback must not be the proxy's own figure"
+    assert r.json()["visible_within_secs"] == within
 
     # Nobody told the proxy: the member's cached view stands until it expires.
     assert shown not in _recipient_sees(world)
@@ -337,7 +363,7 @@ def test_a_group_share_says_how_long_it_takes_and_takes_that_long(world):
 
     r = _send(world, "DELETE", f"/v1/buckets/{BUCKET_ID}/shares/group:{group}")
     assert r.status_code == 200, r.text
-    assert r.json()["visible_within_secs"] == GROUP_DELAY
+    assert r.json()["visible_within_secs"] == within
 
 
 def test_the_login_group_and_the_owner_themselves_are_no_recipients(world):

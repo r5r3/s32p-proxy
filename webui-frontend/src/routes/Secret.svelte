@@ -13,14 +13,25 @@
   import { t } from "../lib/i18n.svelte";
   import { forget, issuedFor } from "../lib/issued.svelte";
   import { intercept, navigate, routeParams } from "../lib/router.svelte";
-  import { s3Site } from "../lib/site.svelte";
+  import { loadS3, s3Facts } from "../lib/s3.svelte";
 
   const accessKey = $derived(routeParams().key ?? "");
   const shown = $derived(issuedFor(accessKey));
-  const s3 = $derived(s3Site());
-  // Unset until an operator configures it. A snippet that looks ready and is
-  // not would be worse than one that says what is missing.
+  const s3 = $derived(s3Facts());
+  // Unset until an operator has written `server.public_endpoint` on the proxy.
+  // A snippet that looks ready and is not would be worse than one that says
+  // what is missing (§12 Q13).
   const endpoint = $derived(s3.endpoint ?? "<endpoint>");
+  const region = $derived(s3.region ?? "us-east-1");
+
+  // This page is public (§7.4: it renders in-memory state, and putting it
+  // behind a session would let a network blip unmount the one view a secret
+  // appears in), but the call it makes is not — so it can only ever answer
+  // for somebody who is still signed in. Which is everybody who reaches this
+  // view the way it is reached: straight from creating a key.
+  $effect(() => {
+    void loadS3();
+  });
 
   const rclone = $derived(
     shown === null
@@ -30,7 +41,7 @@
           "type = s3",
           "provider = Other",
           `endpoint = ${endpoint}`,
-          `region = ${s3.region}`,
+          `region = ${region}`,
           `access_key_id = ${shown.key.access_key}`,
           `secret_access_key = ${shown.key.secret_key}`,
           "force_path_style = true",
@@ -49,7 +60,7 @@
   );
 
   const awsConfig = $derived(
-    ["[profile s32p]", `region = ${s3.region}`, `endpoint_url = ${endpoint}`].join("\n"),
+    ["[profile s32p]", `region = ${region}`, `endpoint_url = ${endpoint}`].join("\n"),
   );
 
   function acknowledge(): void {

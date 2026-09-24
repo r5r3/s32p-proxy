@@ -78,6 +78,19 @@ pub struct ServerConfig {
     pub tls_key_path:               Option<String>,
     /// Bucket region returned by GetBucketLocation (e.g. "eu-central-1"). Use "us-east-1" for the classic default.
     pub region:                     String,
+    /// How S3 clients actually reach this proxy, e.g. "https://s3.example.com".
+    ///
+    /// **Used for nothing but telling people.** It is reported over the
+    /// `admind` channel so the self-service portal can paste a working
+    /// `rclone` or `aws-cli` configuration, and it is the one deployment fact
+    /// in that snippet the proxy cannot work out for itself: `listen` above is
+    /// a *bind* address, and behind TLS termination, a load balancer or a DNS
+    /// alias the public URL matches neither it nor
+    /// `virtual_hosted_suffixes`. Left unset, the portal says it does not know
+    /// and tells people to ask an operator — which is better than an address
+    /// that looks ready and fails.
+    #[serde(default)]
+    pub public_endpoint:            Option<String>,
     /// e.g. "info", "debug", or "s32p_proxy=debug"
     pub log_level:                  Option<String>,
     /// Log format: "text" (default, human-readable) or "json" (one JSON
@@ -601,6 +614,26 @@ impl Config {
 
         if self.server.listen.trim().is_empty() {
             return Err(anyhow!("server.listen must not be empty"));
+        }
+
+        // Checked here rather than where it is pasted: a client configuration
+        // is not the place to discover that somebody wrote a host name with no
+        // scheme. Set at all means set to something a client can use.
+        if let Some(endpoint) = &self.server.public_endpoint {
+            let endpoint = endpoint.trim();
+            if endpoint.is_empty() {
+                return Err(anyhow!("server.public_endpoint must not be empty when it is set"));
+            }
+            if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
+                return Err(anyhow!(
+                    "server.public_endpoint must start with http:// or https:// (got '{endpoint}')"
+                ));
+            }
+            if endpoint.ends_with('/') {
+                return Err(anyhow!(
+                    "server.public_endpoint must not end with a slash (got '{endpoint}')"
+                ));
+            }
         }
 
         match self.server.public_scheme.as_str() {

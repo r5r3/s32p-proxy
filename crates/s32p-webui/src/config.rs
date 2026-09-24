@@ -17,7 +17,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use ipnet::IpNet;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,50 +29,7 @@ pub struct Config {
     pub login:     Login,
     #[serde(default)]
     pub theme:     ThemeConfig,
-    #[serde(default)]
-    pub s3:        S3,
     pub admin_api: AdminApi,
-}
-
-/// Where this site's S3 clients point (§7.4).
-///
-/// **Not a service this process talks to** — it never connects to the proxy.
-/// It is what the "secret issued" view pastes into an `rclone` or `aws-cli`
-/// config, which the user is otherwise going to assemble by hand from a wiki
-/// page. The portal cannot work it out: the proxy's public address and its
-/// `server.region` are the proxy's configuration, and this is the second place
-/// they have to be written down (§12 Q13).
-///
-/// Unset, the view says so and names what to ask an operator for, which is
-/// better than a snippet that looks ready and is not.
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct S3 {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub endpoint:         Option<String>,
-    /// What a client signs for; the proxy's `server.region`. The classic
-    /// default, because that is what the proxy's own documentation calls it.
-    #[serde(default = "default_region")]
-    pub region:           String,
-    /// How long a registration or a share takes to reach S3 clients — the
-    /// proxy's directory cache TTL plus its reconcile interval (§7.7).
-    ///
-    /// The **third** fact in this section the portal cannot read and the proxy
-    /// already knows (§12 Q13). Unset, the pages say that it takes a short
-    /// while rather than inventing a number, which is the one thing worse than
-    /// saying nothing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub propagation_secs: Option<u32>,
-}
-
-impl Default for S3 {
-    fn default() -> Self {
-        Self { endpoint: None, region: default_region(), propagation_secs: None }
-    }
-}
-
-fn default_region() -> String {
-    "us-east-1".to_string()
 }
 
 /// Where the site's own look lives (§6.2). Unset serves the built-in default;
@@ -256,21 +213,6 @@ impl Config {
         if self.login.edge_rate_limit.per_source.per_minute == 0 {
             bail!("login.edge_rate_limit.per_source.per_minute must not be zero");
         }
-        // A URL, because it is pasted into a client's configuration as one. The
-        // check is that it is one at all, not that it is trustworthy: this
-        // service never connects to it, and the page renders it as text in a
-        // code block, never as a link.
-        if let Some(endpoint) = &self.s3.endpoint
-            && !(endpoint.starts_with("https://") || endpoint.starts_with("http://"))
-        {
-            bail!("s3.endpoint {endpoint:?} must start with https:// or http://");
-        }
-        if self.s3.region.trim().is_empty() {
-            bail!("s3.region must not be empty");
-        }
-        if self.s3.propagation_secs == Some(0) {
-            bail!("s3.propagation_secs must not be zero; leave it out if it is not known");
-        }
         // The same spelling rule the client applies, checked before anything
         // binds to a port: an admin URL that is not one is a configuration
         // error, not a login failure.
@@ -414,26 +356,19 @@ admin_api:
         assert!(format!("{why:#}").contains("absolute_max_hours"), "{why:#}");
     }
 
+    /// `s3:` was a section here until 2026-09-24 (§12 Q13). Its three facts
+    /// were the proxy's, copied by hand where they could drift; they arrive
+    /// over `GET /api/s3` now, and a configuration that still names them is
+    /// refused rather than silently ignored — `deny_unknown_fields` does that,
+    /// and this is the test that says it is deliberate.
     #[test]
-    fn the_s3_endpoint_is_optional_and_is_a_url_when_it_is_there() {
-        let config = parse(MINIMAL).expect("a minimal configuration is enough");
-        assert!(config.s3.endpoint.is_none(), "unset: the view says so rather than guessing");
-        assert_eq!(config.s3.region, "us-east-1");
-
-        let configured = parse(&MINIMAL.replace(
-            "admin_api:",
-            "s3:\n  endpoint: \"https://s3.example.org\"\n  region: eu-central-1\nadmin_api:",
-        ))
-        .expect("it parses");
-        assert_eq!(configured.s3.endpoint.as_deref(), Some("https://s3.example.org"));
-        assert_eq!(configured.s3.region, "eu-central-1");
-        assert!(configured.s3.propagation_secs.is_none(), "unset: a short while, not a number");
-
+    fn the_s3_section_is_gone_and_a_configuration_that_keeps_it_is_refused() {
         let why = parse(
-            &MINIMAL.replace("admin_api:", "s3:\n  endpoint: \"s3.example.org\"\nadmin_api:"),
+            &MINIMAL
+                .replace("admin_api:", "s3:\n  endpoint: \"https://s3.example.org\"\nadmin_api:"),
         )
-        .expect_err("a host name is not a URL a client can be given");
-        assert!(format!("{why:#}").contains("s3.endpoint"), "{why:#}");
+        .expect_err("an operator who kept the old section must be told, not ignored");
+        assert!(format!("{why:#}").contains("s3"), "{why:#}");
     }
 
     #[test]

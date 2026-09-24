@@ -191,7 +191,6 @@ mod tests {
             edge:            Arc::new(Edge::new(&crate::config::EdgeRateLimit::default())),
             trusted_proxies: Arc::new(vec![]),
             theme:           Arc::new(Theme::load(None).expect("the built-in theme")),
-            s3:              Arc::new(crate::config::S3::default()),
         };
         (crate::server::router(state), issued.id, issued.csrf)
     }

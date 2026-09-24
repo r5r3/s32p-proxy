@@ -78,6 +78,10 @@ def _usage(sock: Path):
     return _call(sock, "/v1/usage")
 
 
+def _facts(sock: Path):
+    return _call(sock, "/v1/facts")
+
+
 def _s3(h: ProxyHarness, secret: str):
     return boto3.client(
         "s3",
@@ -299,3 +303,51 @@ def test_a_malformed_or_unknown_channel_call_is_refused(harness):
     # Browsing is not configured on this proxy.
     status, error = _call(h.channel_socket, "/v1/browse/list", {"uid": os.getuid(), "root": "x"})
     assert (status, error["code"]) == (503, "unavailable"), error
+
+
+def test_the_proxy_reports_the_facts_only_it_holds(harness):
+    """What `admind` relays to the portal so those three are not configured a
+    second time (web UI §12 Q13).
+
+    The endpoint is the one the proxy cannot work out: `listen` is a bind
+    address, so the answer is `server.public_endpoint` and nothing else. The
+    harness sets it, because a proxy that reported its bind address would put
+    `127.0.0.1:port` into somebody's client configuration.
+    """
+    h, _ = harness
+    status, facts = _facts(h.channel_socket)
+    assert status == 200, facts
+
+    assert facts["region"] == h.region, facts
+    assert facts["endpoint"] == h.base_url, facts
+
+    # The sum of the three waits a change has to outlast. This harness sets a
+    # 600 s bucket TTL on purpose, so the figure is visibly its own rather than
+    # a default that would pass whatever the proxy did.
+    assert facts["propagation_secs"] >= 600, facts
+
+
+def test_a_proxy_that_was_never_told_its_address_leaves_the_field_out(tmp_path):
+    """The ordinary state of a site that has not written
+    `server.public_endpoint`: the region and the wait are still answered, and
+    the endpoint is **absent** rather than guessed from `listen`."""
+    session_dir = tmp_path / "quiet"
+    session_dir.mkdir()
+    directory_path = session_dir / "directory.yaml"
+    YamlDirectory(directory_path)
+
+    h = ProxyHarness(
+        session_dir=session_dir,
+        channel_enabled=True,
+        public_endpoint=None,
+        auth_config={"backend": "yaml", "yaml": {"path": str(directory_path)}},
+    )
+    h.start()
+    try:
+        status, facts = _facts(h.channel_socket)
+        assert status == 200, facts
+        assert "endpoint" not in facts, facts
+        assert facts["region"] == h.region, facts
+        assert facts["propagation_secs"] > 0, facts
+    finally:
+        h.stop()

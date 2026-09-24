@@ -63,9 +63,6 @@ pub struct WebState {
     pub trusted_proxies: Arc<Vec<IpNet>>,
     /// The site's look and its strings, read at startup (§6.2).
     pub theme:           Arc<Theme>,
-    /// Where this site's S3 clients point (§7.4). Configuration, not a service
-    /// this process talks to.
-    pub s3:              Arc<crate::config::S3>,
 }
 
 pub fn routes(state: WebState) -> Router {
@@ -79,6 +76,7 @@ pub fn routes(state: WebState) -> Router {
         .merge(buckets::routes())
         .merge(shares::routes())
         .merge(crate::recipients::routes())
+        .merge(crate::s3::routes())
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
 }
@@ -165,23 +163,26 @@ struct Who<'a> {
 struct SiteAnswer<'a> {
     /// The site's own strings, per language, fallbacks applied (§6.2).
     strings: &'a std::collections::BTreeMap<String, crate::theme::Site>,
-    /// Where S3 clients point, for the config snippets of §7.4.
-    s3:      &'a crate::config::S3,
 }
 
-/// `GET /api/site` — the site's own strings, per language (§6.2), and where
-/// its S3 clients point (§7.4).
+/// `GET /api/site` — the site's own strings, per language (§6.2).
 ///
 /// Every string is optional and the SPA has a sentence of its own for each, so
 /// a deployment that configures nothing still reads correctly. Sent for both
 /// languages at once, with the fallbacks already applied, so switching
 /// language does not need another request.
+///
+/// **It no longer says where S3 clients point** (§12 Q13). That was three
+/// facts of the proxy's, written a second time here where they could drift;
+/// `GET /api/s3` relays the proxy's own answer. This route stays public
+/// because §7.8's not-entitled page needs the site's sentence before anybody
+/// has signed in, and the S3 facts have no such caller.
 async fn site(State(state): State<WebState>) -> Response {
     // Not cached: an operator who edits `theme.toml` restarts the service, and
     // a page that then kept yesterday's support address would be worse than an
     // extra request per load. (`no-store` would be set by the middleware in any
     // case; this route said so before there was one.)
-    let answer = SiteAnswer { strings: &state.theme.strings, s3: &state.s3 };
+    let answer = SiteAnswer { strings: &state.theme.strings };
     let mut response = Json(answer).into_response();
     response
         .headers_mut()
@@ -539,7 +540,6 @@ mod tests {
             edge:            Arc::new(Edge::new(&crate::config::EdgeRateLimit::default())),
             trusted_proxies: Arc::new(vec![trusted.parse::<IpNet>().expect("a network")]),
             theme:           Arc::new(Theme::load(None).expect("the built-in theme")),
-            s3:              Arc::new(crate::config::S3::default()),
         };
         let request = headers(&[("x-forwarded-for", "203.0.113.4, 198.51.100.7")]);
         let peer = Some(PeerAddr("10.0.0.9:4444".parse().expect("an address")));

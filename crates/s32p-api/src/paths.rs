@@ -5,6 +5,15 @@
 //! sites is one more way for the two halves to disagree, and there is nothing to
 //! gain from it.
 
+/// `GET` — what this deployment looks like from an S3 client's side: the
+/// endpoint, the region and how long a change takes to arrive
+/// ([`crate::S3Facts`]).
+///
+/// Answered to any authenticated caller, not portal tokens alone: nothing here
+/// is personal, and somebody holding an S3 key already knows the endpoint —
+/// they are using it.
+pub const S3: &str = "/v1/s3";
+
 /// `GET` — every bucket this caller can see, **and** the conflicts among them.
 ///
 /// Both in one response because the *My buckets* page shows both and the portal

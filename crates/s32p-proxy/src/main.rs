@@ -1057,6 +1057,32 @@ fn rustls_prefer_fast_cipher() -> bool {
     CryptoProvider::install_default(provider).is_ok()
 }
 
+/// The three deployment facts only this process holds, for the `admind`
+/// channel (`s32p_support::channel::ProxyFacts`).
+///
+/// The propagation figure is the sum this system has always written by hand in
+/// two other places: the bucket cache's TTL, plus the reconciler's interval and
+/// the grace it gives a worker it replaces. Everything a change has to outlast
+/// before an S3 client sees it.
+///
+/// `server.listen` is deliberately not consulted for the endpoint. It is a
+/// bind address, and answering with it would put `0.0.0.0:9000` into somebody's
+/// client configuration — an answer that looks ready and fails, which is worse
+/// than saying nothing.
+fn proxy_facts(cfg: &config::Config) -> s32p_support::channel::ProxyFacts {
+    let lifecycle = &cfg.workers.lifecycle;
+    let seconds = cfg.auth.cache.buckets_ttl_secs
+        + lifecycle.reconcile_interval_secs
+        + lifecycle.reconcile_grace_secs;
+    s32p_support::channel::ProxyFacts {
+        endpoint:         cfg.server.public_endpoint.clone(),
+        region:           cfg.server.region.clone(),
+        // Saturating rather than `as`: a TTL near `u64::MAX` parses as YAML,
+        // and this number is printed to a person as a number of seconds.
+        propagation_secs: u32::try_from(seconds).unwrap_or(u32::MAX),
+    }
+}
+
 fn main() -> Result<()> {
     // Must stay first. Every rustls consumer in this process reads the
     // process-level provider rather than installing its own: the TLS
@@ -1320,6 +1346,7 @@ fn main() -> Result<()> {
                     directory: channel_directory,
                     workers: channel_workers,
                     usage,
+                    facts: proxy_facts(&cfg),
                 },
             ),
         ));

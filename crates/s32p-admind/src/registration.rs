@@ -121,9 +121,12 @@ pub struct RegistrationState {
     /// expires and its reconciler recycles the workers.
     pub invalidate:       Option<Arc<dyn InvalidatePerson>>,
     /// What an unregistration answers when it could not be made to take effect
-    /// at once: `sharing.group_propagation_secs`, the same bound a group share
-    /// reports.
+    /// at once, where the proxy has not said: `sharing.group_propagation_secs`,
+    /// the same bound a group share reports.
     pub propagation_secs: u32,
+    /// The proxy's own figure for the same wait, which is preferred over the
+    /// configured one (web UI §12 Q13).
+    pub facts:            Option<Arc<dyn crate::proxy_channel::Facts>>,
     /// Held from counting the caller's buckets to storing the new one, so the
     /// quota is exact within this process. Two registrations at once are rare;
     /// one waiting for the other costs nothing.
@@ -145,6 +148,7 @@ impl RegistrationState {
             cfg,
             invalidate: None,
             propagation_secs: SharingConfig::default().group_propagation_secs,
+            facts: None,
             writing: Arc::default(),
         }
     }
@@ -153,6 +157,12 @@ impl RegistrationState {
     /// once: `sharing.group_propagation_secs`.
     pub fn with_propagation_secs(mut self, secs: u32) -> Self {
         self.propagation_secs = secs;
+        self
+    }
+
+    /// The proxy's figure for that wait, in place of the configured one.
+    pub fn with_facts(mut self, facts: Arc<dyn crate::proxy_channel::Facts>) -> Self {
+        self.facts = Some(facts);
         self
     }
 
@@ -396,14 +406,16 @@ async fn withdraw_from_people(state: &RegistrationState, removed: &BucketDoc) ->
     uids.sort_unstable();
     uids.dedup();
 
+    let waited =
+        || crate::proxy_channel::propagation_secs(state.facts.as_ref(), state.propagation_secs);
     let Some(channel) = &state.invalidate else {
-        return state.propagation_secs;
+        return waited().await;
     };
     let mut all_told = true;
     for uid in uids {
         all_told &= channel.invalidate_uid(uid).await;
     }
-    if all_told && !others { 0 } else { state.propagation_secs }
+    if all_told && !others { 0 } else { waited().await }
 }
 
 /// The root a registration of `data_path` is made under, and the path beneath

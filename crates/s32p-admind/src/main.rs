@@ -25,6 +25,7 @@ mod proxy_channel;
 mod ratelimit;
 mod recipients;
 mod registration;
+mod s3;
 mod server;
 mod shares;
 mod sharing;
@@ -210,7 +211,15 @@ fn main() -> Result<()> {
                 proxy.clone().map(|p| p as Arc<dyn proxy_channel::Stat>);
             let invalidate_person: Option<Arc<dyn proxy_channel::InvalidatePerson>> =
                 proxy.clone().map(|p| p as Arc<dyn proxy_channel::InvalidatePerson>);
+            // What this deployment looks like from outside (web UI §12 Q13).
+            // Read once and held: it changes only when the proxy restarts, and
+            // the page that shows a secret cannot be reloaded to try again.
+            let facts: Option<Arc<dyn proxy_channel::Facts>> = proxy
+                .clone()
+                .map(|p| Arc::new(proxy_channel::CachedFacts::new(p)) as Arc<dyn proxy_channel::Facts>);
             let registration_invalidate = invalidate_person.clone();
+            let registration_facts = facts.clone();
+            let shares_facts = facts.clone();
             let credentials = match invalidate {
                 Some(invalidate) => credentials.with_channel(invalidate),
                 None => {
@@ -234,6 +243,10 @@ fn main() -> Result<()> {
                     Some(login),
                     cfg.sharing.clone(),
                 );
+                let state = match shares_facts {
+                    Some(facts) => state.with_facts(facts),
+                    None => state,
+                };
                 match invalidate_person {
                     Some(channel) => state.with_invalidate(channel),
                     None => state,
@@ -263,6 +276,10 @@ fn main() -> Result<()> {
                     None => state,
                 };
                 let state = state.with_propagation_secs(cfg.sharing.group_propagation_secs);
+                let state = match registration_facts {
+                    Some(facts) => state.with_facts(facts),
+                    None => state,
+                };
                 match registration_invalidate {
                     Some(channel) => state.with_invalidate(channel),
                     None => state,
@@ -322,6 +339,7 @@ fn main() -> Result<()> {
                 registration,
                 shares,
                 recipients: Some(recipients),
+                s3: crate::s3::S3State { facts: facts.clone() },
             };
             let app = server::router(auth_state, api, login, names, features);
             server::serve(listener, tls, sources, app, server::shutdown_signal()).await

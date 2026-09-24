@@ -397,6 +397,7 @@ Key sections:
 
 - `server.listen` / `server.public_scheme` (both required)
 - `server.region` (required; used as the SigV4 region and exposed to workers via `{{region}}`)
+- `server.public_endpoint` (optional; how S3 clients actually reach this proxy, e.g. `https://s3.example.com`). Used for nothing but telling people: it is reported over the `s32p-admind` channel so the self-service portal can hand somebody a working `rclone` or `aws-cli` snippet. `server.listen` is **not** this — it is a bind address, and behind TLS termination, a load balancer or a DNS alias the public URL matches neither it nor `virtual_hosted_suffixes`. Left unset, the portal says it does not know and tells people to ask an operator.
 - `server.log_level` (logging configuration, supports RUST_LOG format)
 - `server.virtual_hosted_suffixes` (virtual-hosted-style bucket detection)
 - `server.tls_cert_path` / `server.tls_key_path` (optional; enables HTTPS on the listen address)

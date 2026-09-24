@@ -50,6 +50,7 @@ mod credentials;
 mod error;
 pub mod paths;
 mod shares;
+mod site;
 mod suggest;
 
 pub use auth::{LoginRequest, LoginResponse};
@@ -82,4 +83,5 @@ pub use shares::{
     AliasRequest, AliasResult, NotARecipient, Recipient, RevokedShare, ShareCheckQuery,
     ShareCheckResponse, ShareEntry, ShareRequest, ShareResult, SharesResponse,
 };
+pub use site::S3Facts;
 pub use suggest::{MIN_QUERY_CHARS, SuggestQuery, SuggestResponse, Suggestion};

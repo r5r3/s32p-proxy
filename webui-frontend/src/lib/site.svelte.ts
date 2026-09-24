@@ -9,6 +9,11 @@
 //
 // Both languages arrive at once, with the fallbacks already applied, so
 // switching language needs no second request.
+//
+// **Where S3 clients point is not here** (§12 Q13). It was, as configuration
+// of this service's own; it is the proxy's, it arrives over `GET /api/s3`, and
+// it needs a session — which this route deliberately does not, because §7.8's
+// not-entitled page is read before anybody has one. See `s3.svelte.ts`.
 
 import { i18n } from "./i18n.svelte";
 
@@ -22,25 +27,13 @@ export type SiteStrings = {
   entitlement_hint?: string;
 };
 
-/** Where this site's S3 clients point, for the snippets of §7.4. Not a string:
- *  deployment configuration, which the portal cannot work out for itself. */
-export type S3Site = { endpoint?: string; region: string; propagation_secs?: number };
+type SiteAnswer = { strings: Record<string, SiteStrings> };
 
-type SiteAnswer = { strings: Record<string, SiteStrings>; s3: S3Site };
-
-const site = $state<{ byLocale: Record<string, SiteStrings>; s3: S3Site }>({
-  byLocale: {},
-  s3: { region: "us-east-1" },
-});
+const site = $state<{ byLocale: Record<string, SiteStrings> }>({ byLocale: {} });
 
 /** The site's strings for the language now in use. */
 export function siteStrings(): SiteStrings {
   return site.byLocale[i18n.locale] ?? {};
-}
-
-/** Where S3 clients point. `endpoint` is absent until an operator says. */
-export function s3Site(): S3Site {
-  return site.s3;
 }
 
 /**
@@ -56,7 +49,6 @@ export async function loadSite(): Promise<void> {
     if (!answer.ok) return;
     const loaded = (await answer.json()) as SiteAnswer;
     site.byLocale = loaded.strings ?? {};
-    if (loaded.s3) site.s3 = loaded.s3;
     // The tab says what the site calls this, when the site says so.
     const named = siteStrings().product_name;
     if (named !== undefined && named !== "") document.title = named;

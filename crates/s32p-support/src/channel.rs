@@ -15,6 +15,10 @@
 //! - [`CHANNEL_USAGE_PATH`] hands over what the proxy counted since the last
 //!   call, for `admind` to write as `last_used_at`. It **drains** what it
 //!   reports — hence a `POST`, and hence at most one poller.
+//! - [`CHANNEL_FACTS_PATH`] answers the three deployment facts the proxy holds
+//!   and nothing else in the system does ([`ProxyFacts`]). Static for the
+//!   proxy's lifetime, so `admind` caches the answer rather than asking again
+//!   per request.
 
 use std::time::Duration;
 
@@ -55,6 +59,9 @@ pub const CHANNEL_INVALIDATE_PATH: &str = "/v1/invalidate";
 
 /// `POST` with no body, answered by a [`UsageReport`].
 pub const CHANNEL_USAGE_PATH: &str = "/v1/usage";
+
+/// `POST` with no body, answered by [`ProxyFacts`].
+pub const CHANNEL_FACTS_PATH: &str = "/v1/facts";
 
 /// A [`ListRequest`] on the channel, made as the person with `uid`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,4 +358,31 @@ mod tests {
         // An older proxy reporting no `dropped` still parses.
         assert_eq!(serde_json::from_str::<UsageReport>(r#"{"keys":[]}"#).unwrap().dropped, 0);
     }
+}
+
+/// What the proxy knows about the deployment that nothing else does.
+///
+/// All three end up in front of a person: two in the client configuration the
+/// "secret issued" view pastes, and one in the sentence that says when a
+/// registration or a share will be visible. They change when the proxy
+/// restarts and not otherwise, which is what lets `admind` hold the answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyFacts {
+    /// How S3 clients reach this proxy, if an operator has said.
+    ///
+    /// **`server.listen` is not this and must never be sent as if it were.**
+    /// That is a bind address — commonly `0.0.0.0:9000` — and behind TLS
+    /// termination, a load balancer or a DNS alias the public URL matches
+    /// nothing the proxy holds. So this is `server.public_endpoint`, written
+    /// by the operator or left out; left out, the portal says it does not know
+    /// rather than printing an address that looks ready and fails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint:         Option<String>,
+    /// `server.region` — what a client signs for.
+    pub region:           String,
+    /// How long a change the proxy is not told about takes to reach it: the
+    /// directory cache's TTL for buckets plus the reconciler's interval and its
+    /// grace. `admind` configures the same figure as a fallback for where there
+    /// is no channel, and prefers this one.
+    pub propagation_secs: u32,
 }

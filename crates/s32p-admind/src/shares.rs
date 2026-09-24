@@ -91,6 +91,10 @@ pub struct SharesState {
     /// The proxy's channel, told about a person whose grants changed. `None`:
     /// the change reaches the proxy when its cache expires.
     pub invalidate: Option<Arc<dyn InvalidatePerson>>,
+    /// What the proxy says its own caches cost, for the wait a change that
+    /// could not be announced has to be described with. `None` where there is
+    /// no channel, and then `cfg.group_propagation_secs` is the answer.
+    pub facts:      Option<Arc<dyn crate::proxy_channel::Facts>>,
     pub cfg:        SharingConfig,
     /// Whether NSS knows a group. Blocking; a field so a test can stand in.
     pub groups:     fn(&str) -> anyhow::Result<bool>,
@@ -115,6 +119,7 @@ impl SharesState {
             people,
             login,
             invalidate: None,
+            facts: None,
             cfg,
             groups: s32p_directory::posix_groups::group_exists,
             uids: |name| Ok(s32p_directory::posix_users::ids_for_username(name)?.map(|ids| ids.uid)),
@@ -124,6 +129,12 @@ impl SharesState {
 
     pub fn with_invalidate(mut self, invalidate: Arc<dyn InvalidatePerson>) -> Self {
         self.invalidate = Some(invalidate);
+        self
+    }
+
+    /// What the proxy says its caches cost, in place of the configured guess.
+    pub fn with_facts(mut self, facts: Arc<dyn crate::proxy_channel::Facts>) -> Self {
+        self.facts = Some(facts);
         self
     }
 }
@@ -412,7 +423,15 @@ async fn revoke(
 
 /// Tell the proxy about `person`, when there is one, and say how long the
 /// change takes to reach it: at once only if the proxy confirmed it (phase
-/// 5.2), otherwise `sharing.group_propagation_secs`.
+/// 5.2), otherwise how long the proxy says its own caches hold.
+///
+/// **The proxy's figure, and the configured one only as a fallback**
+/// (§12 Q13). `sharing.group_propagation_secs` was the same sum written by
+/// hand — its own documentation said to set it to the proxy's
+/// `buckets_ttl_secs` plus `reconcile_interval_secs` and
+/// `reconcile_grace_secs`, because this service could not read the proxy's
+/// configuration. It can now, so the hand-copied number is what answers where
+/// there is no channel, or before the proxy has ever replied.
 ///
 /// An access-key grant counts as nobody here: invalidating its key would be
 /// possible, but a retired grant is not worth a path of its own.
@@ -421,7 +440,11 @@ pub(crate) async fn propagation(state: &SharesState, person: Option<u32>) -> u32
         (Some(uid), Some(channel)) => channel.invalidate_uid(uid).await,
         _ => false,
     };
-    if told { 0 } else { state.cfg.group_propagation_secs }
+    if told {
+        return 0;
+    }
+    crate::proxy_channel::propagation_secs(state.facts.as_ref(), state.cfg.group_propagation_secs)
+        .await
 }
 
 /// The bucket, if `uid` owns it. Not theirs and not there are the same answer.
@@ -837,7 +860,32 @@ mod tests {
         }
     }
 
+    /// A proxy that says what its caches cost, or one that has not answered.
+    struct Says(Option<u32>);
+
+    #[async_trait::async_trait]
+    impl crate::proxy_channel::Facts for Says {
+        async fn facts(&self) -> Option<s32p_support::channel::ProxyFacts> {
+            self.0.map(|propagation_secs| s32p_support::channel::ProxyFacts {
+                endpoint: None,
+                region: "us-east-1".into(),
+                propagation_secs,
+            })
+        }
+    }
+
     fn service_with(cfg: SharingConfig) -> Service {
+        service_built(cfg, None)
+    }
+
+    fn service_with_facts(cfg: SharingConfig, facts: Option<u32>) -> Service {
+        service_built(cfg, Some(Arc::new(Says(facts))))
+    }
+
+    fn service_built(
+        cfg: SharingConfig,
+        facts: Option<Arc<dyn crate::proxy_channel::Facts>>,
+    ) -> Service {
         let yaml = format!(
             "version: 1\nusers:\n  - access_key: {KEY}\n    secret_key: {KEY_SECRET}\n    \
              username: alice\n    uid: {ALICE}\n    gid: {ALICE}\nbuckets: []\n"
@@ -876,6 +924,9 @@ mod tests {
             cfg,
         )
         .with_invalidate(told.clone());
+        if let Some(facts) = facts {
+            state = state.with_facts(facts);
+        }
         state.groups = groups;
         state.uids = uids;
         state.usernames = usernames;
@@ -1382,5 +1433,36 @@ mod tests {
         )
         .await;
         assert_eq!(code(&body), ErrorCode::MalformedRequest);
+    }
+
+    /// §12 Q13: the proxy's own figure, not the one an operator copied.
+    #[tokio::test]
+    async fn the_proxys_figure_beats_the_configured_one() {
+        let configured =
+            SharingConfig { deny_groups: vec!["users".into()], ..SharingConfig::default() };
+        let service = service_with_facts(configured, Some(690));
+        let (status, body) = share_as(&service, "b-mine", "group:physics", None, PASSWORD).await;
+        assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&body));
+        let result: ShareResult = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            result.visible_within_secs, 690,
+            "the configured 120 was the same sum copied by hand; the proxy holds it"
+        );
+    }
+
+    /// And a proxy that has not answered yet leaves the configured figure in
+    /// place, rather than a zero that would promise "now" on its behalf.
+    #[tokio::test]
+    async fn a_proxy_that_has_said_nothing_falls_back_to_the_configuration() {
+        let configured = SharingConfig {
+            deny_groups: vec!["users".into()],
+            group_propagation_secs: 45,
+            ..SharingConfig::default()
+        };
+        let service = service_with_facts(configured, None);
+        let (status, body) = share_as(&service, "b-mine", "group:physics", None, PASSWORD).await;
+        assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&body));
+        let result: ShareResult = serde_json::from_slice(&body).unwrap();
+        assert_eq!(result.visible_within_secs, 45);
     }
 }

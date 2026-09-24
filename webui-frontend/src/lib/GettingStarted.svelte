@@ -11,12 +11,17 @@
 <script lang="ts">
   import { t } from "./i18n.svelte";
   import { intercept } from "./router.svelte";
-  import { s3Site } from "./site.svelte";
+  import { loadS3, s3Facts } from "./s3.svelte";
   import type { Step } from "./start";
 
   let { steps }: { steps: Step[] } = $props();
 
-  const s3 = $derived(s3Site());
+  const s3 = $derived(s3Facts());
+  // The *connect a client* step names the endpoint and the region (§7.6).
+  // Once per session; this only renders behind the login.
+  $effect(() => {
+    void loadS3();
+  });
 
   function state(step: Step): string {
     if (step.done) return t("start.state.done");
@@ -47,7 +52,12 @@
           {#if s3.endpoint === undefined}
             <p class="elsewhere">{t("start.client.noEndpoint")}</p>
           {:else}
-            <p>{t("start.client.where", { endpoint: s3.endpoint, region: s3.region })}</p>
+            <p>
+              {t("start.client.where", {
+                endpoint: s3.endpoint,
+                region: s3.region ?? "us-east-1",
+              })}
+            </p>
           {/if}
         {:else if step.id === "share"}
           <p class="elsewhere">{t("start.notYet")}</p>

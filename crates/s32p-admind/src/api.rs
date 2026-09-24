@@ -226,7 +226,7 @@ async fn browse_route(
     }
 }
 
-async fn not_found() -> Response {
+pub(crate) async fn not_found() -> Response {
     reply(ErrorCode::NotFound)
 }
 

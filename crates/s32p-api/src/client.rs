@@ -22,7 +22,7 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
     ApiError, BrowseQuery, BrowseResponse, BucketsResponse, ConflictsResponse, LoginRequest,
-    LoginResponse, RegisterRequest, RegisteredBucket, UnregisteredBucket,
+    LoginResponse, RegisterRequest, RegisteredBucket, S3Facts, UnregisteredBucket,
     credentials::{
         CreateKeyRequest, IssuedKey, KeyView, KeysResponse, PasswordRequest, ScopeRequest,
     },
@@ -214,6 +214,15 @@ impl Client {
     /// `GET /v1/buckets`: the caller's buckets and the conflicts among them.
     pub async fn buckets(&self, credentials: &Credentials) -> Result<BucketsResponse, ClientError> {
         self.get(credentials, paths::BUCKETS).await
+    }
+
+    /// `GET /v1/s3`: what this deployment looks like to an S3 client — the
+    /// endpoint, the region, and how long a change takes to arrive.
+    ///
+    /// Every field is optional and an empty answer is ordinary: see
+    /// [`S3Facts`].
+    pub async fn s3_facts(&self, credentials: &Credentials) -> Result<S3Facts, ClientError> {
+        self.get(credentials, paths::S3).await
     }
 
     /// `GET /v1/conflicts`: the conflicts alone.

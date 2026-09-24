@@ -280,10 +280,11 @@ def test_without_a_theme_the_built_in_one_is_served(stack):
     # And no site has spoken, so the SPA falls back to its own catalogues.
     answered = browser(stack).get(url(stack, "/api/site")).json()
     assert answered["strings"] == {"de": {}, "en": {}}
-    # This stack runs no proxy, so there is no endpoint to name — which is the
-    # state the "secret issued" page has a sentence for (§7.4).
-    assert "endpoint" not in answered["s3"]
-    assert answered["s3"]["region"] == "us-east-1"
+    # This route answers the site's strings and nothing else. Where S3 clients
+    # point used to be here, as this service's own configuration; it is the
+    # proxy's, and it moved to `GET /api/s3` — which needs a session, as this
+    # one deliberately does not (§7.8, §12 Q13).
+    assert set(answered) == {"strings"}, answered
 
 
 def test_the_site_stylesheet_is_the_last_one_in_the_document(stack):
@@ -852,3 +853,37 @@ def test_what_unregistering_refuses_before_it_relays_anything(portal):
     # None of that removed it.
     listed = session.get(url(portal, "/api/buckets"))
     assert "bkt-data" in [b["bucket_id"] for b in listed.json()["buckets"]], listed.text
+
+
+@pytest.mark.requires_openbao
+def test_the_portal_says_what_it_does_not_know_about_s3(portal):
+    """§12 Q13's answer at this level: there is no proxy here and so no
+    channel, and the honest answer to all three questions is nothing at all.
+
+    This is the case that used to be a *configured* nothing — `webui.yaml`'s
+    `s3` section left out — and it has to keep reading correctly, because it is
+    what every deployment looks like before an operator has written
+    `server.public_endpoint` on the proxy.
+    """
+    session = _signed_in(portal)
+
+    answer = session.get(url(portal, "/api/s3"))
+    assert answer.status_code == 200, answer.text
+    assert answer.json() == {}, answer.text
+
+    # And it is not in `/api/site` any more, which is the route that is served
+    # before anybody has signed in.
+    site = session.get(url(portal, "/api/site"))
+    assert site.status_code == 200, site.text
+    assert "s3" not in site.json(), site.text
+
+
+@pytest.mark.requires_openbao
+def test_what_this_deployment_looks_like_needs_a_session(portal):
+    """Not personal, but not public either: `admind` authenticates every route,
+    and this one is relayed with the session's own portal token rather than a
+    service credential — which is what keeps that credential optional."""
+    anonymous = browser(portal)
+    out = anonymous.get(url(portal, "/api/s3"))
+    assert out.status_code == 401, out.text
+    assert out.json()["error"] == "invalid_credentials", out.text

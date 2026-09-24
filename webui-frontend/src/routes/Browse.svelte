@@ -24,7 +24,7 @@
   import { nameProblem, suggest } from "../lib/bucketName";
   import { t } from "../lib/i18n.svelte";
   import { session } from "../lib/session.svelte";
-  import { s3Site } from "../lib/site.svelte";
+  import { loadS3, s3Facts } from "../lib/s3.svelte";
   import { load, store } from "../lib/store.svelte";
   import {
     closeNode,
@@ -57,7 +57,7 @@
   let made = $state<string | null>(null);
 
   const username = $derived(session.user?.username ?? "");
-  const s3 = $derived(s3Site());
+  const s3 = $derived(s3Facts());
   /** Every path this person's own buckets already serve, for "already
    *  registered". A hint: a path stored under a different spelling — a root
    *  reached through a symbolic link is the ordinary case — will not match,
@@ -74,6 +74,9 @@
     if (session.user === null) return;
     void load();
     if (!tree.known) void loadRoots();
+    // For §7.7's sentence after a registration. Once per session, not per
+    // visit: `loadS3` returns straight away when it has already asked.
+    void loadS3();
   });
 
   async function goTo(event: SubmitEvent): Promise<void> {

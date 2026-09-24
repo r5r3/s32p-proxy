@@ -19,6 +19,13 @@
 //!   **best effort**: the key is already stored, so a proxy that cannot be
 //!   reached costs freshness and not the change. It is logged at warn and the
 //!   caller's request still succeeds.
+//! - [`Facts::facts`] reads the three deployment facts only the proxy holds
+//!   (`ProxyFacts`). **Cached**, because they are static for the proxy's
+//!   lifetime and because the one page that needs them cannot retry: §7.4's
+//!   view shows a secret once, so a proxy that happened to be down for that
+//!   request would leave a hole in the client configuration and offer no
+//!   second chance. [`CachedFacts`] reads once, refreshes slowly, and keeps
+//!   answering with what it last got.
 //! - [`spawn_usage_poller`] drains the proxy's per-key counts and writes
 //!   `last_used_at`, at most once per key per hour. The throttle compares the
 //!   polled time with the value the document already holds rather than
@@ -26,7 +33,11 @@
 //!   A count that is not worth a write is dropped: this is usage, not
 //!   accounting.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
@@ -38,8 +49,8 @@ use s32p_directory::UserDoc;
 use s32p_support::{
     browse_ctl::{CtlError, ErrorCode as CtlErrorCode, ListResponse},
     channel::{
-        self, InvalidateRequest, InvalidateResponse, KeyUsage, UidListRequest, UidStatRequest,
-        UidStatResponse, UsageReport,
+        self, InvalidateRequest, InvalidateResponse, KeyUsage, ProxyFacts, UidListRequest,
+        UidStatRequest, UidStatResponse, UsageReport,
     },
 };
 use tokio::net::UnixStream;
@@ -136,6 +147,105 @@ pub trait Stat: Send + Sync {
     async fn stat(&self, request: UidStatRequest) -> Result<UidStatResponse, BrowseFailure>;
 }
 
+/// The deployment facts, however they are come by. A trait so a route can be
+/// tested without a proxy, and so a deployment with no channel is simply one
+/// that has none of this rather than a special case in every caller.
+#[async_trait]
+pub trait Facts: Send + Sync {
+    /// The last known answer, or `None` if the proxy has never given one.
+    async fn facts(&self) -> Option<ProxyFacts>;
+}
+
+/// How long a known answer is used before the proxy is asked again.
+///
+/// Long, because nothing here changes without a proxy restart. Short enough
+/// that a restart with new configuration is picked up within a coffee break
+/// rather than needing one here too.
+const FACTS_REFRESH: Duration = Duration::from_secs(300);
+
+/// How long to wait after a failed attempt before trying again.
+///
+/// **A floor on the retry rate, and it is load-bearing.** Without it a proxy
+/// that is down means every share, withdrawal and alias pays a full
+/// [`CALL_TIMEOUT`] waiting for a socket nothing is listening on — and pays it
+/// one at a time, since a single lock covers the call. Shorter than
+/// [`FACTS_REFRESH`], because a deployment that knows nothing is a worse state
+/// to stay in than one holding a slightly old answer.
+const FACTS_RETRY: Duration = Duration::from_secs(30);
+
+/// [`Facts`] over the channel, holding the last answer.
+///
+/// **A failure never clears what is held.** The proxy going down does not
+/// change where it can be reached or what it signs for, so forgetting those
+/// would turn a transient outage into a client configuration with a hole in
+/// it — and §7.4's view is shown once, so there is no second chance to fill
+/// it. A proxy that has *never* answered is the only case with nothing to say.
+pub struct CachedFacts {
+    proxy: Arc<ProxyChannel>,
+    held:  tokio::sync::Mutex<Held>,
+}
+
+/// The last attempt and what is known, which are **not** the same thing: an
+/// attempt that failed still counts against the retry floor, and a value from
+/// an older attempt is still the best answer there is.
+#[derive(Default)]
+struct Held {
+    asked: Option<Instant>,
+    known: Option<ProxyFacts>,
+}
+
+impl Held {
+    /// Whether the proxy is worth asking again.
+    fn stale(&self) -> bool {
+        let interval = if self.known.is_some() { FACTS_REFRESH } else { FACTS_RETRY };
+        self.asked.is_none_or(|asked| asked.elapsed() >= interval)
+    }
+}
+
+impl CachedFacts {
+    pub fn new(proxy: Arc<ProxyChannel>) -> Self {
+        Self { proxy, held: tokio::sync::Mutex::new(Held::default()) }
+    }
+}
+
+#[async_trait]
+impl Facts for CachedFacts {
+    async fn facts(&self) -> Option<ProxyFacts> {
+        // One lock across the call, so a burst of requests on a cold cache
+        // makes one call to the proxy and not one each.
+        let mut held = self.held.lock().await;
+        if held.stale() {
+            // Before the call, not after: a call that times out has still been
+            // made, and the next request must not make it again at once.
+            held.asked = Some(Instant::now());
+            match self.proxy.facts().await {
+                Ok(facts) => held.known = Some(facts),
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    holding = held.known.is_some(),
+                    "the proxy did not say what this deployment looks like"
+                ),
+            }
+        }
+        held.known.clone()
+    }
+}
+
+/// How long a change that could not be announced takes to arrive.
+///
+/// The proxy's own figure where there is one, and the configured
+/// `sharing.group_propagation_secs` where there is not — no channel, or a proxy
+/// that has not answered yet. Written once here because sharing, aliasing and
+/// unregistering all have to say the same number, and a deployment where they
+/// disagreed would be one where two pages contradict each other about the same
+/// wait.
+pub async fn propagation_secs(facts: Option<&Arc<dyn Facts>>, configured: u32) -> u32 {
+    match facts {
+        Some(facts) => facts.facts().await.map_or(configured, |f| f.propagation_secs),
+        None => configured,
+    }
+}
+
 pub struct ProxyChannel {
     socket: PathBuf,
 }
@@ -148,6 +258,12 @@ impl ProxyChannel {
     /// Drain the proxy's usage counts.
     pub async fn usage(&self) -> Result<UsageReport> {
         self.post(channel::CHANNEL_USAGE_PATH, Vec::new()).await
+    }
+
+    /// What this deployment looks like from outside. See [`CachedFacts`],
+    /// which is what callers use.
+    pub async fn facts(&self) -> Result<ProxyFacts> {
+        self.post(channel::CHANNEL_FACTS_PATH, Vec::new()).await
     }
 
     async fn post<T: serde::de::DeserializeOwned>(&self, path: &str, body: Vec<u8>) -> Result<T> {
@@ -659,5 +775,40 @@ mod tests {
         assert_eq!(store.stored("stale"), Some(Some(NOW)), "an hour on, written again");
         assert_eq!(store.stored("raced"), Some(None), "a key changed under us is left");
         assert_eq!(store.stored("deleted"), None);
+    }
+
+    /// `Held` is the whole of the caching decision, and the part with
+    /// consequences is what happens when the proxy is **down** — see
+    /// [`FACTS_RETRY`]. It is tested here rather than through `CachedFacts`
+    /// because the alternative is a test that waits half a minute.
+    #[test]
+    fn a_proxy_that_has_never_answered_is_asked_again_soon_but_not_at_once() {
+        let never = Held::default();
+        assert!(never.stale(), "nothing has been asked yet");
+
+        let just_failed = Held { asked: Some(Instant::now()), known: None };
+        assert!(
+            !just_failed.stale(),
+            "a failed attempt still counts: otherwise every share pays the call timeout again"
+        );
+
+        let failed_a_while_ago =
+            Held { asked: Instant::now().checked_sub(FACTS_RETRY), known: None };
+        assert!(failed_a_while_ago.stale(), "a deployment knowing nothing keeps trying");
+    }
+
+    #[test]
+    fn a_known_answer_is_kept_far_longer_than_a_failure_is() {
+        let facts = ProxyFacts {
+            endpoint:         None,
+            region:           "us-east-1".into(),
+            propagation_secs: 120,
+        };
+        let held = |ago: Duration| Held {
+            asked: Instant::now().checked_sub(ago),
+            known: Some(facts.clone()),
+        };
+        assert!(!held(FACTS_RETRY).stale(), "nothing here changes without a proxy restart");
+        assert!(held(FACTS_REFRESH).stale(), "but a restart is picked up without one here");
     }
 }

@@ -77,6 +77,13 @@ def _port_open(host: str, port: int, timeout: float = 0.25, *, tls: bool = False
         return False
 
 
+#: "the harness's own base URL", which cannot be a default value because the
+#: port is not picked until the harness starts. `None` means something else
+#: entirely — an operator who never configured one — so the two need separate
+#: spellings.
+_OWN_URL = object()
+
+
 @dataclass
 class ProxyHarness:
     """Owns: a session tempdir, the proxy config, the directory file, the
@@ -87,6 +94,12 @@ class ProxyHarness:
     listen_port: int = 0  # 0 = auto-pick
     region: str = "us-east-1"
     public_scheme: str = "http"
+    #: What clients are told to point at, reported over the `admind` channel
+    #: (web UI §12 Q13). Sentinel, not `None`: `None` is a real deployment —
+    #: an operator who never wrote it — and a test needs to ask for that. The
+    #: default is this harness's own base URL, which is the honest answer here
+    #: because nothing terminates TLS in front of it.
+    public_endpoint: str | None | object = _OWN_URL
     # TLS material for the public listener. The proxy requires both when
     # `public_scheme` is "https" (config.rs rejects the config otherwise),
     # and it runs the key through the same secret-file check as the
@@ -203,6 +216,13 @@ class ProxyHarness:
                 "trusted_loopback_bypass": self.trusted_loopback_bypass,
             },
         }
+        # What clients are told to point at, which `listen` is not: the proxy
+        # reports this over the `admind` channel and the portal pastes it into
+        # a client configuration (web UI §12 Q13).
+        endpoint = self.base_url if self.public_endpoint is _OWN_URL else self.public_endpoint
+        if endpoint is not None:
+            server["public_endpoint"] = endpoint
+
         if self.public_scheme == "https":
             if self.tls_cert_path is None or self.tls_key_path is None:
                 raise ValueError(

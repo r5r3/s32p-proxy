@@ -7,6 +7,7 @@
 
 import { CSRF_HEADER, csrfToken } from "./csrf";
 import { forget } from "./issued.svelte";
+import { forgetS3 } from "./s3.svelte";
 import { forgetAll } from "./store.svelte";
 import { forgetTree } from "./tree.svelte";
 
@@ -52,6 +53,9 @@ export async function endSession(): Promise<void> {
     // frame before their own arrives.
     forgetAll();
     forgetTree();
+    // Not the person's, but the *attempt* was theirs: a second person signing
+    // in on this tab must ask again rather than inherit a failed one.
+    forgetS3();
     // And then ask, rather than assert. It costs one request and it is how the
     // page stops guessing: if the logout did not happen, the login form is not
     // what this browser should be looking at.

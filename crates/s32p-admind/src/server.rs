@@ -87,7 +87,6 @@ pub struct PeerAddr(pub SocketAddr);
 /// state, they are always passed together, and at the call sites that have none
 /// — every unit test of another route — `Features::default()` says that in one
 /// word instead of four `None`s whose order has to be counted.
-#[derive(Default)]
 pub struct Features {
     /// The key routes of companion §10.1.
     pub credentials:  Option<CredentialState>,
@@ -95,9 +94,26 @@ pub struct Features {
     pub registration: Option<RegistrationState>,
     /// Sharing, and the local names that go with it (§4.4).
     pub shares:       Option<SharesState>,
-    /// Suggesting who to share with: present only where `ldap.suggest` names a
-    /// directory to ask (§15 Q8b).
+    /// Suggesting who to share with: present only where `directory_search`
+    /// names a directory to ask (§15 Q8b).
     pub recipients:   Option<crate::recipients::RecipientsState>,
+    /// What this deployment looks like to an S3 client (web UI §12 Q13).
+    /// Always served where anything is: a deployment that knows none of it
+    /// answers an empty object, which is what the portal renders as *ask an
+    /// operator*.
+    pub s3:           crate::s3::S3State,
+}
+
+impl Default for Features {
+    fn default() -> Self {
+        Self {
+            credentials:  None,
+            registration: None,
+            shares:       None,
+            recipients:   None,
+            s3:           crate::s3::S3State { facts: None },
+        }
+    }
 }
 
 /// The service: [`api::routes`], logout, the credential routes, the
@@ -111,8 +127,10 @@ pub fn router(
     names: ServerNames,
     features: Features,
 ) -> Router {
-    let Features { credentials, registration, shares, recipients } = features;
-    let mut routes = api::routes(api_state).merge(login::logout_routes(auth_state.tokens.clone()));
+    let Features { credentials, registration, shares, recipients, s3 } = features;
+    let mut routes = api::routes(api_state)
+        .merge(login::logout_routes(auth_state.tokens.clone()))
+        .merge(crate::s3::routes(s3));
     if let Some(credentials) = credentials {
         routes = routes.merge(credentials::routes(credentials));
     }
