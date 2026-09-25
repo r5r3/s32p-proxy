@@ -64,11 +64,17 @@ WHOSE = "whose.txt"
 
 
 @pytest.fixture(scope="session")
-def openbao_harness(openbao_server, tmp_path_factory) -> ProxyHarness:
+def openbao_harness(openbao_server, tmp_path_factory, io_uring_required) -> ProxyHarness:
     """A proxy backed by OpenBao, seeded with one user + one bucket.
 
     Single-uid: the seeded user is the test runner, so workers spawn as us
     (the harness keeps `pass_user_flag_if_root=False`).
+
+    `io_uring_required` because this builds a `ProxyHarness` of its own rather
+    than taking `proxy_harness`, which probes for itself. Without it, a host
+    with `kernel.io_uring_disabled=2` does not skip these — every worker spawn
+    times out after 20s and nine tests fail on client timeouts, which reads as
+    a broken build rather than as a machine the data path cannot run on.
     """
     session_dir = tmp_path_factory.mktemp("s32p-openbao")
     me = pwd.getpwuid(os.getuid())

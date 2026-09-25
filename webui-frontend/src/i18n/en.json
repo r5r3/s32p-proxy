@@ -205,6 +205,7 @@
     "jump": "Jump to a path",
     "go": "Go",
     "noRoots": "There is nowhere you may browse. Ask your operator for a browse grant.",
+    "noRegisterHere": "Nothing in this directory can be registered as a bucket.",
     "empty": "This directory is empty.",
     "more": "Show more",
     "register": "Register",
@@ -214,7 +215,6 @@
     "unreadable": "cannot be read",
     "uid": "uid {uid}",
     "why": {
-      "noRootHere": "registering is not allowed here",
       "notYours": "not yours",
       "alreadyRegistered": "already registered"
     },
@@ -223,8 +223,7 @@
       "group": "available to the group {group}",
       "you": "available to you alone"
     },
-    "looking": "Looking…",
-    "lookOnly": "you may look here, not register"
+    "looking": "Looking…"
   },
   "register": {
     "heading": "Register {directory} as a bucket",

@@ -44,6 +44,17 @@
   <p class="failed" role="alert">{here.failed}</p>
 {:else if here.listing !== null}
   {@const listing = here.listing}
+  <!-- Said once, here, and driven by what the listing says rather than by the
+       grant on the root this was reached through. Those are not the same
+       question: grants add up, so a root carrying only `browse` nested inside
+       one carrying `browse_register` does not take registering away, and
+       `register_root` — the deepest root that contains this path and carries
+       the grant — is the service's own answer. The badge this replaced read
+       the root's grant and could sit above a working *Register* button. -->
+  {#if listing.register_root === undefined && here.entries.length > 0}
+    <p class="meta nowhere">{t("browse.noRegisterHere")}</p>
+  {/if}
+
   <ul>
     {#each here.entries as entry (entry.name)}
       {@const verdict = registerable(entry, listing, username, registered)}
@@ -80,7 +91,9 @@
             <Button size="small" class="register-here" onclick={() => onregister(verdict.path, entry.name)}>
               {t("browse.register")}
             </Button>
-          {:else if verdict.why !== "notADirectory"}
+          {:else if verdict.why !== "notADirectory" && verdict.why !== "noRootHere"}
+            <!-- `noRootHere` is the one reason that is true of every row at
+                 once, so it is said above the list and not on each of them. -->
             <span class="why">{t(`browse.why.${verdict.why}`)}</span>
           {/if}
         </div>
@@ -148,8 +161,13 @@
     font-size: var(--text-size-caption);
   }
 
-  .empty {
+  .empty,
+  .nowhere {
     padding-left: var(--space-lg);
+  }
+
+  .nowhere {
+    margin: 0 0 var(--space-sm);
   }
 
   .failed {

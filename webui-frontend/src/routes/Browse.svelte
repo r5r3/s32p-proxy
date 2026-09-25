@@ -176,11 +176,6 @@
           </button>
           <code class="path">{root.path}</code>
           <span class="why">{why(root.via)}</span>
-          {#if root.grant === "browse"}
-            <!-- Said once, on the root, rather than on every directory under
-                 it: this is where the answer comes from. -->
-            <span class="why">{t("browse.lookOnly")}</span>
-          {/if}
         </div>
 
         {#if open}

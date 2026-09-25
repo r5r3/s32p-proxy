@@ -163,12 +163,21 @@ def test_per_ip_concurrent_request_cap_returns_429(restricted_proxy):
     )
 
 
-def test_per_ip_cap_releases_slot_after_request_completes(restricted_proxy):
+def test_per_ip_cap_releases_slot_after_request_completes(
+    restricted_proxy, io_uring_required
+):
     """Sanity: serial signed requests under the cap never trip the limiter.
 
     Each request must release its slot in `logging()` so the counter
     returns to zero and the next request gets a fresh slot. Without
     proper release this test would 429 on request #5.
+
+    `io_uring_required`, unlike its sibling above: this one needs the request
+    to *complete*, so it reaches a data worker. On a host that forbids
+    io_uring the spawn takes the full 20s and the client's 10s read timeout
+    fires first — a `ReadTimeout`, which reads as a broken limiter rather than
+    as a machine the data path cannot run on. The sibling only needs the
+    limiter to answer, which it does before any worker matters.
     """
     base = restricted_proxy.base_url
     region = restricted_proxy.region

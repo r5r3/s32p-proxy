@@ -205,6 +205,7 @@
     "jump": "Zu einem Pfad springen",
     "go": "Los",
     "noRoots": "Es gibt nichts, was Sie durchsuchen dürfen. Fragen Sie Ihren Betreiber nach einer Browse-Berechtigung.",
+    "noRegisterHere": "In diesem Verzeichnis lässt sich nichts als Bucket registrieren.",
     "empty": "Dieses Verzeichnis ist leer.",
     "more": "Mehr anzeigen",
     "register": "Registrieren",
@@ -214,7 +215,6 @@
     "unreadable": "nicht lesbar",
     "uid": "uid {uid}",
     "why": {
-      "noRootHere": "hier ist Registrieren nicht erlaubt",
       "notYours": "gehört Ihnen nicht",
       "alreadyRegistered": "bereits registriert"
     },
@@ -223,8 +223,7 @@
       "group": "für die Gruppe {group} verfügbar",
       "you": "nur für Sie verfügbar"
     },
-    "looking": "Einen Moment …",
-    "lookOnly": "hier dürfen Sie schauen, nicht registrieren"
+    "looking": "Einen Moment …"
   },
   "register": {
     "heading": "{directory} als Bucket registrieren",
