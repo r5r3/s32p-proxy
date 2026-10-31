@@ -7,6 +7,7 @@
   import type { Snippet } from "svelte";
 
   import Button from "./Button.svelte";
+  import Notice from "./Notice.svelte";
   import Field from "./Field.svelte";
   import { t } from "./i18n.svelte";
 
@@ -54,7 +55,7 @@
   <form onsubmit={submit}>
     <h2 id="password-prompt-heading">{heading}</h2>
     {#if warning !== null}
-      <p class="warning">{warning}</p>
+      <Notice live="off">{warning}</Notice>
     {/if}
     <p class="why">{t("keys.prompt.explain")}</p>
 
@@ -72,7 +73,7 @@
     />
 
     {#if problem !== null}
-      <p class="problem" role="alert">{problem}</p>
+      <Notice>{problem}</Notice>
     {/if}
 
     <div class="actions">
@@ -109,20 +110,7 @@
     font-size: var(--text-size-caption);
   }
 
-  .warning {
-    background: var(--color-bg-danger-muted);
-    border-radius: var(--radius-default);
-    color: var(--color-fg-danger);
-    padding: var(--space-sm) var(--space-md);
-  }
 
-  .problem {
-    background: var(--color-bg-danger-muted);
-    border-radius: var(--radius-default);
-    color: var(--color-fg-danger);
-    margin: var(--space-md) 0 0;
-    padding: var(--space-sm) var(--space-md);
-  }
 
   .actions {
     display: flex;

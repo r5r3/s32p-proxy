@@ -8,9 +8,14 @@
 <script lang="ts">
   import Button from "../lib/Button.svelte";
   import Field from "../lib/Field.svelte";
+  import Label from "../lib/Label.svelte";
+  import Loading from "../lib/Loading.svelte";
+  import Notice from "../lib/Notice.svelte";
   import Page from "../lib/Page.svelte";
   import PasswordPrompt from "../lib/PasswordPrompt.svelte";
   import RecipientField from "../lib/RecipientField.svelte";
+  import Row from "../lib/Row.svelte";
+  import RowList from "../lib/RowList.svelte";
   import { unregisterBucket } from "../lib/buckets";
   import { day } from "../lib/format";
   import { t } from "../lib/i18n.svelte";
@@ -270,7 +275,7 @@
     </p>
     <p class="back"><a href="/" onclick={intercept}>{t("bucket.back")}</a></p>
   {:else if !store.known}
-    <p class="muted">{t("profile.loading")}</p>
+    <Loading />
   {:else if bucket === null && conflict === null}
     <h1>{t("bucket.notFound")}</h1>
     <p>{t("bucket.notFoundBody")}</p>
@@ -281,10 +286,10 @@
     <p class="muted"><code>{bucketId}</code></p>
 
     {#if notice !== null}
-      <p class="notice" role="status">{notice}</p>
+      <Notice tone="success">{notice}</Notice>
     {/if}
     {#if trouble !== null}
-      <p class="problem" role="alert">{trouble}</p>
+      <Notice>{trouble}</Notice>
     {/if}
 
     {#if bucket !== null}
@@ -310,41 +315,46 @@
     {#if bucket?.owned === true}
       <h2>{t("share.heading")}</h2>
       {#if shares === null}
-        <p class="muted">{t("profile.loading")}</p>
+        <Loading />
       {:else if shares.length === 0}
         <p class="muted">{t("share.none")}</p>
       {:else}
-        <ul class="shares">
+        <RowList>
           {#each shares as entry (entry.to)}
             {@const who = fromWire(entry.to)}
-            <li>
-              <div class="row">
-                <span class="who">
-                  {who === null
-                    ? entry.to
-                    : t(`share.kind.${who.kind}`, { name: who.value })}
-                </span>
-                <span class="muted">
+            <Row>
+              {#snippet title()}
+                <h3>
+                  {who === null ? entry.to : t(`share.kind.${who.kind}`, { name: who.value })}
+                </h3>
+              {/snippet}
+              {#snippet badges()}
+                <Label>
                   {entry.access === "read_write" ? t("share.readWrite") : t("share.readOnly")}
-                  {#if entry.share_as !== undefined}
-                    · {t("share.as", { name: entry.share_as })}
-                  {/if}
-                  {#if entry.created_at !== undefined}
-                    · {day(entry.created_at)}
-                  {/if}
-                </span>
-                <Button size="small" variant="danger" class="away" onclick={() => void withdraw(entry)}>
+                </Label>
+              {/snippet}
+              {#snippet meta()}
+                {#if entry.share_as !== undefined}
+                  <span>{t("share.as", { name: entry.share_as })}</span>
+                {/if}
+                {#if entry.created_at !== undefined}
+                  <span>{day(entry.created_at)}</span>
+                {/if}
+                {#if who !== null && who.kind !== "user" && who.kind !== "group"}
+                  <!-- A grant an operator wrote, or one a departure left
+                       behind. It can be withdrawn; it cannot be made again
+                       here. -->
+                  <span>{t("share.notMadeHere")}</span>
+                {/if}
+              {/snippet}
+              {#snippet actions()}
+                <Button size="small" variant="danger" onclick={() => void withdraw(entry)}>
                   {t("share.revoke")}
                 </Button>
-              </div>
-              {#if who !== null && who.kind !== "user" && who.kind !== "group"}
-                <!-- A grant an operator wrote, or one a departure left behind.
-                     It can be withdrawn; it cannot be made again here. -->
-                <p class="muted">{t("share.notMadeHere")}</p>
-              {/if}
-            </li>
+              {/snippet}
+            </Row>
           {/each}
-        </ul>
+        </RowList>
       {/if}
 
       <Button variant="primary" class="add" onclick={() => (asking = true)}>
@@ -420,7 +430,7 @@
            directory search is a convenience with its own `base_dn`, and the
            OS is what decides who exists (§4.2) — so a name it never suggested
            can still be the right one. -->
-      <p class="problem hint" role="status">{noSuchRecipient}</p>
+      <Notice size="small" live="status" class="hint">{noSuchRecipient}</Notice>
     {:else}
       <p class="muted hint">{t("share.toHint")}</p>
     {/if}
@@ -495,20 +505,6 @@
     font-size: var(--text-size-caption);
   }
 
-  .problem {
-    background: var(--color-bg-danger-muted);
-    border-radius: var(--radius-default);
-    color: var(--color-fg-danger);
-    padding: var(--space-sm) var(--space-md);
-  }
-
-  .notice {
-    background: var(--color-bg-success-muted);
-    border-radius: var(--radius-default);
-    color: var(--color-fg-success);
-    padding: var(--space-md);
-  }
-
   h2 {
     font-size: var(--text-size-title);
     margin-top: var(--space-xl);
@@ -531,26 +527,11 @@
     overflow-wrap: anywhere;
   }
 
-  .shares {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-  }
-
-  .shares li {
-    border-top: var(--border-width) solid var(--color-border-muted);
-    padding: var(--space-md) 0;
-  }
-
   .row {
     align-items: baseline;
     display: flex;
     flex-wrap: wrap;
     gap: var(--space-md);
-  }
-
-  .who {
-    font-weight: var(--text-weight-semibold);
   }
 
   fieldset legend,
@@ -571,13 +552,9 @@
     padding: 0;
   }
 
-  .hint {
+  .hint,
+  :global(.notice.hint) {
     margin: var(--space-sm) 0 var(--space-lg);
-  }
-
-  /* The withdraw control sits at the far end of the row it belongs to. */
-  :global(.away) {
-    margin-left: auto;
   }
 
   :global(.add) {

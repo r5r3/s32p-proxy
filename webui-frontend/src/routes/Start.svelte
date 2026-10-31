@@ -7,6 +7,8 @@
      because the two sentences it carries about what this product does are
      worth being able to go back to. -->
 <script lang="ts">
+  import Loading from "../lib/Loading.svelte";
+  import Notice from "../lib/Notice.svelte";
   import Page from "../lib/Page.svelte";
   import GettingStarted from "../lib/GettingStarted.svelte";
   import { t } from "../lib/i18n.svelte";
@@ -26,29 +28,16 @@
   <h1>{t("start.heading")}</h1>
 
   {#if store.trouble !== null}
-    <p class="problem" role="alert">{store.trouble}</p>
+    <Notice>{store.trouble}</Notice>
   {/if}
 
-  {#if store.known}
+  {#if !store.known}
+    <Loading />
+  {:else}
     {#if settled(list)}
-      <p class="settled">{t("start.settled")}</p>
+      <Notice tone="success" live="off">{t("start.settled")}</Notice>
     {/if}
     <GettingStarted steps={list} />
   {/if}
 </Page>
 
-<style>
-  .problem {
-    background: var(--color-bg-danger-muted);
-    border-radius: var(--radius-default);
-    color: var(--color-fg-danger);
-    padding: var(--space-sm) var(--space-md);
-  }
-
-  .settled {
-    background: var(--color-bg-success-muted);
-    border-radius: var(--radius-default);
-    color: var(--color-fg-success);
-    padding: var(--space-md);
-  }
-</style>

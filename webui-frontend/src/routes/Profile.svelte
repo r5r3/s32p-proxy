@@ -10,8 +10,13 @@
 <script lang="ts">
   import Button from "../lib/Button.svelte";
   import Field from "../lib/Field.svelte";
+  import Label from "../lib/Label.svelte";
+  import Loading from "../lib/Loading.svelte";
+  import Notice from "../lib/Notice.svelte";
   import Page from "../lib/Page.svelte";
   import PasswordPrompt from "../lib/PasswordPrompt.svelte";
+  import Row from "../lib/Row.svelte";
+  import RowList from "../lib/RowList.svelte";
   import ScopeEditor from "../lib/ScopeEditor.svelte";
   import { day, moment } from "../lib/format";
   import { t } from "../lib/i18n.svelte";
@@ -130,55 +135,51 @@
   <h1>{t("profile.heading")}</h1>
 
   {#if !store.known}
-    <p class="muted">{t("profile.loading")}</p>
+    <Loading />
   {:else if store.trouble !== null}
-    <p class="problem" role="alert">{store.trouble}</p>
+    <Notice>{store.trouble}</Notice>
   {:else if held !== null}
     {#if held.keys.length === 0}
       <p>{t("profile.none")}</p>
     {:else}
       <p class="muted">{t("profile.count", { held: held.keys.length, max: held.max_keys })}</p>
-    {/if}
 
-    <ul class="keys">
-      {#each held.keys as key (key.access_key)}
-        <li class="key">
-          <div class="name">
-            <h2>{key.access_key}</h2>
-            {#if key.disabled_at_epoch_secs !== undefined}
-              <span class="disabled">{t("profile.status.disabled")}</span>
+      <RowList>
+        {#each held.keys as key (key.access_key)}
+          {@const disabled = key.disabled_at_epoch_secs !== undefined}
+          <Row>
+            {#snippet title()}
+              <h2 class="key">{key.access_key}</h2>
+            {/snippet}
+            {#snippet badges()}
+              {#if disabled}
+                <Label tone="danger">{t("profile.status.disabled")}</Label>
+              {/if}
+            {/snippet}
+            {#snippet meta()}
+              <span><span class="term">{t("profile.created")}</span> {day(key.created_at_epoch_secs)}</span>
+              <span><span class="term">{t("profile.rotated")}</span> {day(key.rotated_at_epoch_secs)}</span>
+              <span><span class="term">{t("profile.lastUsed")}</span> {moment(key.last_used_at_epoch_secs)}</span>
+              <span><span class="term">{t("profile.reaches")}</span> {reaches(key)}</span>
+            {/snippet}
+            {#snippet actions()}
+              <Button size="small" onclick={() => (asking = { what: "rotate", key })}>
+                {t("profile.rotate")}
+              </Button>
+              <Button size="small" onclick={() => (asking = { what: "scope", key })}>
+                {t("profile.scope")}
+              </Button>
+              <Button size="small" variant="danger" onclick={() => (asking = { what: "delete", key })}>
+                {t("profile.delete")}
+              </Button>
+            {/snippet}
+            {#if disabled}
+              <Notice size="small" live="off">{t("profile.disabledNote")}</Notice>
             {/if}
-          </div>
-
-          {#if key.disabled_at_epoch_secs !== undefined}
-            <p class="problem">{t("profile.disabledNote")}</p>
-          {/if}
-
-          <dl>
-            <dt>{t("profile.created")}</dt>
-            <dd>{day(key.created_at_epoch_secs)}</dd>
-            <dt>{t("profile.rotated")}</dt>
-            <dd>{day(key.rotated_at_epoch_secs)}</dd>
-            <dt>{t("profile.lastUsed")}</dt>
-            <dd>{moment(key.last_used_at_epoch_secs)}</dd>
-            <dt>{t("profile.reaches")}</dt>
-            <dd>{reaches(key)}</dd>
-          </dl>
-
-          <div class="actions">
-            <Button size="small" onclick={() => (asking = { what: "rotate", key })}>
-              {t("profile.rotate")}
-            </Button>
-            <Button size="small" onclick={() => (asking = { what: "scope", key })}>
-              {t("profile.scope")}
-            </Button>
-            <Button size="small" variant="danger" onclick={() => (asking = { what: "delete", key })}>
-              {t("profile.delete")}
-            </Button>
-          </div>
-        </li>
-      {/each}
-    </ul>
+          </Row>
+        {/each}
+      </RowList>
+    {/if}
 
     <p class="muted hint">{t("profile.lastUsedHint")}</p>
 
@@ -257,70 +258,19 @@
     margin-top: var(--space-lg);
   }
 
-  .problem {
-    background: var(--color-bg-danger-muted);
-    border-radius: var(--radius-default);
-    color: var(--color-fg-danger);
-    padding: var(--space-sm) var(--space-md);
-  }
-
-  .keys {
-    list-style: none;
-    margin: var(--space-xl) 0 0;
-    padding: 0;
-  }
-
   .key {
-    border-top: var(--border-width) solid var(--color-border-muted);
-    padding: var(--space-lg) 0;
-  }
-
-  .name {
-    align-items: baseline;
-    display: flex;
-    gap: var(--space-md);
-  }
-
-  h2 {
     font-family: var(--font-mono);
-    font-size: var(--text-size-title-small);
-    margin: 0;
     word-break: break-all;
   }
 
-  .disabled {
-    background: var(--color-bg-danger-muted);
-    border-radius: var(--radius-default);
-    color: var(--color-fg-danger);
-    font-size: var(--text-size-caption);
-    padding: 0 var(--space-sm);
-  }
-
-  dl {
-    display: grid;
-    gap: var(--space-xs) var(--space-lg);
-    grid-template-columns: max-content 1fr;
-    margin: var(--space-md) 0;
-  }
-
-  dt {
-    color: var(--color-fg-muted);
-    font-size: var(--text-size-caption);
-  }
-
-  dd {
-    margin: 0;
-    overflow-wrap: anywhere;
-  }
-
-  .actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-sm);
+  /* The label half of a metadata pair: a step stronger than the value's muted
+     grey, so the eye can find "Last used" in a line of dates. */
+  .term {
+    color: var(--color-fg-default);
   }
 
   :global(.create) {
-    margin-top: var(--space-xl);
+    margin-top: var(--space-lg);
   }
 
   :global(.suffix) {

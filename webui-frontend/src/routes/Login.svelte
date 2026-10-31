@@ -5,6 +5,7 @@
 <script lang="ts">
   import Button from "../lib/Button.svelte";
   import Card from "../lib/Card.svelte";
+  import Notice from "../lib/Notice.svelte";
   import Field from "../lib/Field.svelte";
   import { postJson } from "../lib/api";
   import { t } from "../lib/i18n.svelte";
@@ -69,7 +70,7 @@
     />
 
     {#if problem !== null}
-      <p class="problem" role="alert">{problem}</p>
+      <Notice class="flush">{problem}</Notice>
     {/if}
 
     <Button type="submit" variant="primary" disabled={busy} {busy} class="submit">
@@ -90,12 +91,9 @@
     gap: var(--space-lg);
   }
 
-  .problem {
-    background: var(--color-bg-danger-muted);
-    border-radius: var(--radius-default);
-    color: var(--color-fg-danger);
+  /* The form's own gap spaces it; a margin of its own would double that. */
+  form :global(.flush) {
     margin: 0;
-    padding: var(--space-sm) var(--space-md);
   }
 
   /* The one action on the page, and the page is nothing else: full width, as

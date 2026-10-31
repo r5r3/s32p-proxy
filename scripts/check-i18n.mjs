@@ -15,6 +15,12 @@
 //   4. Every plural is one the SPA's renderer can read. A form it cannot parse
 //      is not a missing word — it puts `{seconds, plural, one {…` on the
 //      screen, which is the kind of thing that ships.
+//   5. Every key the frontend asks for exists. 1 compares the catalogues with
+//      each other, so a key missing from *both* passed it, and the page showed
+//      its raw name — `buckets.reaches` did, on every bucket's page, from
+//      phase 3 until 2026-10-31. A literal `t("a.b")` must name a key; a key
+//      built at runtime, `` t(`a.${x}`) ``, can only be checked as far as its
+//      fixed prefix, so some key must start with `a.`.
 //
 // Untranslated on purpose (§6.3): access key IDs, bucket names, the S3 and
 // `rclone` snippets, the bucket-name rule. Those are literals, and a catalogue
@@ -23,7 +29,16 @@
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 
-import { FRONTEND, frontendIsThere, isFile, nothingToCheck, read, shortPath, verdict } from "./common.mjs";
+import {
+  FRONTEND,
+  frontendIsThere,
+  isFile,
+  nothingToCheck,
+  read,
+  shortPath,
+  verdict,
+  walk,
+} from "./common.mjs";
 
 const NAME = "check-i18n";
 
@@ -90,6 +105,36 @@ function placeholders(text) {
   if (typeof text !== "string") return new Set();
   const flattened = text.replace(PLURAL, (_whole, name) => `{${name}}`);
   return new Set([...flattened.matchAll(/\{\s*([A-Za-z0-9_]+)/g)].map(([, name]) => name));
+}
+
+/** A call to the translation function: `t("a.b"` or `` t(`a.${x}` ``.
+ *  `\b` keeps `split(` and `.set(` out; a call spelled with single quotes is
+ *  not one this codebase writes, and Prettier would not leave one. */
+const CALL = /\bt\(\s*(?:"([^"\n]*)"|`([^`\n]*)`)/g;
+
+/** Every key the frontend's own source asks for, with where it asked. */
+function usedKeys() {
+  const out = [];
+  for (const path of walk(join(FRONTEND, "src"), [".svelte", ".ts"])) {
+    if (path.endsWith(".test.ts")) continue;
+    const text = read(path);
+    for (const match of text.matchAll(CALL)) {
+      const line = text.slice(0, match.index).split("\n").length;
+      const where = `${shortPath(path)}:${line}`;
+      if (match[1] !== undefined) {
+        out.push({ where, key: match[1], exact: true });
+      } else {
+        const dollar = match[2].indexOf("${");
+        // A template with nothing interpolated is a literal by other means.
+        out.push(
+          dollar === -1
+            ? { where, key: match[2], exact: true }
+            : { where, key: match[2].slice(0, dollar), exact: false },
+        );
+      }
+    }
+  }
+  return out;
 }
 
 /** The error codes the API can answer with, from the crate that defines them. */
@@ -175,7 +220,18 @@ function main() {
     }
   }
 
-  verdict(NAME, problems, `${every.size} keys, ${codes.length} error codes, ${LOCALES.join(" + ")}`);
+  // 5: the keys the pages ask for. Checked against the union: a key in only
+  // one catalogue is already reported by 1, and saying it twice helps nobody.
+  const used = usedKeys();
+  for (const { where, key, exact } of used) {
+    if (exact) {
+      if (!every.has(key)) problems.push(`${where}: t("${key}") is in no catalogue`);
+    } else if (![...every].some((known) => known.startsWith(key))) {
+      problems.push(`${where}: no catalogue key starts with "${key}"`);
+    }
+  }
+
+  verdict(NAME, problems, `${used.length} uses checked, ${every.size} keys, ${codes.length} error codes, ${LOCALES.join(" + ")}`);
 }
 
 main();

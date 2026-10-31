@@ -10,6 +10,7 @@
 <script lang="ts">
   import Button from "../lib/Button.svelte";
   import CopyBlock from "../lib/CopyBlock.svelte";
+  import Notice from "../lib/Notice.svelte";
   import Page from "../lib/Page.svelte";
   import { t } from "../lib/i18n.svelte";
   import { forget, issuedFor } from "../lib/issued.svelte";
@@ -87,10 +88,10 @@
         : t("secret.createdHeading")}
     </h1>
 
-    <p class="warning" role="alert">
+    <Notice>
       {t("secret.warning")}
       {#if shown.rotated}{" "}{t("secret.rotatedWarning")}{/if}
-    </p>
+    </Notice>
 
     <CopyBlock label={t("secret.accessKey")} text={shown.key.access_key} />
     <CopyBlock label={t("secret.secretKey")} text={shown.key.secret_key} />
@@ -110,12 +111,6 @@
 </Page>
 
 <style>
-  .warning {
-    background: var(--color-bg-danger-muted);
-    border-radius: var(--radius-default);
-    color: var(--color-fg-danger);
-    padding: var(--space-md);
-  }
 
   .hint {
     color: var(--color-fg-muted);

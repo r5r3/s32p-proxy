@@ -19,6 +19,8 @@
 <script lang="ts">
   import Button from "../lib/Button.svelte";
   import Field from "../lib/Field.svelte";
+  import Loading from "../lib/Loading.svelte";
+  import Notice from "../lib/Notice.svelte";
   import Page from "../lib/Page.svelte";
   import PasswordPrompt from "../lib/PasswordPrompt.svelte";
   import TreeNode from "../lib/TreeNode.svelte";
@@ -129,12 +131,12 @@
   </div>
 
   {#if made !== null}
-    <p class="made" role="status">
+    <Notice tone="success">
       {t("browse.registered", { name: made })}
       {s3.propagation_secs === undefined
         ? t("browse.soon")
         : t("browse.inSeconds", { seconds: s3.propagation_secs })}
-    </p>
+    </Notice>
   {/if}
 
   <form class="jump" onsubmit={goTo}>
@@ -150,13 +152,15 @@
       <Button type="submit" disabled={jumping} busy={jumping}>{t("browse.go")}</Button>
     </div>
     {#if jumpProblem !== null}
-      <p class="problem" role="alert">{jumpProblem}</p>
+      <Notice>{jumpProblem}</Notice>
     {/if}
   </form>
 
   {#if tree.trouble !== null}
-    <p class="problem" role="alert">{tree.trouble}</p>
-  {:else if tree.known && tree.roots.length === 0}
+    <Notice>{tree.trouble}</Notice>
+  {:else if !tree.known}
+    <Loading />
+  {:else if tree.roots.length === 0}
     <p class="muted">{t("browse.noRoots")}</p>
   {/if}
 
@@ -218,20 +222,7 @@
     font-size: var(--text-size-caption);
   }
 
-  .problem {
-    background: var(--color-bg-danger-muted);
-    border-radius: var(--radius-default);
-    color: var(--color-fg-danger);
-    margin: var(--space-sm) 0 0;
-    padding: var(--space-sm) var(--space-md);
-  }
 
-  .made {
-    background: var(--color-bg-success-muted);
-    border-radius: var(--radius-default);
-    color: var(--color-fg-success);
-    padding: var(--space-md);
-  }
 
   .head {
     align-items: baseline;

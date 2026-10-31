@@ -6,6 +6,8 @@
 <script lang="ts">
   import TreeNode from "./TreeNode.svelte";
   import Button from "./Button.svelte";
+  import Loading from "./Loading.svelte";
+  import Notice from "./Notice.svelte";
   import type { BrowseEntry, BrowseRoot } from "./browse";
   import { day } from "./format";
   import { t } from "./i18n.svelte";
@@ -41,7 +43,7 @@
   <!-- In its place, not over the page: the rest of the tree is still good, and
        "too large to list" is answered by typing the path of the subdirectory
        somebody actually wanted. -->
-  <p class="failed" role="alert">{here.failed}</p>
+  <Notice size="small" class="in-tree">{here.failed}</Notice>
 {:else if here.listing !== null}
   {@const listing = here.listing}
   <!-- Said once, here, and driven by what the listing says rather than by the
@@ -115,7 +117,7 @@
     </Button>
   {/if}
 {:else if here.loading}
-  <p class="meta">{t("browse.looking")}</p>
+  <Loading label={t("browse.looking")} />
 {/if}
 
 <style>
@@ -170,13 +172,9 @@
     margin: 0 0 var(--space-sm);
   }
 
-  .failed {
-    background: var(--color-bg-danger-muted);
-    border-radius: var(--radius-default);
-    color: var(--color-fg-danger);
-    font-size: var(--text-size-caption);
+  /* Indented to the level it is about. */
+  :global(.notice.in-tree) {
     margin: var(--space-sm) 0 var(--space-sm) var(--space-lg);
-    padding: var(--space-sm) var(--space-md);
   }
 
   /* The register control sits at the far end of its row, away from the name

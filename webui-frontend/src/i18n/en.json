@@ -1,6 +1,7 @@
 {
   "app": {
-    "name": "s32p"
+    "name": "s32p",
+    "loading": "Loading…"
   },
   "site": {
     "support": "Support",
@@ -108,7 +109,6 @@
   },
   "profile": {
     "heading": "Your access keys",
-    "loading": "Looking…",
     "count": "{held} of at most {max} keys.",
     "full": "You hold as many keys as you may. Delete one to make room for another.",
     "created": "Created",
@@ -193,6 +193,7 @@
     "viaAlias": "This is your own name for it.",
     "reachedBy": "Reached by your key: {keys}.",
     "reachedByNone": "None of your keys reach this bucket — every one of them is narrowed to other buckets.",
+    "reaches": "Reached by",
     "conflict": {
       "badge": "needs a name",
       "body": "{name} cannot appear, because you already have a bucket called {kept}. Give it another name to use it."

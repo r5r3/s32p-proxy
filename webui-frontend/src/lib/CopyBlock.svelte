@@ -6,6 +6,7 @@
      API does not, which is what the fallback line says. -->
 <script lang="ts">
   import Button from "./Button.svelte";
+  import Notice from "./Notice.svelte";
   import { t } from "./i18n.svelte";
 
   let { label, text }: { label: string; text: string } = $props();
@@ -33,7 +34,7 @@
   </div>
   <pre><code>{text}</code></pre>
   {#if state === "failed"}
-    <p class="failed" role="alert">{t("secret.copyFailed")}</p>
+    <Notice size="small">{t("secret.copyFailed")}</Notice>
   {/if}
 </div>
 
@@ -70,9 +71,4 @@
     word-break: break-all;
   }
 
-  .failed {
-    color: var(--color-fg-danger);
-    font-size: var(--text-size-caption);
-    margin: var(--space-sm) 0 0;
-  }
 </style>

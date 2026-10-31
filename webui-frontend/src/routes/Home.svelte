@@ -14,7 +14,12 @@
 <script lang="ts">
   import Button from "../lib/Button.svelte";
   import Field from "../lib/Field.svelte";
+  import Label from "../lib/Label.svelte";
+  import Loading from "../lib/Loading.svelte";
+  import Notice from "../lib/Notice.svelte";
   import Page from "../lib/Page.svelte";
+  import Row from "../lib/Row.svelte";
+  import RowList from "../lib/RowList.svelte";
   import type { BucketEntry, ConflictEntry, NameSource } from "../lib/buckets";
   import { t } from "../lib/i18n.svelte";
   import { ordered, reaching } from "../lib/reach";
@@ -104,91 +109,87 @@
     </div>
 
     {#if store.trouble !== null}
-      <p class="problem" role="alert">{store.trouble}</p>
+      <Notice>{store.trouble}</Notice>
     {/if}
 
-    {#if store.known}
-      {#if buckets.length === 0 && conflicts.length === 0}
-        <p class="muted">{t("buckets.none")}</p>
-        {#if !settled(list)}
-          <!-- Not the checklist itself: that is its own page now. Just the way
-               to it, for an account that has not got there yet. -->
-          <p><a href="/getting-started" onclick={intercept}>{t("buckets.newHere")}</a></p>
-        {/if}
-      {:else}
-        <ul class="buckets">
-          {#each buckets as bucket (bucket.bucket_id)}
-            {@const source = via(bucket.name_source)}
-            {@const reach = reachedBy(bucket.bucket_id)}
-            <li>
-              <div class="name">
-                <h2>
-                  <a href="/buckets/{bucket.bucket_id}" onclick={intercept}>{bucket.name}</a>
-                </h2>
-                <span class="tag">
-                  {bucket.owned ? t("buckets.yours") : t("buckets.shared")}
+    {#if !store.known}
+      <Loading />
+    {:else if buckets.length === 0 && conflicts.length === 0}
+      <p class="muted">{t("buckets.none")}</p>
+      {#if !settled(list)}
+        <!-- Not the checklist itself: that is its own page now. Just the way
+             to it, for an account that has not got there yet. -->
+        <p><a href="/getting-started" onclick={intercept}>{t("buckets.newHere")}</a></p>
+      {/if}
+    {:else}
+      <RowList>
+        {#each buckets as bucket (bucket.bucket_id)}
+          {@const source = via(bucket.name_source)}
+          {@const reach = reachedBy(bucket.bucket_id)}
+          <Row>
+            {#snippet title()}
+              <h2><a href="/buckets/{bucket.bucket_id}" onclick={intercept}>{bucket.name}</a></h2>
+            {/snippet}
+            {#snippet badges()}
+              <Label>{bucket.owned ? t("buckets.yours") : t("buckets.shared")}</Label>
+              <Label>
+                {bucket.access === "read_write" ? t("buckets.readWrite") : t("buckets.readOnly")}
+              </Label>
+            {/snippet}
+            {#snippet meta()}
+              {#if !bucket.owned || source !== null}
+                <span>
+                  {#if !bucket.owned}{t("buckets.ownedBy", { owner: owner(bucket) })}{/if}
+                  {#if source !== null}{" "}{source}{/if}
                 </span>
-                <span class="tag">
-                  {bucket.access === "read_write"
-                    ? t("buckets.readWrite")
-                    : t("buckets.readOnly")}
-                </span>
-              </div>
-
-              <p class="detail">
-                {#if !bucket.owned}{t("buckets.ownedBy", { owner: owner(bucket) })}{/if}
-                {#if source !== null}{" "}{source}{/if}
-              </p>
-
+              {/if}
               {#if bucket.data_path !== undefined}
-                <p class="detail"><code>{bucket.data_path}</code></p>
+                <code>{bucket.data_path}</code>
               {/if}
-
               {#if reach !== null}
-                <p class="detail">{reach}</p>
+                <span>{reach}</span>
               {/if}
-            </li>
-          {/each}
+            {/snippet}
+          </Row>
+        {/each}
 
-          {#each conflicts as conflict (conflict.bucket_id)}
-            {@const source = via(conflict.name_source)}
-            <li class="conflict">
-              <div class="name">
-                <h2>{conflict.name}</h2>
-                <span class="tag needs-name">{t("buckets.conflict.badge")}</span>
-              </div>
-              <!-- Never an error: nothing was done wrong, and a name collision
-                   is the expected state in a system where group membership
-                   changes (§7.3). -->
-              <p class="detail">
-                {t("buckets.conflict.body", {
-                  name: conflict.name,
-                  kept: keptBy(conflict),
-                })}
+        {#each conflicts as conflict (conflict.bucket_id)}
+          {@const source = via(conflict.name_source)}
+          <Row>
+            {#snippet title()}
+              <h2>{conflict.name}</h2>
+            {/snippet}
+            {#snippet badges()}
+              <Label tone="accent">{t("buckets.conflict.badge")}</Label>
+            {/snippet}
+            <!-- Never an error: nothing was done wrong, and a name collision is
+                 the expected state in a system where group membership changes
+                 (§7.3). -->
+            {#snippet meta()}
+              <span>
+                {t("buckets.conflict.body", { name: conflict.name, kept: keptBy(conflict) })}
                 {" "}{t("buckets.ownedBy", { owner: owner(conflict) })}
                 {#if source !== null}{" "}{source}{/if}
-              </p>
-              <!-- Inline, as §7.3 asks: the name is the only thing to decide
-                   and the page should not send anybody elsewhere to decide it. -->
-              <form onsubmit={(event) => void rename(event, conflict.bucket_id)}>
-                <div class="rename">
-                  <Field
-                    id="rename-{conflict.bucket_id}"
-                    class="grow"
-                    label={t("buckets.giveAName")}
-                    bind:value={names[conflict.bucket_id]}
-                    autocapitalize="none"
-                    spellcheck="false"
-                  />
-                  <Button type="submit" disabled={renaming !== null} busy={renaming !== null}>
-                    {t("alias.save")}
-                  </Button>
-                </div>
-              </form>
-            </li>
-          {/each}
-        </ul>
-      {/if}
+              </span>
+            {/snippet}
+            <!-- Inline, as §7.3 asks: the name is the only thing to decide and
+                 the page should not send anybody elsewhere to decide it. -->
+            <form class="rename" onsubmit={(event) => void rename(event, conflict.bucket_id)}>
+              <Field
+                id="rename-{conflict.bucket_id}"
+                class="grow"
+                label={t("buckets.giveAName")}
+                bind:value={names[conflict.bucket_id]}
+                autocapitalize="none"
+                spellcheck="false"
+              />
+              <Button type="submit" disabled={renaming !== null} busy={renaming !== null}>
+                {t("alias.save")}
+              </Button>
+            </form>
+          </Row>
+        {/each}
+      </RowList>
     {/if}
   </Page>
 {/if}
@@ -205,60 +206,6 @@
     color: var(--color-fg-muted);
   }
 
-  .problem {
-    background: var(--color-bg-danger-muted);
-    border-radius: var(--radius-default);
-    color: var(--color-fg-danger);
-    padding: var(--space-sm) var(--space-md);
-  }
-
-  .buckets {
-    list-style: none;
-    margin: var(--space-lg) 0 0;
-    padding: 0;
-  }
-
-  li {
-    border-top: var(--border-width) solid var(--color-border-muted);
-    padding: var(--space-lg) 0;
-  }
-
-  .name {
-    align-items: baseline;
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-md);
-  }
-
-  h2 {
-    font-size: var(--text-size-title-small);
-    margin: 0;
-    overflow-wrap: anywhere;
-  }
-
-  .tag {
-    background: var(--color-bg-muted);
-    border-radius: var(--radius-default);
-    color: var(--color-fg-muted);
-    font-size: var(--text-size-caption);
-    padding: 0 var(--space-sm);
-  }
-
-  .needs-name {
-    background: var(--color-bg-accent-muted);
-    color: var(--color-fg-default);
-  }
-
-  .detail {
-    color: var(--color-fg-muted);
-    font-size: var(--text-size-caption);
-    margin: var(--space-sm) 0 0;
-  }
-
-  .detail code {
-    overflow-wrap: anywhere;
-  }
-
   .rename {
     align-items: flex-end;
     display: flex;
@@ -270,9 +217,4 @@
   .rename :global(.grow) {
     flex: 1;
   }
-
-  h2 a {
-    text-decoration: none;
-  }
-
 </style>

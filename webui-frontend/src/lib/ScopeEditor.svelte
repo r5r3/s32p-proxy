@@ -7,6 +7,7 @@
   import { untrack } from "svelte";
 
   import Button from "./Button.svelte";
+  import Notice from "./Notice.svelte";
   import type { BucketEntry } from "./buckets";
   import { t } from "./i18n.svelte";
 
@@ -90,7 +91,7 @@
     {/if}
 
     {#if problem !== null}
-      <p class="problem" role="alert">{problem}</p>
+      <Notice>{problem}</Notice>
     {/if}
 
     <div class="actions">
@@ -147,13 +148,6 @@
     margin-bottom: var(--space-xs);
   }
 
-  .problem {
-    background: var(--color-bg-danger-muted);
-    border-radius: var(--radius-default);
-    color: var(--color-fg-danger);
-    margin: var(--space-md) 0 0;
-    padding: var(--space-sm) var(--space-md);
-  }
 
   .actions {
     display: flex;
