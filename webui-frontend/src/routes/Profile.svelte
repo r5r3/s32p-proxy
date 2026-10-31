@@ -47,6 +47,10 @@
   const held = $derived(store.keys);
   const buckets = $derived(store.buckets?.buckets ?? []);
   const full = $derived(held !== null && held.keys.length >= held.max_keys);
+  /** No key yet. "Create another key" would then be a promise of a first one
+   *  the page never showed, and the dialog's case for a *second* key would
+   *  answer a question nobody asked. */
+  const first = $derived(held !== null && held.keys.length === 0);
 
   $effect(() => {
     if (session.user === null) return;
@@ -181,10 +185,12 @@
       </RowList>
     {/if}
 
-    <p class="muted hint">{t("profile.lastUsedHint")}</p>
+    {#if !first}
+      <p class="muted hint">{t("profile.lastUsedHint")}</p>
+    {/if}
 
     <Button variant="primary" class="create" disabled={full} onclick={() => (asking = { what: "create" })}>
-      {t("profile.create")}
+      {first ? t("profile.createFirst") : t("profile.create")}
     </Button>
     {#if full}
       <p class="muted hint">{t("profile.full", { max: held.max_keys })}</p>
@@ -194,8 +200,8 @@
 
 {#if asking?.what === "create"}
   <PasswordPrompt
-    heading={t("profile.createHeading")}
-    warning={t("profile.createExplain")}
+    heading={first ? t("profile.createFirstHeading") : t("profile.createHeading")}
+    warning={first ? t("profile.createFirstExplain") : t("profile.createExplain")}
     {busy}
     {problem}
     onconfirm={create}
