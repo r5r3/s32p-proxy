@@ -81,6 +81,7 @@
         "delete": "Für das Löschen eines Schlüssels wird Ihr Passwort erneut abgefragt, weil jeder Client, der ihn nutzt, danach nicht mehr funktioniert.",
         "register": "Für das Registrieren wird Ihr Passwort erneut abgefragt, weil es dieses Verzeichnis mit Ihren Schlüsseln über S3 erreichbar macht.",
         "share": "Für das Teilen wird Ihr Passwort erneut abgefragt, weil es jemand anderem Zugriff auf Ihre Dateien gibt.",
+        "shareChange": "Für das Ändern einer Freigabe wird Ihr Passwort erneut abgefragt, weil es jemandem mehr Zugriff auf Ihre Dateien geben kann.",
         "unregister": "Für das Abmelden wird Ihr Passwort erneut abgefragt, weil alle, die diesen Bucket nutzen, den Zugriff verlieren — auch Sie."
       },
       "password": "Passwort",
@@ -282,6 +283,9 @@
     "taken": "{name} ist bei ihnen belegt — sie haben bereits einen Bucket unter diesem Namen.",
     "trySuggestion": "{name} verwenden",
     "revoke": "Zurückziehen",
+    "edit": "Ändern",
+    "editHeading": "Freigabe für {who} ändern",
+    "changed": "Geändert.",
     "shared": "Geteilt.",
     "revoked": "Zurückgezogen.",
     "nowVisible": "Sie sehen es jetzt.",

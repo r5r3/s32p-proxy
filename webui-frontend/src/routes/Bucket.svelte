@@ -53,6 +53,11 @@
 
   // The share dialog.
   let asking = $state(false);
+  /** The share being changed, when the dialog is changing one rather than
+   *  making one. Sharing again with the same recipient replaces their grant —
+   *  access and name, keeping when it was made — so changing a share is the
+   *  same request as making it, with the recipient fixed. */
+  let editing = $state<ShareEntry | null>(null);
   let to = $state("");
   let access = $state<AccessLevel>("read_only");
   let shareAs = $state("");
@@ -149,7 +154,8 @@
   // check above, and for a better reason: every keystroke that reached the
   // service would be a directory search somebody else's server pays for.
   $effect(() => {
-    const query = asking ? queryFor(to) : null;
+    // Nothing to suggest for a recipient that is fixed.
+    const query = asking && editing === null ? queryFor(to) : null;
     if (query === null) {
       found = [];
       return;
@@ -175,6 +181,44 @@
     return seconds === 0 ? t("share.nowVisible") : t("share.withinSeconds", { seconds });
   }
 
+  /** Empty the dialog, so the next one starts from nothing. */
+  function clearDialog(): void {
+    to = "";
+    access = "read_only";
+    shareAs = "";
+    checked = null;
+    problem = null;
+  }
+
+  function startShare(): void {
+    // A draft of a new share survives a cancel, as it always has; the values
+    // of a share somebody was changing do not, because they were not typed.
+    if (editing !== null) clearDialog();
+    editing = null;
+    asking = true;
+  }
+
+  function startEdit(entry: ShareEntry): void {
+    clearDialog();
+    editing = entry;
+    to = entry.to;
+    access = entry.access;
+    // As stored. For a group that is the prefixed default when the sharer
+    // chose none, which resolution would not produce by itself, so it has to
+    // be sent back rather than left empty.
+    shareAs = entry.share_as ?? "";
+    asking = true;
+  }
+
+  function cancelShare(): void {
+    asking = false;
+    problem = null;
+    if (editing !== null) {
+      clearDialog();
+      editing = null;
+    }
+  }
+
   async function makeShare(password: string): Promise<void> {
     const recipient = typed(to);
     if (recipient === null) {
@@ -189,11 +233,11 @@
       problem = answer.failure.message;
       return;
     }
+    const changed = editing !== null;
     asking = false;
-    to = "";
-    shareAs = "";
-    checked = null;
-    notice = `${t("share.shared")} ${soon(answer.value.visible_within_secs)}`;
+    editing = null;
+    clearDialog();
+    notice = `${changed ? t("share.changed") : t("share.shared")} ${soon(answer.value.visible_within_secs)}`;
     await readShares(bucketId);
   }
 
@@ -348,6 +392,13 @@
                 {/if}
               {/snippet}
               {#snippet actions()}
+                {#if who !== null && (who.kind === "user" || who.kind === "group")}
+                  <!-- Only what could be made here can be changed here: a
+                       uid or key grant cannot be sent back as a share. -->
+                  <Button size="small" onclick={() => startEdit(entry)}>
+                    {t("share.edit")}
+                  </Button>
+                {/if}
                 <Button size="small" variant="danger" onclick={() => void withdraw(entry)}>
                   {t("share.revoke")}
                 </Button>
@@ -357,7 +408,7 @@
         </RowList>
       {/if}
 
-      <Button variant="primary" class="add" onclick={() => (asking = true)}>
+      <Button variant="primary" class="add" onclick={startShare}>
         {t("share.add")}
       </Button>
 
@@ -399,41 +450,43 @@
 </Page>
 
 {#if asking}
+  {@const fixed = editing === null ? null : fromWire(editing.to)}
   <PasswordPrompt
-    heading={t("share.dialogHeading", { bucket: bucket?.name ?? bucketId })}
-    why={t("keys.prompt.why.share")}
+    heading={fixed === null
+      ? t("share.dialogHeading", { bucket: bucket?.name ?? bucketId })
+      : t("share.editHeading", { who: t(`share.kind.${fixed.kind}`, { name: fixed.value }) })}
+    why={editing === null ? t("keys.prompt.why.share") : t("keys.prompt.why.shareChange")}
     {busy}
     {problem}
     onconfirm={makeShare}
-    oncancel={() => {
-      asking = false;
-      problem = null;
-    }}
+    oncancel={cancelShare}
   >
-    <label for="share-to">{t("share.to")}</label>
-    <!-- Still a text field: a name the directory never suggested can be typed
-         and shared with, because the search has its own `base_dn` and the OS
-         is what decides who exists (§4.2). The list is help, not a gate. -->
-    <RecipientField
-      id="share-to"
-      bind:value={to}
-      suggestions={offered}
-      onedit={() => (left = false)}
-      onleft={() => (left = true)}
-    />
-    {#if noSuchRecipient !== null}
-      <!-- Said here, before the password is asked for, rather than after the
-           share is submitted. `status` and not `alert`: this appears while
-           somebody is still typing, and an assertive live region would
-           interrupt them at every pause.
+    {#if editing === null}
+      <label for="share-to">{t("share.to")}</label>
+      <!-- Still a text field: a name the directory never suggested can be typed
+           and shared with, because the search has its own `base_dn` and the OS
+           is what decides who exists (§4.2). The list is help, not a gate. -->
+      <RecipientField
+        id="share-to"
+        bind:value={to}
+        suggestions={offered}
+        onedit={() => (left = false)}
+        onleft={() => (left = true)}
+      />
+      {#if noSuchRecipient !== null}
+        <!-- Said here, before the password is asked for, rather than after the
+             share is submitted. `status` and not `alert`: this appears while
+             somebody is still typing, and an assertive live region would
+             interrupt them at every pause.
 
-           A refusal and **not** a block: the field stays free text. The
-           directory search is a convenience with its own `base_dn`, and the
-           OS is what decides who exists (§4.2) — so a name it never suggested
-           can still be the right one. -->
-      <Notice size="small" live="status" class="hint">{noSuchRecipient}</Notice>
-    {:else}
-      <p class="muted hint">{t("share.toHint")}</p>
+             A refusal and **not** a block: the field stays free text. The
+             directory search is a convenience with its own `base_dn`, and the
+             OS is what decides who exists (§4.2) — so a name it never suggested
+             can still be the right one. -->
+        <Notice size="small" live="status" class="hint">{noSuchRecipient}</Notice>
+      {:else}
+        <p class="muted hint">{t("share.toHint")}</p>
+      {/if}
     {/if}
 
     <fieldset>

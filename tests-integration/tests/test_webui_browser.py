@@ -415,6 +415,78 @@ def test_a_bucket_is_unregistered_through_the_pages_and_says_what_stayed(
     expect(page.get_by_text("browser-leaving", exact=True)).to_have_count(0)
 
 
+@pytest.mark.requires_openbao
+def test_a_share_is_changed_in_place_rather_than_withdrawn_and_made_again(
+    page: Page, stocked: Stack
+):
+    """Sharing again with the same recipient replaces their grant, so changing
+    a share is the share request with the recipient fixed.
+
+    What is checked is the shape of that on the screen: the dialog opens with
+    the share's own values and no recipient field to retype, the answer says
+    *changed*, and the list still holds **one** share for that recipient — with
+    the new access and the new name — rather than a second one beside it.
+    """
+    group = offerable(stocked)
+    path = stocked.root / "buckets" / "browser-editing"
+    path.mkdir(parents=True, exist_ok=True)
+    stocked.directory.add_bucket(
+        Bucket(
+            name="browser-editing",
+            data_path=path,
+            grants=(Grant("uid", str(stocked.me.pw_uid), "read_write"),),
+            bucket_id="bkt-browser-editing",
+            owner_uid=stocked.me.pw_uid,
+        )
+    )
+
+    sign_in(page, stocked)
+    page.goto(at(stocked, "/buckets/bkt-browser-editing"))
+    expect(page.get_by_role("heading", name="browser-editing")).to_be_visible()
+
+    # Made the ordinary way first: read only, under the default name.
+    page.get_by_role("button", name="Share with somebody").click()
+    prompt = page.get_by_role("dialog")
+    prompt.locator("#share-to").fill(f"group:{group}")
+    prompt.get_by_label("Password").fill(stocked.password)
+    prompt.get_by_role("button", name="Continue").click()
+    expect(page.get_by_role("status").filter(has_text="Shared.")).to_be_visible()
+
+    share = page.get_by_role("listitem").filter(
+        has=page.get_by_role("heading", name=f"the group {group}")
+    )
+    expect(share).to_have_count(1)
+    expect(share.get_by_text("Read", exact=True)).to_be_visible()
+
+    # Changed: the dialog is about this share, with its values in it.
+    share.get_by_role("button", name="Change").click()
+    prompt = page.get_by_role("dialog")
+    expect(
+        prompt.get_by_role("heading", name=f"Change the share with the group {group}")
+    ).to_be_visible()
+    expect(prompt.locator("#share-to")).to_have_count(0)
+    expect(prompt.get_by_label("Read", exact=True)).to_be_checked()
+    expect(prompt.locator("#share-as")).not_to_have_value("")
+    expect(
+        prompt.get_by_text("Changing a share asks for your password again")
+    ).to_be_visible()
+
+    prompt.get_by_label("Read and write").check()
+    prompt.locator("#share-as").fill("browser-edited")
+    prompt.get_by_label("Password").fill(stocked.password)
+    prompt.get_by_role("button", name="Continue").click()
+
+    expect(page.get_by_role("status").filter(has_text="Changed.")).to_be_visible()
+    expect(share).to_have_count(1)
+    expect(share.get_by_text("Read and write", exact=True)).to_be_visible()
+    expect(share.get_by_text("as browser-edited")).to_be_visible()
+
+    # And the next new share starts empty, not with the values just changed.
+    page.get_by_role("button", name="Share with somebody").click()
+    expect(page.get_by_role("dialog").locator("#share-to")).to_have_value("")
+    expect(page.get_by_role("dialog").locator("#share-as")).to_have_value("")
+
+
 def test_the_scrollbar_has_room_reserved_whether_or_not_there_is_one(
     page: Page, stocked: Stack
 ):

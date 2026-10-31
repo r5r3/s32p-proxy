@@ -81,6 +81,7 @@
         "delete": "Deleting a key asks for your password again, because every client using it stops working.",
         "register": "Registering asks for your password again, because it makes this directory reachable over S3 with your keys.",
         "share": "Sharing asks for your password again, because it gives somebody else access to your files.",
+        "shareChange": "Changing a share asks for your password again, because it can give somebody more access to your files.",
         "unregister": "Unregistering asks for your password again, because everybody using this bucket loses access to it, you included."
       },
       "password": "Password",
@@ -282,6 +283,9 @@
     "taken": "{name} is taken for them — they already have a bucket under it.",
     "trySuggestion": "Use {name}",
     "revoke": "Withdraw",
+    "edit": "Change",
+    "editHeading": "Change the share with {who}",
+    "changed": "Changed.",
     "shared": "Shared.",
     "revoked": "Withdrawn.",
     "nowVisible": "They see it now.",
