@@ -280,6 +280,10 @@ class Stack:
     #: Start the portal beside `admind`. Off for a run that only wants the
     #: services — the frontend build is the one part of this that needs Node.
     webui: bool = True
+    #: The port the portal listens on. None picks a free one (the default);
+    #: a number is checked at start, so a conflict fails there with a clear
+    #: cause.
+    webui_port: int | None = None
     #: A site theme to develop against. Deliberately a path from outside the
     #: repository (`S32P_DEV_THEME_DIR` in `dev-stack.env`): a corporate theme
     #: must never be in version control, and a directory that is not under the
@@ -642,6 +646,7 @@ class Stack:
             access_key_file=access_key_file,
             secret_key_file=secret_key_file,
             extra_config=self.webui_config,
+            port=self.webui_port,
         )
         self.webui_proc.start()
 
@@ -820,6 +825,25 @@ def theme_dir_from(args, env: dict[str, str]) -> Path | None:
     return theme
 
 
+def webui_port_from(args, env: dict[str, str]) -> int | None:
+    """The port the portal listens on: the flag, then the environment, then
+    `dev-stack.env` — and nothing, which takes a free one."""
+    named = (
+        args.webui_port
+        or os.environ.get("S32P_DEV_WEBUI_PORT")
+        or env.get("S32P_DEV_WEBUI_PORT")
+    )
+    if named is None:
+        return None
+    try:
+        port = int(named)
+    except (TypeError, ValueError):
+        raise StackError(f"the web UI port is not a number: {named!r}")
+    if not 0 < port < 65536:
+        raise StackError(f"the web UI port must be 1-65535, not {port}")
+    return port
+
+
 def default_root() -> Path:
     """Short, and outside the repository: the proxy's worker sockets live
     under it, and a Unix socket path is bounded (108 bytes) — a stack under a
@@ -857,6 +881,14 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="the group a login must be in (default: your primary group)",
     )
+    parser.add_argument(
+        "--webui-port",
+        type=int,
+        default=None,
+        metavar="PORT",
+        help="the port the portal listens on (default: S32P_DEV_WEBUI_PORT, "
+        "else a free one)",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -866,6 +898,7 @@ def main(argv: list[str] | None = None) -> int:
             level=args.level,
             ldap=ldap_from_env(env),
             webui=not args.no_webui,
+            webui_port=webui_port_from(args, env),
             theme_dir=theme_dir_from(args, env),
             required_group=args.required_group
             or os.environ.get("S32P_DEV_REQUIRED_GROUP")

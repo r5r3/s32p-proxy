@@ -48,11 +48,21 @@ class WebuiHarness:
     theme_dir: Path | None = None
     extra_config: dict | None = None
     host: str = "127.0.0.1"
+    #: The port to listen on. None takes a free one; a number is checked now,
+    #: so a conflict fails here with a clear cause instead of as a startup
+    #: failure whose only clue is a log tail.
+    port: int | None = None
 
     def __post_init__(self) -> None:
         with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
-            s.bind((self.host, 0))
-            self.port = s.getsockname()[1]
+            if self.port is None:
+                s.bind((self.host, 0))
+                self.port = s.getsockname()[1]
+            else:
+                try:
+                    s.bind((self.host, self.port))
+                except OSError:
+                    raise RuntimeError(f"port {self.port} on {self.host} is not free")
         self.proc: subprocess.Popen | None = None
         self.session_dir.mkdir(parents=True, exist_ok=True)
         self.config_path = self.session_dir / "webui.yaml"
