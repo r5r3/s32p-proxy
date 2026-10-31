@@ -183,11 +183,13 @@ class FakeSearchDirectory:
     directory and never suggested — which is the property worth being able to
     watch: the directory search and the operating system are different sources,
     and the OS is the one that decides. Your own groups are there so the
-    dialog has something to offer.
+    dialog has something to offer, and they are all it offers: you are in the
+    directory too, but a share to yourself is refused, so no person ever is.
     """
 
-    #: People and groups a dev stack can offer. Plainly nobody's: no site has
-    #: an `ada.lovelace`, and the group names say what they are.
+    #: People and groups the directory holds and the dialog never offers.
+    #: Plainly nobody's: no site has an `ada.lovelace`, and the group names say
+    #: what they are.
     PEOPLE = (
         ("ada.lovelace", "Ada Lovelace"),
         ("alan.turing", "Alan Turing"),
@@ -210,8 +212,10 @@ class FakeSearchDirectory:
             )
             for uid, name in self.PEOPLE
         ]
-        # You, so the dialog can suggest the one name a share would really
-        # reach — and so the difference is visible.
+        # You — and never suggested either: `admind` refuses a share to the
+        # caller themselves, so this is the one real account in the directory
+        # and still filtered out. With these entries no person is ever
+        # offered; only your groups below are.
         entries.append(
             Entry(
                 f"uid={me},{people}",
