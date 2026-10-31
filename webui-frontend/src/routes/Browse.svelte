@@ -194,7 +194,8 @@
   {@const where = asking}
   <PasswordPrompt
     heading={t("register.heading", { directory: where.from })}
-    warning={t("register.files")}
+    why={t("keys.prompt.why.register")}
+    note={t("register.files")}
     {busy}
     {problem}
     onconfirm={make}

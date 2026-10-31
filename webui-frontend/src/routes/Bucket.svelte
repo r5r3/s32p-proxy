@@ -401,6 +401,7 @@
 {#if asking}
   <PasswordPrompt
     heading={t("share.dialogHeading", { bucket: bucket?.name ?? bucketId })}
+    why={t("keys.prompt.why.share")}
     {busy}
     {problem}
     onconfirm={makeShare}
@@ -488,6 +489,7 @@
        and what it does not cost: the files. -->
   <PasswordPrompt
     heading={t("bucket.unregisterHeading", { bucket: bucket?.name ?? bucketId })}
+    why={t("keys.prompt.why.unregister")}
     warning={t("bucket.unregisterWarning")}
     {busy}
     {problem}

@@ -76,7 +76,13 @@
   "keys": {
     "prompt": {
       "createHeading": "Create an access key",
-      "explain": "Issuing a secret asks for your password again, so that a credential is never handed out to a screen somebody walked away from.",
+      "why": {
+        "issue": "Issuing a secret asks for your password again, so that a credential is never handed out to a screen somebody walked away from.",
+        "delete": "Deleting a key asks for your password again, because every client using it stops working.",
+        "register": "Registering asks for your password again, because it makes this directory reachable over S3 with your keys.",
+        "share": "Sharing asks for your password again, because it gives somebody else access to your files.",
+        "unregister": "Unregistering asks for your password again, because everybody using this bucket loses access to it, you included."
+      },
       "password": "Password",
       "confirm": "Continue",
       "cancel": "Cancel",

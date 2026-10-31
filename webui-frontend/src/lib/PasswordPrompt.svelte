@@ -13,7 +13,9 @@
 
   let {
     heading,
+    why,
     warning = null,
+    note = null,
     busy = false,
     problem = null,
     children,
@@ -21,8 +23,16 @@
     oncancel,
   }: {
     heading: string;
+    /** Why this act asks for the password again. Required, and one per act:
+     *  a single shared sentence about issuing secrets ended up on dialogs
+     *  that issue none (delete, register, share, unregister). */
+    why: string;
     /** What this act costs, said before the button does anything (§3.6). */
     warning?: string | null;
+    /** What the act is, or a reassurance about it — said in a neutral box,
+     *  because red on an act that costs nothing teaches people to ignore red.
+     *  A dialog has a `warning` or a `note`, not both. */
+    note?: string | null;
     busy?: boolean;
     problem?: string | null;
     /** Anything the act needs besides the password — a name for a new key. */
@@ -55,16 +65,23 @@
   <form onsubmit={submit}>
     <h2 id="password-prompt-heading">{heading}</h2>
     {#if warning !== null}
-      <Notice live="off">{warning}</Notice>
+      <Notice live="off" class="lead">{warning}</Notice>
+    {:else if note !== null}
+      <Notice tone="neutral" live="off" class="lead">{note}</Notice>
     {/if}
-    <p class="why">{t("keys.prompt.explain")}</p>
 
     {#if children}{@render children()}{/if}
 
-    <!-- `autofocus`: a modal that asks for one thing focuses it. -->
+    <!-- `autofocus`: a modal that asks for one thing focuses it.
+
+         `why` is the field's hint, right under it, and not a line at the top
+         of the dialog: up there it sat between the heading and the fields and
+         was read past. Here it is where the eye is when the question is asked,
+         and `aria-describedby` reads it out with the field on opening. -->
     <Field
       id="prompt-password"
       label={t("keys.prompt.password")}
+      hint={why}
       type="password"
       autocomplete="current-password"
       required
@@ -105,12 +122,13 @@
     font-size: var(--text-size-title);
   }
 
-  .why {
-    color: var(--color-fg-muted);
-    font-size: var(--text-size-caption);
+
+
+  /* The box under the heading is followed by fields, not by prose: it needs
+     the room a paragraph would otherwise have given it. */
+  form :global(.lead) {
+    margin-bottom: var(--space-lg);
   }
-
-
 
   .actions {
     display: flex;

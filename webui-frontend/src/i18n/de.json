@@ -76,7 +76,13 @@
   "keys": {
     "prompt": {
       "createHeading": "Zugangsschlüssel erstellen",
-      "explain": "Für die Ausgabe eines Geheimnisses wird Ihr Passwort erneut abgefragt, damit eine Zugangsberechtigung nie an einen unbeaufsichtigten Bildschirm geht.",
+      "why": {
+        "issue": "Für die Ausgabe eines Geheimnisses wird Ihr Passwort erneut abgefragt, damit eine Zugangsberechtigung nie an einen unbeaufsichtigten Bildschirm geht.",
+        "delete": "Für das Löschen eines Schlüssels wird Ihr Passwort erneut abgefragt, weil jeder Client, der ihn nutzt, danach nicht mehr funktioniert.",
+        "register": "Für das Registrieren wird Ihr Passwort erneut abgefragt, weil es dieses Verzeichnis mit Ihren Schlüsseln über S3 erreichbar macht.",
+        "share": "Für das Teilen wird Ihr Passwort erneut abgefragt, weil es jemand anderem Zugriff auf Ihre Dateien gibt.",
+        "unregister": "Für das Abmelden wird Ihr Passwort erneut abgefragt, weil alle, die diesen Bucket nutzen, den Zugriff verlieren — auch Sie."
+      },
       "password": "Passwort",
       "confirm": "Weiter",
       "cancel": "Abbrechen",

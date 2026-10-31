@@ -201,7 +201,8 @@
 {#if asking?.what === "create"}
   <PasswordPrompt
     heading={first ? t("profile.createFirstHeading") : t("profile.createHeading")}
-    warning={first ? t("profile.createFirstExplain") : t("profile.createExplain")}
+    why={t("keys.prompt.why.issue")}
+    note={first ? t("profile.createFirstExplain") : t("profile.createExplain")}
     {busy}
     {problem}
     onconfirm={create}
@@ -225,6 +226,7 @@
   {@const key = asking.key}
   <PasswordPrompt
     heading={t("profile.rotateHeading", { key: key.access_key })}
+    why={t("keys.prompt.why.issue")}
     warning={t("profile.rotateWarning")}
     {busy}
     {problem}
@@ -235,6 +237,7 @@
   {@const key = asking.key}
   <PasswordPrompt
     heading={t("profile.deleteHeading", { key: key.access_key })}
+    why={t("keys.prompt.why.delete")}
     warning={t("profile.deleteWarning")}
     {busy}
     {problem}
