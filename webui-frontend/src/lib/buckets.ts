@@ -18,7 +18,8 @@ export type Principal = { type: string; [field: string]: unknown };
 export type NameSource =
   | { kind: "owner" }
   | { kind: "alias" }
-  | { kind: "grant"; principal: Principal };
+  | { kind: "grant"; principal: Principal }
+  | { kind: "public" };
 
 export type BucketEntry = {
   bucket_id: string;
@@ -32,6 +33,9 @@ export type BucketEntry = {
   owner?: UserRef;
   /** Only for a bucket the caller owns. */
   data_path?: string;
+  /** The public name, only for a bucket the caller owns and that is published
+   *  (design §17.10 Q6) — the list's "public" badge. */
+  public?: string;
   name_source: NameSource;
 };
 

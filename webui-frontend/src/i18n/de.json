@@ -68,6 +68,7 @@
     "too_many_buckets": "Sie haben so viele Buckets, wie Sie haben dürfen. Heben Sie eine Registrierung auf, bevor Sie eine neue anlegen.",
     "too_many_requests": "Sie senden mehr Anfragen, als dieser Dienst erlaubt. Bitte warten Sie {seconds, plural, one {# Sekunde} other {# Sekunden}}.",
     "share_name_taken": "Auf der anderen Seite gibt es bereits einen Bucket mit diesem Namen. Teilen Sie ihn unter einem anderen Namen.",
+    "public_name_taken": "Dieser öffentliche Name war bereits vergeben — ein erneuter Versuch erzeugt einen anderen.",
     "invalid_recipient": "Damit lässt sich dieser Bucket nicht teilen: möglich sind Personen, die sich an diesem Dienst anmelden können, und Gruppen, die Ihre Einrichtung zum Teilen zulässt.",
     "too_many_shares": "Dieser Bucket ist mit so vielen Stellen geteilt, wie möglich ist. Mit einer Gruppe zu teilen ist hier meist der bessere Weg.",
     "own_bucket": "Dieser Bucket gehört bereits Ihnen. Benennen Sie ihn um, statt ihn mit sich selbst zu teilen.",
@@ -81,6 +82,7 @@
         "delete": "Für das Löschen eines Schlüssels wird Ihr Passwort erneut abgefragt, weil jeder Client, der ihn nutzt, danach nicht mehr funktioniert.",
         "register": "Für das Registrieren wird Ihr Passwort erneut abgefragt, weil es dieses Verzeichnis mit Ihren Schlüsseln über S3 erreichbar macht.",
         "share": "Für das Teilen wird Ihr Passwort erneut abgefragt, weil es jemand anderem Zugriff auf Ihre Dateien gibt.",
+        "publish": "Für das Veröffentlichen wird Ihr Passwort erneut abgefragt, weil es diesen Bucket für jeden im Internet lesbar macht.",
         "shareChange": "Für das Ändern einer Freigabe wird Ihr Passwort erneut abgefragt, weil es jemandem mehr Zugriff auf Ihre Dateien geben kann.",
         "unregister": "Für das Abmelden wird Ihr Passwort erneut abgefragt, weil alle, die diesen Bucket nutzen, den Zugriff verlieren — auch Sie."
       },
@@ -209,7 +211,8 @@
       "body": "{name} kann nicht erscheinen, weil Sie bereits einen Bucket namens {kept} haben. Geben Sie ihm einen anderen Namen, um ihn zu verwenden."
     },
     "newHere": "Neu hier? Beginnen Sie mit den ersten Schritten.",
-    "giveAName": "Geben Sie ihm einen Namen"
+    "giveAName": "Geben Sie ihm einen Namen",
+    "publicBadge": "Öffentlich"
   },
   "browse": {
     "heading": "Durchsuchen und registrieren",
@@ -306,5 +309,24 @@
     "remove": "Entfernen",
     "saved": "Gespeichert.",
     "removed": "Entfernt."
+  },
+  "public": {
+    "heading": "Öffentlicher Zugriff",
+    "notPublished": "Dieser Bucket ist privat: Nur Ihre Schlüssel und die Personen, mit denen Sie ihn teilen, können darauf zugreifen.",
+    "publish": "Öffentlich machen",
+    "publishHeading": "{bucket} im Internet veröffentlichen",
+    "publishWarning": "Jede Person im Internet kann dann jedes Objekt in diesem Bucket unter seinem öffentlichen Namen lesen, ohne sich anzumelden. Schreiben kann niemand. Sie können das jederzeit rückgängig machen.",
+    "suffix": "Öffentlicher Name endet mit",
+    "suffixHint": "Leer lassen, um den eigenen Namen des Buckets zu verwenden.",
+    "published": "Er ist jetzt öffentlich.",
+    "url": "Öffentliche Adresse",
+    "rotate": "Präfix neu würfeln",
+    "rotateExplain": "Ein neues Zufallspräfix: Alle Links und Skripte mit der alten Adresse funktionieren nicht mehr. Nutzen Sie das, wenn eine Adresse dorthin gelangt ist, wo sie nicht hingehört.",
+    "rotated": "Neue Adresse ausgestellt; die alte funktioniert nicht mehr.",
+    "unpublish": "Wieder privat machen",
+    "unpublished": "Er ist wieder privat; anonyme Zugriffe hören auf.",
+    "withinSeconds": "Die Änderung erreicht den Proxy innerhalb von {seconds} Sekunden.",
+    "nowVisible": "Die Änderung ist jetzt wirksam.",
+    "disabled": "Diese Seite erlaubt keine öffentlichen Buckets."
   }
 }

@@ -8,8 +8,8 @@ use std::path::Path;
 use anyhow::Result;
 use s32p_api::{
     AccessLevel, AliasResult, BucketsResponse, ConflictEntry, ConflictsResponse, IssuedKey,
-    KeyView, KeysResponse, LoginResponse, NameSource, Principal, RegisteredBucket, RevokedShare,
-    ShareResult, SharesResponse, UnregisteredBucket, UserRef,
+    KeyView, KeysResponse, LoginResponse, NameSource, Principal, PublicResult, RegisteredBucket,
+    RevokedShare, ShareResult, SharesResponse, UnpublishedResult, UnregisteredBucket, UserRef,
 };
 use serde::Serialize;
 
@@ -262,6 +262,52 @@ pub fn aliased(result: &AliasResult) -> String {
         Some(name) => format!("You now see that bucket as {}. {now}\n", printable(name)),
         None => format!("Removed your own name for it; it shows as shared again. {now}\n"),
     }
+}
+
+/// The public URL, when the deployment names its endpoint: path-style always
+/// works (design §17.10 Q3), so that is the form printed.
+fn public_url(endpoint: Option<&str>, public_name: &str) -> String {
+    match endpoint {
+        Some(endpoint) => format!("{}/{}/<key>", endpoint.trim_end_matches('/'), public_name),
+        None => format!("<public endpoint>/{public_name}/<key>"),
+    }
+}
+
+pub fn published(bucket: &str, result: &PublicResult, endpoint: Option<&str>) -> String {
+    format!(
+        "Published {} for anonymous read as {}. Anyone on the internet can read it, \
+         never write: {}. {}\n",
+        printable(bucket),
+        printable(&result.public_name),
+        public_url(endpoint, &result.public_name),
+        when(result.visible_within_secs, "It is served", "It is served within"),
+    )
+}
+
+pub fn public_renamed(bucket: &str, result: &PublicResult) -> String {
+    format!(
+        "The public name of {} is now {}. {}\n",
+        printable(bucket),
+        printable(&result.public_name),
+        when(result.visible_within_secs, "It is served", "It is served within"),
+    )
+}
+
+pub fn public_rotated(bucket: &str, result: &PublicResult) -> String {
+    format!(
+        "Rotated the public prefix of {}: it is now {}. URLs under the old name stop working. {}\n",
+        printable(bucket),
+        printable(&result.public_name),
+        when(result.visible_within_secs, "It is served", "It is served within"),
+    )
+}
+
+pub fn unpublished(bucket: &str, gone: &UnpublishedResult) -> String {
+    format!(
+        "Unpublished {}. Anonymous reads stop. {}\n",
+        printable(bucket),
+        when(gone.visible_within_secs, "Now", "Within"),
+    )
 }
 
 /// "… now", or "… within N" when the service could not make it so at once —

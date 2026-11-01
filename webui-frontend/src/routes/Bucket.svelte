@@ -19,9 +19,11 @@
   import { unregisterBucket } from "../lib/buckets";
   import { day } from "../lib/format";
   import { t } from "../lib/i18n.svelte";
+  import { publishBucket, publicUrl, rotatePublic, setPublicSuffix, unpublish } from "../lib/public";
   import { reaching } from "../lib/reach";
   import { fromWire, typed } from "../lib/recipient";
   import { intercept, routeParams } from "../lib/router.svelte";
+  import { loadS3, s3Facts } from "../lib/s3.svelte";
   import { session } from "../lib/session.svelte";
   import {
     type AccessLevel,
@@ -300,6 +302,76 @@
     notice = `${t("alias.removed")} ${soon(answer.value.visible_within_secs)}`;
     await load();
   }
+
+  // Public access (design §17). The publish dialog.
+  let publishing = $state(false);
+  let publicSuffix = $state("");
+  let pubBusy = $state(false);
+
+  // The proxy's endpoint, for printing the public address; asked once per
+  // session, and only when there is a published name to print.
+  $effect(() => {
+    if (bucket?.public !== undefined) void loadS3();
+  });
+
+  async function makePublic(password: string): Promise<void> {
+    busy = true;
+    problem = null;
+    const answer = await publishBucket(bucketId, publicSuffix.trim() || undefined, password);
+    busy = false;
+    if (!answer.ok) {
+      // The ownership is already known client-side, so a not_found here is
+      // the route being absent: the site's switch is off (§17.7).
+      problem =
+        answer.failure.code === "not_found" ? t("public.disabled") : answer.failure.message;
+      return;
+    }
+    publishing = false;
+    publicSuffix = "";
+    notice = `${t("public.published")} ${soon(answer.value.visible_within_secs)}`;
+    await load();
+  }
+
+  async function saveSuffix(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    pubBusy = true;
+    trouble = null;
+    const answer = await setPublicSuffix(bucketId, publicSuffix.trim());
+    pubBusy = false;
+    if (!answer.ok) {
+      trouble = answer.failure.message;
+      return;
+    }
+    publicSuffix = "";
+    notice = `${t("public.published")} ${soon(answer.value.visible_within_secs)}`;
+    await load();
+  }
+
+  async function rotate(): Promise<void> {
+    pubBusy = true;
+    trouble = null;
+    const answer = await rotatePublic(bucketId);
+    pubBusy = false;
+    if (!answer.ok) {
+      trouble = answer.failure.message;
+      return;
+    }
+    notice = `${t("public.rotated")} ${soon(answer.value.visible_within_secs)}`;
+    await load();
+  }
+
+  async function makePrivate(): Promise<void> {
+    pubBusy = true;
+    trouble = null;
+    const answer = await unpublish(bucketId);
+    pubBusy = false;
+    if (!answer.ok) {
+      trouble = answer.failure.message;
+      return;
+    }
+    notice = `${t("public.unpublished")} ${soon(answer.value.visible_within_secs)}`;
+    await load();
+  }
 </script>
 
 <Page>
@@ -411,6 +483,42 @@
       <Button variant="primary" class="add" onclick={startShare}>
         {t("share.add")}
       </Button>
+
+      <h2>{t("public.heading")}</h2>
+      {#if bucket.public === undefined}
+        <p class="muted">{t("public.notPublished")}</p>
+        <Button variant="primary" onclick={() => (publishing = true)}>
+          {t("public.publish")}
+        </Button>
+      {:else}
+        <dl>
+          <dt>{t("public.url")}</dt>
+          <dd><code>{publicUrl(s3Facts().endpoint, bucket.public)}</code></dd>
+        </dl>
+        <form class="naming" onsubmit={saveSuffix}>
+          <div class="row">
+            <Field
+              id="public-suffix"
+              class="grow"
+              label={t("public.suffix")}
+              bind:value={publicSuffix}
+              autocapitalize="none"
+              spellcheck="false"
+            />
+            <Button type="submit" disabled={pubBusy || publicSuffix.trim() === ""} busy={pubBusy}>
+              {t("alias.save")}
+            </Button>
+          </div>
+          <p class="muted hint">{t("public.suffixHint")}</p>
+        </form>
+        <p class="muted">{t("public.rotateExplain")}</p>
+        <Button size="small" onclick={() => void rotate()} busy={pubBusy}>
+          {t("public.rotate")}
+        </Button>
+        <Button size="small" variant="danger" onclick={() => void makePrivate()} busy={pubBusy}>
+          {t("public.unpublish")}
+        </Button>
+      {/if}
 
       <!-- Last on the page and set apart, because it is the one act here that
            cannot be undone with another click. -->
@@ -552,6 +660,30 @@
       problem = null;
     }}
   />
+{:else if publishing}
+  <!-- Publishing widens the bucket's reach beyond the cluster, so it asks for
+       the password like a share does (§8.6 measure 4). -->
+  <PasswordPrompt
+    heading={t("public.publishHeading", { bucket: bucket?.name ?? bucketId })}
+    why={t("keys.prompt.why.publish")}
+    warning={t("public.publishWarning")}
+    {busy}
+    {problem}
+    onconfirm={makePublic}
+    oncancel={() => {
+      publishing = false;
+      problem = null;
+    }}
+  >
+    <Field
+      id="public-suffix"
+      label={t("public.suffix")}
+      bind:value={publicSuffix}
+      autocapitalize="none"
+      spellcheck="false"
+    />
+    <p class="muted hint">{t("public.suffixHint")}</p>
+  </PasswordPrompt>
 {/if}
 
 <style>

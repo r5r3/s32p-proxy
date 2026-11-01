@@ -12,6 +12,7 @@ mod api;
 mod buckets;
 mod config;
 mod keys;
+mod public;
 mod ratelimit;
 mod recipients;
 mod s3;

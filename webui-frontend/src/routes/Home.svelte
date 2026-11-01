@@ -135,6 +135,9 @@
               <Label>
                 {bucket.access === "read_write" ? t("buckets.readWrite") : t("buckets.readOnly")}
               </Label>
+              {#if bucket.public !== undefined}
+                <Label>{t("buckets.publicBadge")}</Label>
+              {/if}
             {/snippet}
             {#snippet meta()}
               {#if !bucket.owned || source !== null}

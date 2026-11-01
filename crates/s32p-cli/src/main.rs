@@ -24,7 +24,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use s32p_api::{
     AccessLevel, AliasRequest, Client, ClientError, CreateKeyRequest, Credentials, ErrorCode,
-    LoginRequest, PasswordRequest, RegisterRequest, ScopeRequest, ShareCheckQuery, ShareRequest,
+    LoginRequest, PasswordRequest, PublicSuffixRequest, PublishRequest, RegisterRequest,
+    ScopeRequest, ShareCheckQuery, ShareRequest,
 };
 use session::StoredToken;
 use tokio::runtime::Runtime;
@@ -132,6 +133,33 @@ enum BucketChange {
         name:   Option<String>,
         #[arg(long)]
         remove: bool,
+    },
+    /// Publish one of your buckets for anonymous read, on the internet,
+    /// read-only. Asks for your password
+    Publish {
+        /// Your bucket, by the name `s32p buckets` shows
+        bucket: String,
+        /// The tail of the public name [default: the bucket's name]
+        #[arg(long = "as", value_name = "SUFFIX")]
+        suffix: Option<String>,
+    },
+    /// Change the tail of a published bucket's public name
+    PublicSuffix {
+        /// Your bucket, by the name `s32p buckets` shows
+        bucket: String,
+        /// The new tail of the public name
+        suffix: String,
+    },
+    /// Give a published bucket a new random prefix; every URL under the old
+    /// one stops working
+    RotatePublic {
+        /// Your bucket, by the name `s32p buckets` shows
+        bucket: String,
+    },
+    /// Stop publishing one of your buckets
+    Unpublish {
+        /// Your bucket, by the name `s32p buckets` shows
+        bucket: String,
     },
 }
 
@@ -372,6 +400,46 @@ fn change_bucket(
                 .block_on(client.set_alias(&credentials, bucket_id, &AliasRequest { name }))
                 .map_err(refused)?;
             if json { render::json(&result)? } else { render::aliased(&result) }
+        }
+        BucketChange::Publish { bucket, suffix } => {
+            let (bucket_id, bucket_name) = buckets::owned(&bucket, &seen)?;
+            if let Some(suffix) = &suffix {
+                buckets::bucket_name(suffix)?;
+            }
+            let password = password_for(&format!("to publish {bucket_name} on the internet"))?;
+            let request = PublishRequest { suffix: suffix.clone(), password };
+            let result = runtime
+                .block_on(client.publish(&credentials, bucket_id, &request))
+                .map_err(refused)?;
+            if json {
+                render::json(&result)?
+            } else {
+                let endpoint =
+                    runtime.block_on(client.s3_facts(&credentials)).ok().and_then(|f| f.endpoint);
+                render::published(bucket_name, &result, endpoint.as_deref())
+            }
+        }
+        BucketChange::PublicSuffix { bucket, suffix } => {
+            let (bucket_id, bucket_name) = buckets::owned(&bucket, &seen)?;
+            buckets::bucket_name(&suffix)?;
+            let request = PublicSuffixRequest { suffix };
+            let result = runtime
+                .block_on(client.set_public_suffix(&credentials, bucket_id, &request))
+                .map_err(refused)?;
+            if json { render::json(&result)? } else { render::public_renamed(bucket_name, &result) }
+        }
+        BucketChange::RotatePublic { bucket } => {
+            let (bucket_id, bucket_name) = buckets::owned(&bucket, &seen)?;
+            let result = runtime
+                .block_on(client.rotate_public(&credentials, bucket_id))
+                .map_err(refused)?;
+            if json { render::json(&result)? } else { render::public_rotated(bucket_name, &result) }
+        }
+        BucketChange::Unpublish { bucket } => {
+            let (bucket_id, bucket_name) = buckets::owned(&bucket, &seen)?;
+            let gone =
+                runtime.block_on(client.unpublish(&credentials, bucket_id)).map_err(refused)?;
+            if json { render::json(&gone)? } else { render::unpublished(bucket_name, &gone) }
         }
     };
     print!("{output}");

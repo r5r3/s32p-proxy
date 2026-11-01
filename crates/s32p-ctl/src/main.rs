@@ -882,6 +882,11 @@ struct BucketLsArgs {
     /// A bucket with no owner at all is operator-managed and never orphaned.
     #[arg(long)]
     orphaned: bool,
+    /// Only buckets published for anonymous read, with their public name as a
+    /// fourth column (companion §17.6): the Access-Analyzer-style report of
+    /// what this site serves to the internet.
+    #[arg(long)]
+    public:   bool,
 }
 
 /// A Unix user named either numerically or by name. `--user` needs a passwd
@@ -2266,6 +2271,19 @@ async fn async_main() -> Result<()> {
                              `bucket set-owner`, or remove them with `bucket rm`.",
                             found.len()
                         );
+                    }
+                } else if args.public {
+                    let published: Vec<&s32p_directory::BucketDoc> =
+                        buckets.iter().filter(|b| b.public.is_some()).collect();
+                    for b in &published {
+                        let public = b.public.as_ref().expect("filtered above");
+                        println!(
+                            "{}\t{}\t{}\t{}\tpublished by {}",
+                            b.id, b.name, b.data_path, public.name, public.published_by
+                        );
+                    }
+                    if published.is_empty() {
+                        eprintln!("no bucket is published for anonymous read");
                     }
                 } else {
                     for b in buckets {
