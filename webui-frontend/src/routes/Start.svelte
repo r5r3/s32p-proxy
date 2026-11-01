@@ -37,7 +37,7 @@
     {#if settled(list)}
       <Notice tone="success" live="off">{t("start.settled")}</Notice>
     {/if}
-    <GettingStarted steps={list} />
+    <GettingStarted steps={list} buckets={store.buckets} />
   {/if}
 </Page>
 

@@ -159,7 +159,6 @@
   "start": {
     "heading": "Erste Schritte",
     "settled": "Sie sind eingerichtet: Sie haben einen Zugangsschlüssel, einen eigenen Bucket, und der Schlüssel wurde bereits benutzt.",
-    "notYet": "Im Portal noch nicht möglich. Auf einem Login-Knoten:",
     "permissions": "Ihre Unix-Rechte gelten weiterhin. Alles, was ein S3-Client tut, geschieht als Sie — es wird also nichts lesbar, was vorher nicht lesbar war.",
     "state": {
       "done": "Erledigt",
@@ -185,7 +184,9 @@
     },
     "share": {
       "title": "Einen Bucket mit einer Kollegin teilen",
-      "body": "Eine Freigabe richtet sich an eine Person oder eine Gruppe und kopiert ebenfalls nichts — die Dateien werden als diese Person erreicht."
+      "body": "Eine Freigabe richtet sich an eine Person oder eine Gruppe und kopiert ebenfalls nichts — die Dateien werden als diese Person erreicht.",
+      "action": "Einen Ihrer Buckets teilen",
+      "publish": "Ein Bucket kann auch für anonymen Lesezugriff durch jede Person im Internet veröffentlicht werden — der Abschnitt Öffentlicher Zugriff auf seiner Seite."
     }
   },
   "buckets": {

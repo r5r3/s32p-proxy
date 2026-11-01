@@ -45,11 +45,11 @@ export function steps(keys: KeysResponse | null, buckets: BucketsResponse | null
       // Never marked done, deliberately: whether somebody has shared a bucket
       // would take one call per bucket to answer (§7.0 forbids that), and it
       // is optional anyway — a checklist that nags about it is a checklist
-      // people learn to ignore.
+      // people learn to ignore. The share dialog lives on the bucket's page.
       id: "share",
       done: false,
       optional: true,
-      here: false,
+      here: true,
     },
   ];
 }

@@ -9,12 +9,13 @@
      Steps the portal cannot do yet name the command that can. A step with no
      action and no explanation is a step that reads as broken. -->
 <script lang="ts">
+  import type { BucketsResponse } from "./buckets";
   import { t } from "./i18n.svelte";
   import { intercept } from "./router.svelte";
   import { loadS3, s3Facts } from "./s3.svelte";
   import type { Step } from "./start";
 
-  let { steps }: { steps: Step[] } = $props();
+  let { steps, buckets }: { steps: Step[]; buckets: BucketsResponse | null } = $props();
 
   const s3 = $derived(s3Facts());
   // The *connect a client* step names the endpoint and the region (§7.6).
@@ -60,8 +61,16 @@
             </p>
           {/if}
         {:else if step.id === "share"}
-          <p class="elsewhere">{t("start.notYet")}</p>
-          <pre><code>s32p share &lt;bucket&gt; user:&lt;name&gt;</code></pre>
+          <!-- The share dialog lives on the bucket's own page (§7.2); sharing
+               has been in the portal since phase 5, so there is no
+               login-node fallback to show. -->
+          {@const mine = buckets?.buckets.find((bucket) => bucket.owned)}
+          <a class="action" href={mine === undefined ? "/buckets" : `/buckets/${mine.bucket_id}`} onclick={intercept}>
+            {t("start.share.action")}
+          </a>
+          {#if s3.public_sharing_enabled !== false}
+            <p class="elsewhere">{t("start.share.publish")}</p>
+          {/if}
         {/if}
       </li>
     {/each}
@@ -121,15 +130,6 @@
     color: var(--color-fg-muted);
     font-size: var(--text-size-caption);
     margin-top: var(--space-md);
-  }
-
-  pre {
-    background: var(--color-bg-muted);
-    border: var(--border-width) solid var(--color-border-default);
-    border-radius: var(--radius-default);
-    margin: 0;
-    overflow-x: auto;
-    padding: var(--space-sm) var(--space-md);
   }
 
   /* A link, not a button — it navigates — but it is the step's one action, so

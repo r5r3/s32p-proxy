@@ -159,7 +159,6 @@
   "start": {
     "heading": "Getting started",
     "settled": "You are set up: you have an access key, a bucket of your own, and something has used the key.",
-    "notYet": "Not in the portal yet. On a login node:",
     "permissions": "Your Unix permissions still apply. Everything an S3 client does happens as you, so nothing becomes readable that was not readable before.",
     "state": {
       "done": "Done",
@@ -185,7 +184,9 @@
     },
     "share": {
       "title": "Share a bucket with a colleague",
-      "body": "A share is addressed to a person or a group, and it copies nothing either — they reach the same files, as themselves."
+      "body": "A share is addressed to a person or a group, and it copies nothing either — they reach the same files, as themselves.",
+      "action": "Share one of your buckets",
+      "publish": "A bucket can also be published for anonymous read by anyone on the internet — the Public access section of its page."
     }
   },
   "buckets": {

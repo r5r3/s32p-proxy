@@ -68,6 +68,7 @@ test("sharing is optional: never done, and never in the way", () => {
   const share = by("share", steps(usedKey, ownedBucket));
   assert.equal(share.optional, true);
   assert.equal(share.done, false);
+  assert.equal(share.here, true, "the share dialog is in the portal (§7.2)");
   assert.equal(settled(steps(usedKey, ownedBucket)), true, "optional does not hold it open");
 });
 
