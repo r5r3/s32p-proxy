@@ -18,6 +18,11 @@ two ways:
 | `directory` | + OpenBao, seeded                | keys, buckets, shares, aliases |
 | `full`      | + the proxy, workers and channel | S3 itself, browse, and propagation that is really immediate |
 
+**Public buckets** are on at `full` (`public_sharing.enabled: true` in the
+generated proxy config, §17.7); `--no-public` runs the stack with the switch
+off, which is also what the portal shows — it learns the switch from the proxy
+over the channel and hides the publish controls.
+
 **Who can log in.** Two providers, and the choice is made by whether an LDAP
 URL is configured (`dev-stack.env`, see `ldap_from_env`):
 
@@ -298,6 +303,11 @@ class Stack:
     #: edge rate limit's ceiling, say, which is 30 a minute and would take a
     #: test a minute to reach.
     webui_config: dict | None = None
+    #: `public_sharing.enabled` in the generated proxy config (§17.7): the dev
+    #: stack serves published buckets anonymously unless `--no-public` says
+    #: otherwise. The portal learns the switch from the proxy over the channel
+    #: and hides the publish controls when it is off.
+    public_sharing: bool = True
 
     def __post_init__(self) -> None:
         if self.level not in LEVELS:
@@ -518,6 +528,7 @@ class Stack:
             session_dir=self.root / "proxy",
             channel_enabled=True,
             browse_enabled=True,
+            public_sharing_enabled=self.public_sharing,
             auth_config={
                 "backend": "openbao",
                 "openbao": {
@@ -700,6 +711,7 @@ class Stack:
             "webui_url": self.webui_proc.base_url if self.webui_proc else None,
             "theme": str(self.theme_dir) if self.theme_dir else "built-in",
             "proxy_url": self.proxy.base_url if self.proxy else None,
+            "public_sharing": self.public_sharing if self.proxy else None,
             "openbao": self.bao.address if self.bao else None,
             "logs": {
                 name: str(path)
@@ -746,6 +758,9 @@ class Stack:
             out.append(f"    theme       {s['theme']}")
         if s["proxy_url"]:
             out.append(f"    proxy       {s['proxy_url']}")
+            out.append(
+                f"    public buckets  {'served anonymously' if s['public_sharing'] else 'OFF (--no-public)'}"
+            )
         if s["openbao"]:
             out.append(f"    openbao     {s['openbao']}")
         out += [
@@ -881,6 +896,12 @@ def main(argv: list[str] | None = None) -> int:
         help="do not start the portal, only the services behind it",
     )
     parser.add_argument(
+        "--no-public",
+        action="store_true",
+        help="disable anonymous public bucket sharing (the generated proxy config "
+        "sets public_sharing.enabled: false; default: enabled)",
+    )
+    parser.add_argument(
         "--required-group",
         default=None,
         help="the group a login must be in (default: your primary group)",
@@ -902,6 +923,7 @@ def main(argv: list[str] | None = None) -> int:
             level=args.level,
             ldap=ldap_from_env(env),
             webui=not args.no_webui,
+            public_sharing=not args.no_public,
             webui_port=webui_port_from(args, env),
             theme_dir=theme_dir_from(args, env),
             required_group=args.required_group

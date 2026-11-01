@@ -28,6 +28,7 @@ test-openbao = { cmd = "pytest -m requires_openbao", depends-on = ["build"] }
 #   pixi run stack -- --level login      # admind alone, no `bao` needed
 #   pixi run stack -- --dir /tmp/mine
 #   pixi run stack -- --webui-port 8443  # the portal on a fixed port
+#   pixi run stack -- --no-public        # public_sharing.enabled: false (§17.7)
 stack        = { cmd = "python -m s32p_test.stack", depends-on = ["build"] }
 lint         = { cmd = "ruff check . && mypy s32p_test" }
 format       = { cmd = "ruff format ." }

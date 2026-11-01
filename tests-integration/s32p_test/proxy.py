@@ -148,6 +148,11 @@ class ProxyHarness:
     # The channel on its own, without browse workers: for the tests that call
     # `invalidate` and `usage` as `admind` would.
     channel_enabled: bool = False
+    # `public_sharing.enabled` (§17.7). On by default: with nothing published
+    # the anonymous path answers the same uniform 403 as with the switch off,
+    # so existing tests are unaffected, and the public-bucket tests need it.
+    # The dev stack's `--no-public` turns it off.
+    public_sharing_enabled: bool = True
 
     # Derived in __post_init__
     posix_root: Path = field(init=False)
@@ -279,6 +284,10 @@ class ProxyHarness:
                 "cleanup_interval_secs": 5,
                 "max_active": 1000,
             },
+            # Written explicitly rather than left to the proxy's default
+            # (off): a harness that means "on" should say so in the config it
+            # generates, so a reader of the file sees the whole shape.
+            "public_sharing": {"enabled": self.public_sharing_enabled},
         }
         if self.browse_enabled:
             cfg["workers"]["browse"] = {

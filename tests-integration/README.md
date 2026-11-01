@@ -35,6 +35,7 @@ a no-op rebuild is fast enough that the dependency is always on.
 pixi run stack                      # OpenBao + proxy + admind + portal, seeded, until Ctrl-C
 pixi run stack -- --level login     # admind + portal; no `bao` needed, ~3 seconds
 pixi run stack -- --no-webui        # only the services behind the portal
+pixi run stack -- --no-public       # proxy runs with public_sharing.enabled: false (§17.7)
 pixi run stack -- --theme-dir ~/site-theme   # serve a site theme (§6.2)
 pixi run stack -- --dir /tmp/mine   # where it lives (default /tmp/s32p-dev-$USER)
 ```
