@@ -34,6 +34,7 @@ import requests
 import yaml
 import zarr
 from botocore.client import Config
+from botocore.exceptions import ClientError
 
 from s32p_test.admind import AdmindHarness, send_signed
 from s32p_test.directory import Bucket, Grant, OpenBaoDirectory, User, openbao_setup
@@ -380,6 +381,15 @@ def test_presigned_and_signed_traffic_unaffected(pub_proxy, io_uring_required):
     )
     listed = s3.list_objects_v2(Bucket="data-nolist")
     assert "hello.txt" in [o["Key"] for o in listed.get("Contents", [])]
+    # … and the public name does not resolve for a key holder: the worker's
+    # staged root holds only the canonical name, so the gateway answers
+    # NoSuchBucket — a key cannot even confirm that the name is published.
+    with pytest.raises(ClientError) as nope:
+        s3.get_object(Bucket=PUB_NOLIST, Key="hello.txt")
+    assert nope.value.response["Error"]["Code"] == "NoSuchBucket"
+    # ListBuckets shows the canonical names only — never the public alias.
+    listed_buckets = [b["Name"] for b in s3.list_buckets()["Buckets"]]
+    assert PUB_NOLIST not in listed_buckets and "data-nolist" in listed_buckets
     # Presigned: query credentials are not anonymous, and listable=false does
     # not narrow the signed path.
     url = s3.generate_presigned_url(
@@ -491,7 +501,6 @@ def test_real_clients_unsigned_get_head_list(pub_proxy, io_uring_required, tmp_p
     `encoding-type=url`) and headers on the wire, which must flow through the
     classifier and the anonymous shape gate unchanged."""
     import botocore
-    from botocore.exceptions import ClientError
 
     # aws-cli: get and head of a known key serve; list is refused while
     # listable is off, and serves on the listable bucket.
