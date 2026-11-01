@@ -896,6 +896,7 @@ mod tests {
                 name:         name.to_string(),
                 published_at: 1_700_000_000,
                 published_by: "alice".into(),
+                listable:     false,
             })
         };
         let set = [
@@ -923,6 +924,7 @@ mod tests {
                 name:         "UPPER".into(),
                 published_at: 1,
                 published_by: "alice".into(),
+                listable:     false,
             })
             .is_err()
         );
@@ -931,6 +933,7 @@ mod tests {
                 name:         "k3x9v2-data".into(),
                 published_at: 1,
                 published_by: "alice".into(),
+                listable:     true,
             })
             .is_ok()
         );

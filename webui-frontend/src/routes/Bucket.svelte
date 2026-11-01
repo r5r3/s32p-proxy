@@ -19,7 +19,7 @@
   import { unregisterBucket } from "../lib/buckets";
   import { day } from "../lib/format";
   import { t } from "../lib/i18n.svelte";
-  import { publishBucket, publicUrl, rotatePublic, setPublicSuffix, unpublish } from "../lib/public";
+  import { publishBucket, publicUrl, rotatePublic, unpublish, updatePublic } from "../lib/public";
   import { reaching } from "../lib/reach";
   import { fromWire, typed } from "../lib/recipient";
   import { intercept, routeParams } from "../lib/router.svelte";
@@ -307,17 +307,28 @@
   let publishing = $state(false);
   let publicSuffix = $state("");
   let pubBusy = $state(false);
+  let publishListable = $state(false);
+  // The listing flag as it stands now, for the toggle.
+  let listable = $state(false);
 
   // The proxy's endpoint, for printing the public address; asked once per
   // session, and only when there is a published name to print.
   $effect(() => {
-    if (bucket?.public !== undefined) void loadS3();
+    if (bucket?.public !== undefined) {
+      listable = bucket.public_listable ?? false;
+      void loadS3();
+    }
   });
 
   async function makePublic(password: string): Promise<void> {
     busy = true;
     problem = null;
-    const answer = await publishBucket(bucketId, publicSuffix.trim() || undefined, password);
+    const answer = await publishBucket(
+      bucketId,
+      publicSuffix.trim() || undefined,
+      publishListable,
+      password,
+    );
     busy = false;
     if (!answer.ok) {
       // The ownership is already known client-side, so a not_found here is
@@ -328,6 +339,7 @@
     }
     publishing = false;
     publicSuffix = "";
+    publishListable = false;
     notice = `${t("public.published")} ${soon(answer.value.visible_within_secs)}`;
     await load();
   }
@@ -336,7 +348,7 @@
     event.preventDefault();
     pubBusy = true;
     trouble = null;
-    const answer = await setPublicSuffix(bucketId, publicSuffix.trim());
+    const answer = await updatePublic(bucketId, { suffix: publicSuffix.trim() });
     pubBusy = false;
     if (!answer.ok) {
       trouble = answer.failure.message;
@@ -344,6 +356,22 @@
     }
     publicSuffix = "";
     notice = `${t("public.published")} ${soon(answer.value.visible_within_secs)}`;
+    await load();
+  }
+
+  // The owner's per-bucket choice whether anonymous callers may list the keys
+  // (§17.10 Q11); flipping it replaces nothing, so no password.
+  async function toggleListable(): Promise<void> {
+    pubBusy = true;
+    trouble = null;
+    const answer = await updatePublic(bucketId, { listable });
+    pubBusy = false;
+    if (!answer.ok) {
+      trouble = answer.failure.message;
+      listable = !listable;
+      return;
+    }
+    notice = `${listable ? t("public.listingOn") : t("public.listingOff")} ${soon(answer.value.visible_within_secs)}`;
     await load();
   }
 
@@ -494,6 +522,8 @@
         <dl>
           <dt>{t("public.url")}</dt>
           <dd><code>{publicUrl(s3Facts().endpoint, bucket.public)}</code></dd>
+          <dt>{t("public.listing")}</dt>
+          <dd>{listable ? t("public.listingOn") : t("public.listingOff")}</dd>
         </dl>
         <form class="naming" onsubmit={saveSuffix}>
           <div class="row">
@@ -511,6 +541,16 @@
           </div>
           <p class="muted hint">{t("public.suffixHint")}</p>
         </form>
+        <label>
+          <input
+            type="checkbox"
+            bind:checked={listable}
+            disabled={pubBusy}
+            onchange={() => void toggleListable()}
+          />
+          {t("public.listable")}
+        </label>
+        <p class="muted hint">{t("public.listableHint")}</p>
         <p class="muted">{t("public.rotateExplain")}</p>
         <Button size="small" onclick={() => void rotate()} busy={pubBusy}>
           {t("public.rotate")}
@@ -683,6 +723,11 @@
       spellcheck="false"
     />
     <p class="muted hint">{t("public.suffixHint")}</p>
+    <label>
+      <input type="checkbox" bind:checked={publishListable} />
+      {t("public.listable")}
+    </label>
+    <p class="muted hint">{t("public.listableHint")}</p>
   </PasswordPrompt>
 {/if}
 

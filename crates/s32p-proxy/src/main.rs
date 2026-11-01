@@ -161,6 +161,26 @@ impl BackgroundService for NssListenerService {
     }
 }
 
+/// Whether a classified anonymous request may be proxied at all (companion
+/// §17.4 step 4), on the classified op rather than just the path: exactly
+/// `GetObject`/`HeadObject` with a key, plus — only when the owner enabled
+/// listing (§17.10 Q11) — a bucket-level `ListObjectsV1`/`V2` with no key.
+/// Object sub-resources (`?acl`, `?tagging`, `?versionId=…`, list-parts, …)
+/// classify as other ops and are refused with the same uniform 403 — `?acl`
+/// would name the owner.
+fn anonymous_shape_allowed(
+    op: &s32p_support::classifier::S3Op,
+    key: Option<&str>,
+    listable: bool,
+) -> bool {
+    use s32p_support::classifier::{ReadOp, S3Op};
+    match (op, key) {
+        (S3Op::Read(ReadOp::GetObject | ReadOp::HeadObject), Some(key)) => !key.is_empty(),
+        (S3Op::Read(ReadOp::ListObjectsV1 | ReadOp::ListObjectsV2), None) => listable,
+        _ => false,
+    }
+}
+
 impl S3ProxyApp {
     /// The one refusal every branch of the anonymous path shares: a generic
     /// 403 `AccessDenied`, identical for every cause (companion §17.4).
@@ -178,13 +198,16 @@ impl S3ProxyApp {
     }
 
     /// The anonymous path (companion §17.4): `GET`/`HEAD` of a known object
-    /// key from a published bucket, read-only, served by the one worker per
-    /// bucket running as the owner. Bucket-level `GET` (list) and every write
-    /// verb are refused outright (§17.1); an unknown or unpublished name, the
-    /// switch off, a path outside the public roots and a gone owner all get
-    /// the same uniform 403. Only an overload of the public-worker ceiling is
-    /// answered differently (503 `SlowDown`), because it is not an
-    /// authorization answer.
+    /// key from a published bucket — and, when the owner enabled listing
+    /// (§17.10 Q11), a bucket-level list — read-only, served by the one worker
+    /// per bucket running as the owner. Everything else is refused outright:
+    /// every write verb, every object sub-resource (`?acl`, `?tagging`, … —
+    /// `?acl` would name the owner, so only the exact `GetObject`/`HeadObject`
+    /// ops are proxied), and bucket-level `GET` when listing is off. An
+    /// unknown or unpublished name, the switch off, a path outside the public
+    /// roots and a gone owner all get the same uniform 403. Only an overload
+    /// of the public-worker ceiling is answered differently (503 `SlowDown`),
+    /// because it is not an authorization answer.
     async fn handle_anonymous(
         &self,
         session: &mut Session,
@@ -201,13 +224,15 @@ impl S3ProxyApp {
             config::RouteAction::Proxy { worker_profile } => worker_profile.as_str(),
             _ => return Self::deny_anonymous(session, req).await,
         };
-        if !matches!(req.method.as_str(), "GET" | "HEAD")
-            || class.bucket.as_deref().is_none_or(str::is_empty)
-            || class.key.as_deref().is_none_or(str::is_empty)
-        {
+        // Cheap gates before the directory read: only read verbs can ever be
+        // served anonymously, and a bucket name is needed to resolve the
+        // publication at all.
+        if !matches!(req.method.as_str(), "GET" | "HEAD") {
             return Self::deny_anonymous(session, req).await;
         }
-        let bucket = class.bucket.as_deref().unwrap();
+        let Some(bucket) = class.bucket.as_deref().filter(|b| !b.is_empty()) else {
+            return Self::deny_anonymous(session, req).await;
+        };
         let view = match self.directory.public_bucket_by_name(bucket).await {
             Ok(v) => v,
             Err(e) => {
@@ -220,6 +245,10 @@ impl S3ProxyApp {
         let Some(view) = view else {
             return Self::deny_anonymous(session, req).await;
         };
+        // The shape gate, on the classified op, not just the path.
+        if !anonymous_shape_allowed(&class.op, class.key.as_deref(), view.listable) {
+            return Self::deny_anonymous(session, req).await;
+        }
         if !worker_manager::data_path_under_allowed_root(
             &view.data_path,
             self.workers.public_roots(),
@@ -265,7 +294,7 @@ impl S3ProxyApp {
                     Self::deny_anonymous(session, req).await?;
                     return Ok(true);
                 }
-                Err(e) if e.to_string().contains("ceiling") => {
+                Err(e) if e.downcast_ref::<worker_manager::PublicCeilingReached>().is_some() => {
                     responses::respond_s3_error(
                         session,
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -1540,4 +1569,53 @@ fn main() -> Result<()> {
         ));
     }
     server.run_forever();
+}
+
+#[cfg(test)]
+mod anonymous_shape_tests {
+    use s32p_support::classifier::{MultipartOp, ReadOp, S3Op, WriteOp};
+
+    use super::anonymous_shape_allowed;
+
+    #[test]
+    fn only_object_reads_are_proxied_anonymously_regardless_of_listing() {
+        // The owner's listing flag never opens anything but a bucket list.
+        for listable in [false, true] {
+            assert!(anonymous_shape_allowed(
+                &S3Op::Read(ReadOp::GetObject),
+                Some("a/b.txt"),
+                listable
+            ));
+            assert!(anonymous_shape_allowed(&S3Op::Read(ReadOp::HeadObject), Some("k"), listable));
+            // Object sub-resources classify as their own ops and stay closed —
+            // `?acl` would name the owner.
+            for op in [
+                S3Op::Read(ReadOp::GetObjectAcl),
+                S3Op::Read(ReadOp::GetObjectTagging),
+                S3Op::Read(ReadOp::GetBucketAcl),
+                S3Op::Read(ReadOp::HeadBucket),
+                S3Op::Read(ReadOp::GetBucketLocation),
+                S3Op::Multipart(MultipartOp::ListParts { upload_id: "x".into() }),
+                S3Op::Write(WriteOp::PutObject),
+            ] {
+                assert!(!anonymous_shape_allowed(&op, Some("k"), listable), "{op:?}");
+                assert!(!anonymous_shape_allowed(&op, None, listable), "{op:?}");
+            }
+        }
+        // An empty key is a bucket-level address, not an object read.
+        assert!(!anonymous_shape_allowed(&S3Op::Read(ReadOp::GetObject), Some(""), false));
+        assert!(!anonymous_shape_allowed(&S3Op::Read(ReadOp::GetObject), None, true));
+    }
+
+    #[test]
+    fn bucket_list_is_proxied_only_when_the_owner_enabled_listing() {
+        for op in [ReadOp::ListObjectsV1, ReadOp::ListObjectsV2] {
+            assert!(anonymous_shape_allowed(&S3Op::Read(op.clone()), None, true));
+            assert!(!anonymous_shape_allowed(&S3Op::Read(op.clone()), None, false));
+            // A list with a key is not a list.
+            assert!(!anonymous_shape_allowed(&S3Op::Read(op), Some("k"), true));
+        }
+        // Service-level list is never anonymous.
+        assert!(!anonymous_shape_allowed(&S3Op::Read(ReadOp::ListBuckets), None, true));
+    }
 }

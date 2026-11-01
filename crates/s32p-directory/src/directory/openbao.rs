@@ -109,6 +109,7 @@ impl Directory for OpenBaoDirectory {
                 public_name: public.name,
                 owner_uid:   bucket.owner_uid,
                 data_path:   bucket.data_path,
+                listable:    public.listable,
             })),
             _ => Ok(None),
         }

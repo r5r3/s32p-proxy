@@ -90,14 +90,15 @@ mod tests {
 
     fn seen() -> BucketsResponse {
         let shown = |id: &str, name: &str| BucketEntry {
-            bucket_id:   id.into(),
-            name:        name.into(),
-            access:      AccessLevel::ReadWrite,
-            owned:       true,
-            owner:       None,
-            data_path:   None,
-            public:      None,
-            name_source: NameSource::Owner,
+            bucket_id:       id.into(),
+            name:            name.into(),
+            access:          AccessLevel::ReadWrite,
+            owned:           true,
+            owner:           None,
+            data_path:       None,
+            public:          None,
+            public_listable: None,
+            name_source:     NameSource::Owner,
         };
         BucketsResponse {
             // `b-2` is also a bucket's name, to tell a name from an id.

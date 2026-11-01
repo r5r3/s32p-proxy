@@ -29,17 +29,11 @@ pub struct Config {
 }
 
 /// The global switch for anonymous publication (companion §17.7).
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PublicSharingConfig {
     #[serde(default)]
     pub enabled: bool,
-}
-
-impl Default for PublicSharingConfig {
-    fn default() -> Self {
-        Self { enabled: false }
-    }
 }
 
 /// Limits for the public workers: one per published bucket, so the global
@@ -411,11 +405,13 @@ pub struct WorkersConfig {
     #[serde(default)]
     pub allowed_data_path_roots: Vec<String>,
 
-    /// The roots a *published* bucket's `data_path` must live under, checked
-    /// in addition to `allowed_data_path_roots` (companion §17.5). **Absent:
-    /// the same list as `allowed_data_path_roots`** — publication narrows
-    /// nothing unless the operator says so. An empty list means no
-    /// restriction, exactly as for `allowed_data_path_roots`.
+    /// The roots a *published* bucket's `data_path` must live under,
+    /// **applied to public workers in place of** `allowed_data_path_roots`
+    /// (companion §17.5, §17.7). **Absent: the same list as
+    /// `allowed_data_path_roots`** — publication narrows nothing unless the
+    /// operator says so; set wider than `allowed_data_path_roots` and a
+    /// published bucket may live outside the ordinary roots. An empty list
+    /// means no restriction, exactly as for `allowed_data_path_roots`.
     #[serde(default)]
     pub allowed_public_data_path_roots: Option<Vec<String>>,
 

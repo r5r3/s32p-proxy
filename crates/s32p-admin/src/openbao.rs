@@ -52,7 +52,11 @@ pub enum PublicWrite {
     /// It was public under `old`; it is now public under `name` (a suffix
     /// change or a prefix rotation).
     Renamed { old: String, name: String },
-    /// It was already public under this name; nothing was written.
+    /// It was already public under this name, and only another field changed
+    /// (the `listable` flag, §17.10 Q11).
+    Updated { name: String },
+    /// It was already public under this name with these settings; nothing was
+    /// written.
     Unchanged,
     /// The bucket is not the caller's (or does not exist); nothing was written.
     NotTheirs,
@@ -1821,12 +1825,15 @@ path "{kv_mount}/metadata/{prefix}/*" {{
     /// claimed in the global public index by the write itself
     /// ([`Self::write_bucket`]); a name another bucket holds is refused there.
     ///
-    /// `published_by` is recorded on the document, as `created_by` records a
-    /// registration. Re-publishing re-stamps `published_at`.
+    /// `listable` is the owner's per-bucket choice whether anonymous callers
+    /// may list the keys (§17.10 Q11). `published_by` is recorded on the
+    /// document, as `created_by` records a registration. Re-publishing
+    /// re-stamps `published_at`.
     pub async fn set_bucket_public(
         &self,
         bucket_id: &str,
         public_name: &str,
+        listable: bool,
         published_by: &str,
     ) -> Result<PublicWrite> {
         validate_bucket_name(public_name).context("public name")?;
@@ -1834,17 +1841,21 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         let found = self
             .modify_bucket(bucket_id, |bucket| {
                 let new = PublicDoc {
-                    name:         public_name.to_string(),
+                    name: public_name.to_string(),
                     published_at: now_unix(),
                     published_by: published_by.to_string(),
+                    listable,
                 };
                 match &bucket.public {
-                    Some(cur) if cur.name == new.name => {
+                    Some(cur) if cur.name == new.name && cur.listable == new.listable => {
                         outcome = PublicWrite::Unchanged;
                         Ok(false)
                     }
                     old => {
                         outcome = match old {
+                            Some(old) if old.name == new.name => {
+                                PublicWrite::Updated { name: new.name.clone() }
+                            }
                             Some(old) => PublicWrite::Renamed {
                                 old:  old.name.clone(),
                                 name: new.name.clone(),

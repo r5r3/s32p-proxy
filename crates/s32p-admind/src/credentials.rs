@@ -760,13 +760,14 @@ mod tests {
                 return Ok(None);
             }
             let view = |id: &str| s32p_directory::BucketView {
-                bucket_id:   id.into(),
-                bucket_name: id.into(),
-                data_path:   format!("/{id}"),
-                access:      s32p_directory::AccessLevel::ReadWrite,
-                owner_uid:   Some(ALICE),
-                name_source: s32p_directory::NameSource::Owner,
-                public:      None,
+                bucket_id:       id.into(),
+                bucket_name:     id.into(),
+                data_path:       format!("/{id}"),
+                access:          s32p_directory::AccessLevel::ReadWrite,
+                owner_uid:       Some(ALICE),
+                name_source:     s32p_directory::NameSource::Owner,
+                public:          None,
+                public_listable: None,
             };
             let hidden = s32p_directory::Shadowed {
                 bucket_id:   "b-3".into(),

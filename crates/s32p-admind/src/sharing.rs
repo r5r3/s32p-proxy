@@ -139,13 +139,14 @@ mod tests {
 
     fn view(bucket_id: &str, name: &str) -> BucketView {
         BucketView {
-            bucket_id:   bucket_id.into(),
-            bucket_name: name.into(),
-            data_path:   format!("/data/{bucket_id}"),
-            access:      AccessLevel::ReadOnly,
-            owner_uid:   None,
-            name_source: NameSource::Owner,
-            public:      None,
+            bucket_id:       bucket_id.into(),
+            bucket_name:     name.into(),
+            data_path:       format!("/data/{bucket_id}"),
+            access:          AccessLevel::ReadOnly,
+            owner_uid:       None,
+            name_source:     NameSource::Owner,
+            public:          None,
+            public_listable: None,
         }
     }
 

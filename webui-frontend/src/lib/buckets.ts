@@ -36,6 +36,9 @@ export type BucketEntry = {
   /** The public name, only for a bucket the caller owns and that is published
    *  (design §17.10 Q6) — the list's "public" badge. */
   public?: string;
+  /** Whether the publication lets anonymous callers list the keys
+   *  (§17.10 Q11); only for a bucket the caller owns, like `public`. */
+  public_listable?: boolean;
   name_source: NameSource;
 };
 

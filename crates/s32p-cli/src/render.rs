@@ -273,31 +273,39 @@ fn public_url(endpoint: Option<&str>, public_name: &str) -> String {
     }
 }
 
+/// "allowed"/"forbidden" for anonymous listing, as the publication says.
+fn listing(listable: bool) -> &'static str {
+    if listable { "allowed" } else { "forbidden" }
+}
+
 pub fn published(bucket: &str, result: &PublicResult, endpoint: Option<&str>) -> String {
     format!(
         "Published {} for anonymous read as {}. Anyone on the internet can read it, \
-         never write: {}. {}\n",
+         never write: {}. Anonymous listing of its keys: {}. {}\n",
         printable(bucket),
         printable(&result.public_name),
         public_url(endpoint, &result.public_name),
+        listing(result.listable),
         when(result.visible_within_secs, "It is served", "It is served within"),
     )
 }
 
-pub fn public_renamed(bucket: &str, result: &PublicResult) -> String {
+pub fn public_updated(bucket: &str, result: &PublicResult) -> String {
     format!(
-        "The public name of {} is now {}. {}\n",
+        "The publication of {} is now {} (anonymous listing: {}). {}\n",
         printable(bucket),
         printable(&result.public_name),
+        listing(result.listable),
         when(result.visible_within_secs, "It is served", "It is served within"),
     )
 }
 
 pub fn public_rotated(bucket: &str, result: &PublicResult) -> String {
     format!(
-        "Rotated the public prefix of {}: it is now {}. URLs under the old name stop working. {}\n",
+        "Rotated the public prefix of {}: it is now {} (anonymous listing: {}). URLs under the old name stop working. {}\n",
         printable(bucket),
         printable(&result.public_name),
+        listing(result.listable),
         when(result.visible_within_secs, "It is served", "It is served within"),
     )
 }
@@ -454,6 +462,7 @@ mod tests {
             owner,
             data_path: None,
             public: None,
+            public_listable: None,
             name_source: source,
         }
     }

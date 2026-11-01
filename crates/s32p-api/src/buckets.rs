@@ -59,6 +59,12 @@ pub struct BucketEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public: Option<String>,
 
+    /// Whether the publication allows anonymous listing (§17.10 Q11), **only
+    /// for buckets the caller owns**, like `public`. `None` when the bucket is
+    /// not published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_listable: Option<bool>,
+
     pub name_source: NameSource,
 }
 
@@ -129,6 +135,7 @@ impl BucketsResponse {
                     owner: owner_ref(v.owner_uid),
                     data_path: owned.then(|| v.data_path.clone()),
                     public: owned.then(|| v.public.clone()).flatten(),
+                    public_listable: owned.then_some(v.public_listable).flatten(),
                     name_source: v.name_source.clone(),
                 }
             })
@@ -188,6 +195,7 @@ mod tests {
             owner_uid,
             name_source: source,
             public: None,
+            public_listable: None,
         }
     }
 
@@ -224,6 +232,28 @@ mod tests {
         assert!(!theirs.owned);
         assert_eq!(theirs.data_path, None, "a recipient must not be told the path");
         assert_eq!(theirs.owner, Some(UserRef { uid: THEM, username: Some("bob".into()) }));
+    }
+
+    #[test]
+    fn the_publication_fields_reach_only_the_owner() {
+        let mut published = view("b-mine", "mine", Some(ME), NameSource::Owner);
+        published.public = Some("k3x9v2-mine".into());
+        published.public_listable = Some(true);
+        let mut theirs = view(
+            "b-theirs",
+            "theirs",
+            Some(THEM),
+            NameSource::Grant { principal: Principal::Uid { uid: ME } },
+        );
+        theirs.public = Some("k3x9v2-theirs".into());
+        theirs.public_listable = Some(false);
+        let resolved = Resolved { views: vec![published, theirs], shadowed: vec![] };
+        let r = BucketsResponse::from_resolved(&resolved, ME, names);
+
+        assert_eq!(r.buckets[0].public.as_deref(), Some("k3x9v2-mine"));
+        assert_eq!(r.buckets[0].public_listable, Some(true));
+        assert_eq!(r.buckets[1].public, None, "a recipient is not told of the publication");
+        assert_eq!(r.buckets[1].public_listable, None);
     }
 
     #[test]

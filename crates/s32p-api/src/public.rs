@@ -24,20 +24,28 @@ pub const PUBLIC_PREFIX_LEN: usize = 12;
 /// Carries the **password**, like every change that widens a bucket's reach
 /// beyond the cluster (§8.6 measure 4): a portal token alone must not be able
 /// to publish. `suffix` is the owner-chosen tail of the public name, defaulting
-/// to the bucket's canonical name.
+/// to the bucket's canonical name. `listable` asks that anonymous callers may
+/// list the bucket's keys (§17.10 Q11); it defaults to `false`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suffix:   Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listable: Option<bool>,
     pub password: String,
 }
 
-/// `PUT /v1/buckets/{id}/public`: change the suffix of a published bucket. The
-/// prefix — the capability — is unchanged, so outstanding URLs keep working.
-/// Token only: it replaces a name, it cannot mint or widen one.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PublicSuffixRequest {
-    pub suffix: String,
+/// `PUT /v1/buckets/{id}/public`: change the settings of a published bucket.
+/// At least one field must be set. The prefix — the capability — is never
+/// touched here, so outstanding URLs keep working unless the suffix changes.
+/// Token only: it replaces a name or flips a flag on an already-published
+/// bucket, it cannot mint or widen one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicUpdateRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suffix:   Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listable: Option<bool>,
 }
 
 /// `POST /v1/buckets/{id}/public/rotate`: mint a new random prefix, keeping the
@@ -46,13 +54,14 @@ pub struct PublicSuffixRequest {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RotateRequest {}
 
-/// What a publish, suffix change or rotation answered: the public name now in
-/// effect, and how long until the proxy serves it (0 when the proxy confirmed
-/// the change at once).
+/// What a publish, settings change or rotation answered: the public name now
+/// in effect, the listing flag in effect, and how long until the proxy serves
+/// it (0 when the proxy confirmed the change at once).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicResult {
     pub bucket_id:           String,
     pub public_name:         String,
+    pub listable:            bool,
     pub visible_within_secs: u32,
 }
 

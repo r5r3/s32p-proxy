@@ -7,6 +7,7 @@ import { type Answer, deleteJson, postJson, putJson } from "./api";
 export type PublicResult = {
   bucket_id: string;
   public_name: string;
+  listable: boolean;
   visible_within_secs: number;
 };
 
@@ -15,26 +16,32 @@ export type UnpublishedResult = {
   visible_within_secs: number;
 };
 
+/** `PUT /api/buckets/{id}/public`: at least one of `suffix` / `listable`. */
+export type PublicUpdate = { suffix?: string; listable?: boolean };
+
 const of = (bucketId: string) => `/api/buckets/${encodeURIComponent(bucketId)}`;
 
 /** Publish `bucketId` under `<random prefix>-<suffix>`; asks for the password. */
 export function publishBucket(
   bucketId: string,
   suffix: string | undefined,
+  listable: boolean,
   password: string,
 ): Promise<Answer<PublicResult>> {
   return postJson<PublicResult>(`${of(bucketId)}/public`, {
     ...(suffix === undefined || suffix === "" ? {} : { suffix }),
+    listable,
     password,
   });
 }
 
-/** Change the owner-chosen suffix of a published bucket. No password. */
-export function setPublicSuffix(
+/** Change the owner-chosen suffix and/or the listing flag of a published
+ *  bucket. No password. */
+export function updatePublic(
   bucketId: string,
-  suffix: string,
+  update: PublicUpdate,
 ): Promise<Answer<PublicResult>> {
-  return putJson<PublicResult>(`${of(bucketId)}/public`, { suffix });
+  return putJson<PublicResult>(`${of(bucketId)}/public`, update);
 }
 
 /** New random prefix; every URL under the old one stops working. No password. */

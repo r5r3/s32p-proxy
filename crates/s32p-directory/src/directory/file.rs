@@ -275,8 +275,14 @@ buckets:
         let doc = parse_directory_yaml_str(GOOD).expect("a well-formed public name parses");
         let public = doc.buckets[0].public.as_ref().unwrap();
         assert_eq!((public.name.as_str(), public.published_by.as_str()), ("k3x9v2-data", "alice"));
+        assert!(!public.listable, "listing is off unless the document says so");
         let again = parse_directory_yaml_str(&render_directory_yaml_string(&doc).unwrap()).unwrap();
         assert_eq!(again.buckets[0].public, doc.buckets[0].public, "and round-trips");
+
+        // … and a document that says so gets it.
+        let listable = GOOD.replace("published_by: alice}", "published_by: alice, listable: true}");
+        let doc = parse_directory_yaml_str(&listable).unwrap();
+        assert!(doc.buckets[0].public.as_ref().unwrap().listable);
     }
 
     #[test]

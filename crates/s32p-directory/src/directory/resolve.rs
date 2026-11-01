@@ -374,6 +374,7 @@ pub fn resolve_visible(caller: &Caller<'_>, candidates: Vec<Candidate>) -> Resol
                     owner_uid: c.bucket.owner_uid,
                     name_source,
                     public: c.bucket.public.as_ref().map(|p| p.name.clone()),
+                    public_listable: c.bucket.public.as_ref().map(|p| p.listable),
                 });
             }
         }
@@ -413,13 +414,14 @@ mod tests {
     #[test]
     fn a_scope_narrows_what_is_seen_and_renames_nothing() {
         let view = |id: &str, name: &str| BucketView {
-            bucket_id:   id.into(),
-            bucket_name: name.into(),
-            data_path:   format!("/{id}"),
-            access:      crate::directory::types::AccessLevel::ReadOnly,
-            owner_uid:   None,
-            name_source: NameSource::Owner,
-            public:      None,
+            bucket_id:       id.into(),
+            bucket_name:     name.into(),
+            data_path:       format!("/{id}"),
+            access:          crate::directory::types::AccessLevel::ReadOnly,
+            owner_uid:       None,
+            name_source:     NameSource::Owner,
+            public:          None,
+            public_listable: None,
         };
         let hidden = |id: &str| Shadowed {
             bucket_id:   id.into(),

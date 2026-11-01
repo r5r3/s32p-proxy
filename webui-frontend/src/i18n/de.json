@@ -325,6 +325,11 @@
     "rotated": "Neue Adresse ausgestellt; die alte funktioniert nicht mehr.",
     "unpublish": "Wieder privat machen",
     "unpublished": "Er ist wieder privat; anonyme Zugriffe hören auf.",
+    "listing": "Anonymes Auflisten",
+    "listingOn": "jede Person mit der Adresse kann die Objektnamen auflisten",
+    "listingOff": "nur die direkte Adresse eines bekannten Objekts funktioniert",
+    "listable": "Jedem erlauben, die Objektnamen aufzulisten",
+    "listableHint": "Aus (Standard): nur die direkte Adresse eines bekannten Objekts funktioniert. An: jede Person mit der Adresse sieht die gesamte Liste der Objektnamen.",
     "withinSeconds": "Die Änderung erreicht den Proxy innerhalb von {seconds} Sekunden.",
     "nowVisible": "Die Änderung ist jetzt wirksam.",
     "disabled": "Diese Seite erlaubt keine öffentlichen Buckets."

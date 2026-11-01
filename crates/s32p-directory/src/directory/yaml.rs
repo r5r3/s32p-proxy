@@ -287,6 +287,7 @@ impl Directory for YamlDirectory {
                 public_name: public.name.clone(),
                 owner_uid:   b.owner_uid,
                 data_path:   b.data_path.clone(),
+                listable:    public.listable,
             })
         }))
     }

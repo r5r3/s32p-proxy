@@ -748,6 +748,7 @@ mod tests {
             bucket_id: &str,
             owner_uid: u32,
             public_name: &str,
+            listable: bool,
             published_by: &str,
         ) -> anyhow::Result<s32p_admin::PublicWrite> {
             let mut docs = self.0.lock().unwrap();
@@ -756,12 +757,18 @@ mod tests {
                 return Ok(s32p_admin::PublicWrite::NotTheirs);
             };
             let new = s32p_directory::PublicDoc {
-                name:         public_name.to_string(),
+                name: public_name.to_string(),
                 published_at: s32p_directory::now_unix(),
                 published_by: published_by.to_string(),
+                listable,
             };
             let outcome = match &bucket.public {
-                Some(cur) if cur.name == new.name => s32p_admin::PublicWrite::Unchanged,
+                Some(cur) if cur.name == new.name && cur.listable == new.listable => {
+                    s32p_admin::PublicWrite::Unchanged
+                }
+                Some(cur) if cur.name == new.name => {
+                    s32p_admin::PublicWrite::Updated { name: new.name.clone() }
+                }
                 Some(cur) => s32p_admin::PublicWrite::Renamed {
                     old:  cur.name.clone(),
                     name: new.name.clone(),
@@ -801,13 +808,14 @@ mod tests {
     impl PersonDirectory for People {
         async fn buckets_for_uid(&self, uid: u32) -> anyhow::Result<Option<Resolved>> {
             let view = |id: &str, name: &str| BucketView {
-                bucket_id:   id.into(),
-                bucket_name: name.into(),
-                data_path:   format!("/data/{id}"),
-                access:      AccessLevel::ReadWrite,
-                owner_uid:   Some(uid),
-                name_source: NameSource::Owner,
-                public:      None,
+                bucket_id:       id.into(),
+                bucket_name:     name.into(),
+                data_path:       format!("/data/{id}"),
+                access:          AccessLevel::ReadWrite,
+                owner_uid:       Some(uid),
+                name_source:     NameSource::Owner,
+                public:          None,
+                public_listable: None,
             };
             let shared = |id: &str, name: &str| BucketView {
                 name_source: NameSource::Grant { principal: Principal::Uid { uid } },

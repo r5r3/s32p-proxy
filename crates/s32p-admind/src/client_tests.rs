@@ -350,6 +350,7 @@ impl crate::buckets::BucketStore for OneBucket {
         _: &str,
         _: u32,
         _: &str,
+        _: bool,
         _: &str,
     ) -> anyhow::Result<s32p_admin::PublicWrite> {
         unreachable!("these tests do not publish")

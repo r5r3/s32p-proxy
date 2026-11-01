@@ -4,8 +4,10 @@
 //!   password**: publishing widens a bucket's reach beyond the cluster, so a
 //!   web UI holding its users' tokens must not be able to do it for them
 //!   (§8.6 measure 4, the same rule as a share and a registration).
-//! - `PUT /v1/buckets/{id}/public` — change the owner-chosen suffix. Token
-//!   only: it replaces a name, it cannot mint or widen one.
+//! - `PUT /v1/buckets/{id}/public` — change the owner-chosen suffix and/or the
+//!   listing flag. Token
+//!   only: it replaces a name or flips a flag on an already-published bucket,
+//!   it cannot mint or widen one.
 //! - `POST /v1/buckets/{id}/public/rotate` — mint a new random prefix, which
 //!   kills every URL under the old one (§17.2). Token only.
 //! - `DELETE /v1/buckets/{id}/public` — unpublish. Token only: it only
@@ -44,7 +46,7 @@ use axum::{
 use http::StatusCode;
 use s32p_admin::PublicNameTaken;
 use s32p_api::{
-    ErrorCode, PUBLIC_PREFIX_LEN, PublicResult, PublicSuffixRequest, PublishRequest, RotateRequest,
+    ErrorCode, PUBLIC_PREFIX_LEN, PublicResult, PublicUpdateRequest, PublishRequest, RotateRequest,
     UnpublishedResult, compose_public_name, paths, split_public_name,
 };
 use s32p_directory::BucketDoc;
@@ -100,7 +102,7 @@ pub fn routes(state: PublicState) -> Router {
     Router::new()
         .route(
             paths::BUCKET_PUBLIC,
-            post(publish).put(set_suffix).delete(unpublish).fallback(not_found),
+            post(publish).put(update).delete(unpublish).fallback(not_found),
         )
         .route(paths::BUCKET_PUBLIC_ROTATE, post(rotate).fallback(not_found))
         .with_state(state)
@@ -153,7 +155,7 @@ async fn publish(
     if let Err(refused) = enabled(&state, &event).await {
         return refused;
     }
-    let Ok(PublishRequest { suffix, password }) = serde_json::from_slice(&body) else {
+    let Ok(PublishRequest { suffix, listable, password }) = serde_json::from_slice(&body) else {
         return event.refuse(ErrorCode::MalformedRequest, "not a publish request");
     };
     let bucket = match owned(&state, &bucket_id, who.uid).await {
@@ -162,6 +164,8 @@ async fn publish(
         Err(e) => return failed(&event, "reading the bucket failed", &e),
     };
     let suffix = suffix.unwrap_or_else(|| bucket.name.clone());
+    // Listing is the owner's choice, off by default (§17.10 Q11).
+    let listable = listable.unwrap_or(false);
     // The prefix is minted here, from the CSPRNG: the public URL is a
     // capability URL because of it (§17.2).
     let prefix = s32p_support::keygen::random_public_prefix(PUBLIC_PREFIX_LEN);
@@ -176,8 +180,12 @@ async fn publish(
     }
     drop(password);
 
-    match state.buckets.set_public(&bucket.id, who.uid, &name, &who.username).await {
-        Ok(outcome) => finish(&state, &mut event, &bucket.id, outcome, None).await,
+    match state
+        .buckets
+        .set_public(&bucket.id, who.uid, &name, listable, &who.username)
+        .await
+    {
+        Ok(outcome) => finish(&state, &mut event, &bucket.id, outcome, None, listable).await,
         Err(e) if e.downcast_ref::<PublicNameTaken>().is_some() => {
             event.refuse(ErrorCode::PublicNameTaken, "the generated public name was taken")
         }
@@ -185,15 +193,18 @@ async fn publish(
     }
 }
 
-/// `PUT /v1/buckets/{id}/public` — change the suffix, keeping the prefix.
-async fn set_suffix(
+/// `PUT /v1/buckets/{id}/public` — change the suffix and/or the listing flag,
+/// keeping the prefix. At least one field must be set. No password: it
+/// replaces a name or flips a flag on an already-published bucket, it cannot
+/// mint or widen one.
+async fn update(
     State(state): State<PublicState>,
     Extension(who): Extension<Authenticated>,
     UrlPath(bucket_id): UrlPath<String>,
     peer: Option<Extension<PeerAddr>>,
     body: Bytes,
 ) -> Response {
-    let mut event = Event::for_caller("bucket.public_suffix", peer.map(|p| p.0.0), &who);
+    let mut event = Event::for_caller("bucket.public_update", peer.map(|p| p.0.0), &who);
     event.target = Some(bucket_id.clone());
     if let Err(refused) = authorize::provider(state.login.as_ref(), &who, &event) {
         return refused;
@@ -201,9 +212,12 @@ async fn set_suffix(
     if let Err(refused) = enabled(&state, &event).await {
         return refused;
     }
-    let Ok(PublicSuffixRequest { suffix }) = serde_json::from_slice(&body) else {
-        return event.refuse(ErrorCode::MalformedRequest, "not a suffix request");
+    let Ok(PublicUpdateRequest { suffix, listable }) = serde_json::from_slice(&body) else {
+        return event.refuse(ErrorCode::MalformedRequest, "not a public update request");
     };
+    if suffix.is_none() && listable.is_none() {
+        return event.refuse(ErrorCode::MalformedRequest, "nothing to change");
+    }
     let bucket = match owned(&state, &bucket_id, who.uid).await {
         Ok(Some(bucket)) => bucket,
         Ok(None) => return event.refuse(ErrorCode::NotFound, "no such bucket of the caller's"),
@@ -212,23 +226,41 @@ async fn set_suffix(
     let Some(current) = &bucket.public else {
         return event.refuse(ErrorCode::NotFound, "the bucket is not published");
     };
-    let Some((prefix, _)) = split_public_name(&current.name) else {
-        return failed(
-            &event,
-            "the stored public name is not one this build composed",
-            &anyhow::anyhow!("unsplittable public name"),
-        );
+    // A suffix change keeps the prefix — the capability — so outstanding URLs
+    // keep working; an absent suffix keeps the current name.
+    let name = match &suffix {
+        Some(suffix) => {
+            let Some((prefix, _)) = split_public_name(&current.name) else {
+                return failed(
+                    &event,
+                    "the stored public name is not one this build composed",
+                    &anyhow::anyhow!("unsplittable public name"),
+                );
+            };
+            match compose_public_name(prefix, suffix) {
+                Some(name) => name,
+                None => {
+                    return event
+                        .refuse(ErrorCode::InvalidBucketName, "the name cannot be a bucket's");
+                }
+            }
+        }
+        None => current.name.clone(),
     };
-    let Some(name) = compose_public_name(prefix, &suffix) else {
-        return event.refuse(ErrorCode::InvalidBucketName, "the name cannot be a bucket's");
-    };
+    let listable = listable.unwrap_or(current.listable);
 
-    match state.buckets.set_public(&bucket.id, who.uid, &name, &who.username).await {
-        Ok(outcome) => finish(&state, &mut event, &bucket.id, outcome, Some(&current.name)).await,
+    match state
+        .buckets
+        .set_public(&bucket.id, who.uid, &name, listable, &who.username)
+        .await
+    {
+        Ok(outcome) => {
+            finish(&state, &mut event, &bucket.id, outcome, Some(&current.name), listable).await
+        }
         Err(e) if e.downcast_ref::<PublicNameTaken>().is_some() => {
             event.refuse(ErrorCode::PublicNameTaken, "the public name was taken")
         }
-        Err(e) => failed(&event, "storing the suffix failed", &e),
+        Err(e) => failed(&event, "storing the update failed", &e),
     }
 }
 
@@ -259,18 +291,26 @@ async fn rotate(
     let Some(current) = &bucket.public else {
         return event.refuse(ErrorCode::NotFound, "the bucket is not published");
     };
-    // The suffix survives the rotation; a stored name this build cannot split
-    // falls back to the bucket's canonical name rather than failing.
+    // The suffix and the listing flag survive the rotation; a stored name this
+    // build cannot split falls back to the bucket's canonical name rather than
+    // failing.
     let suffix = split_public_name(&current.name)
         .map(|(_, s)| s.to_string())
         .unwrap_or_else(|| bucket.name.clone());
+    let listable = current.listable;
     let prefix = s32p_support::keygen::random_public_prefix(PUBLIC_PREFIX_LEN);
     let Some(name) = compose_public_name(&prefix, &suffix) else {
         return event.refuse(ErrorCode::InvalidBucketName, "the name cannot be a bucket's");
     };
 
-    match state.buckets.set_public(&bucket.id, who.uid, &name, &who.username).await {
-        Ok(outcome) => finish(&state, &mut event, &bucket.id, outcome, Some(&current.name)).await,
+    match state
+        .buckets
+        .set_public(&bucket.id, who.uid, &name, listable, &who.username)
+        .await
+    {
+        Ok(outcome) => {
+            finish(&state, &mut event, &bucket.id, outcome, Some(&current.name), listable).await
+        }
         Err(e) if e.downcast_ref::<PublicNameTaken>().is_some() => {
             event.refuse(ErrorCode::PublicNameTaken, "the generated public name was taken")
         }
@@ -314,18 +354,21 @@ async fn unpublish(
 /// The write's outcome as a response, telling the proxy the name(s) that
 /// changed: the new one always, the old one too on a rename or rotation.
 /// `old_name` is the name the bucket was published under before the write, if
-/// any — on `Unchanged` it is the name now in effect.
+/// any — on `Unchanged` it is the name now in effect. `listable` is the flag
+/// the write put in effect.
 async fn finish(
     state: &PublicState,
     event: &mut Event,
     bucket_id: &str,
     outcome: s32p_admin::PublicWrite,
     old_name: Option<&str>,
+    listable: bool,
 ) -> Response {
     use s32p_admin::PublicWrite::*;
     let (name, status) = match &outcome {
         Published { name } => (name.clone(), StatusCode::CREATED),
         Renamed { name, .. } => (name.clone(), StatusCode::OK),
+        Updated { name } => (name.clone(), StatusCode::OK),
         // The name asked for is already in effect.
         Unchanged => match old_name {
             Some(name) => (name.to_string(), StatusCode::OK),
@@ -346,14 +389,16 @@ async fn finish(
         bucket_id = %bucket_id,
         public_name = %name,
         old_name = ?old_name,
+        listable,
         outcome = ?outcome,
         "a bucket's publication changed"
     );
     (
         status,
         Json(PublicResult {
-            bucket_id:           bucket_id.to_string(),
-            public_name:         name,
+            bucket_id: bucket_id.to_string(),
+            public_name: name,
+            listable,
             visible_within_secs: within,
         }),
     )
@@ -487,6 +532,7 @@ mod tests {
             bucket_id: &str,
             owner_uid: u32,
             public_name: &str,
+            listable: bool,
             published_by: &str,
         ) -> anyhow::Result<s32p_admin::PublicWrite> {
             let mut docs = self.0.lock().unwrap();
@@ -495,12 +541,18 @@ mod tests {
                 return Ok(s32p_admin::PublicWrite::NotTheirs);
             };
             let new = PublicDoc {
-                name:         public_name.to_string(),
+                name: public_name.to_string(),
                 published_at: now_unix(),
                 published_by: published_by.to_string(),
+                listable,
             };
             let outcome = match &bucket.public {
-                Some(cur) if cur.name == new.name => s32p_admin::PublicWrite::Unchanged,
+                Some(cur) if cur.name == new.name && cur.listable == new.listable => {
+                    s32p_admin::PublicWrite::Unchanged
+                }
+                Some(cur) if cur.name == new.name => {
+                    s32p_admin::PublicWrite::Updated { name: new.name.clone() }
+                }
                 Some(cur) => s32p_admin::PublicWrite::Renamed {
                     old:  cur.name.clone(),
                     name: new.name.clone(),
@@ -604,6 +656,11 @@ mod tests {
             .0
             .lock()
             .unwrap()
+            .insert("b-mine-2".to_string(), own_bucket("b-mine-2", "logs", ALICE));
+        buckets
+            .0
+            .lock()
+            .unwrap()
             .insert("b-theirs".to_string(), own_bucket("b-theirs", "theirs", BOB));
         let told = Arc::new(Told::default());
         let mut state =
@@ -669,6 +726,10 @@ mod tests {
             }
             None => format!(r#"{{"password":"{password}"}}"#),
         }
+    }
+
+    fn publish_body_listable(listable: bool, password: &str) -> String {
+        format!(r#"{{"listable":{listable},"password":"{password}"}}"#)
     }
 
     async fn publish(
@@ -781,6 +842,109 @@ mod tests {
             [rotated.public_name.as_str(), renamed.public_name.as_str()],
             "new first, then the old one that must stop resolving"
         );
+    }
+
+    #[tokio::test]
+    async fn listing_is_the_owners_choice_and_off_by_default() {
+        let service = service(Some(true));
+        // Default: not listable.
+        let (status, body) = publish(&service, "b-mine", None, PASSWORD, &token(&service)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let result: PublicResult = serde_json::from_slice(&body).unwrap();
+        assert!(!result.listable);
+        assert!(!service.buckets.doc("b-mine").public.unwrap().listable);
+
+        // Chosen at publish: listable, and the answer says so.
+        let (status, body) = answer(
+            &service,
+            signed(
+                "POST",
+                &paths::bucket_public("b-theirs"),
+                &publish_body_listable(true, PASSWORD),
+                &token(&service),
+            ),
+        )
+        .await;
+        // b-theirs is bob's: not alice's to publish.
+        assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, ErrorCode::NotFound));
+
+        // On a second bucket of alice's, publish with listable on.
+        let (status, body) = answer(
+            &service,
+            signed(
+                "POST",
+                &paths::bucket_public("b-mine-2"),
+                &publish_body_listable(true, PASSWORD),
+                &token(&service),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&body));
+        let result: PublicResult = serde_json::from_slice(&body).unwrap();
+        assert!(result.listable);
+        assert!(service.buckets.doc("b-mine-2").public.unwrap().listable);
+    }
+
+    #[tokio::test]
+    async fn a_listable_change_is_token_only_keeps_the_name_and_reaches_the_proxy() {
+        let service = service(Some(true));
+        let (_, body) = publish(&service, "b-mine", None, PASSWORD, &token(&service)).await;
+        let first: PublicResult = serde_json::from_slice(&body).unwrap();
+        assert!(!first.listable);
+        service.told.0.lock().unwrap().clear();
+
+        // Token only, no password; the name is unchanged.
+        let (status, body) = answer(
+            &service,
+            signed(
+                "PUT",
+                &paths::bucket_public("b-mine"),
+                r#"{"listable":true}"#,
+                &token(&service),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let updated: PublicResult = serde_json::from_slice(&body).unwrap();
+        assert_eq!(updated.public_name, first.public_name, "only the flag changed");
+        assert!(updated.listable);
+        assert_eq!(updated.visible_within_secs, 0);
+        assert!(service.buckets.doc("b-mine").public.unwrap().listable);
+        assert_eq!(
+            service.told.0.lock().unwrap().as_slice(),
+            [first.public_name.as_str()],
+            "the (unchanged) name was still told to the proxy, so its cache re-reads the flag"
+        );
+
+        // An empty update is malformed; repeating the flag is a harmless no-op.
+        let (status, body) = answer(
+            &service,
+            signed("PUT", &paths::bucket_public("b-mine"), "{}", &token(&service)),
+        )
+        .await;
+        assert_eq!((status, code(&body)), (StatusCode::BAD_REQUEST, ErrorCode::MalformedRequest));
+        let (status, body) = answer(
+            &service,
+            signed(
+                "PUT",
+                &paths::bucket_public("b-mine"),
+                r#"{"listable":true}"#,
+                &token(&service),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+        // A rotation keeps the flag.
+        let (status, body) = answer(
+            &service,
+            signed("POST", &paths::bucket_public_rotate("b-mine"), "{}", &token(&service)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let rotated: PublicResult = serde_json::from_slice(&body).unwrap();
+        assert!(rotated.listable, "the listing flag survives a rotation");
+        assert_ne!(rotated.public_name, first.public_name);
     }
 
     #[tokio::test]

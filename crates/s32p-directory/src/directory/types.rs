@@ -193,6 +193,11 @@ pub struct PublicDoc {
     pub published_at: i64,
     /// The username that published it, recorded as `created_by` records one.
     pub published_by: String,
+    /// The owner's choice (Decided 2026-11-01, §17.10 Q11): may anonymous
+    /// callers list this bucket's keys? Default `false` — "get with known
+    /// name only". The capability URL still gates who may list.
+    #[serde(default)]
+    pub listable:     bool,
 }
 
 /// What the proxy resolves one public name to: the single bucket served under
@@ -204,6 +209,10 @@ pub struct PublicBucketView {
     pub public_name: String,
     pub owner_uid:   Option<u32>,
     pub data_path:   String,
+    /// Whether anonymous callers may list the bucket's keys (§17.10 Q11).
+    /// Decided by the owner on the document, enforced per request by the
+    /// proxy's anonymous gate.
+    pub listable:    bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -255,14 +264,14 @@ pub enum AccessLevel {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BucketView {
-    pub bucket_id:   String,
-    pub bucket_name: String,
-    pub data_path:   String,
-    pub access:      AccessLevel,
+    pub bucket_id:       String,
+    pub bucket_name:     String,
+    pub data_path:       String,
+    pub access:          AccessLevel,
     /// Who owns the bucket, if anyone. A *fact about the bucket*, not about the
     /// caller — whether the caller owns it is `owner_uid == Some(caller.uid)`,
     /// which the admin API derives.
-    pub owner_uid:   Option<u32>,
+    pub owner_uid:       Option<u32>,
     /// Why the name above is the name: ownership, the caller's own alias, or the
     /// ACL entry that supplied it.
     ///
@@ -271,12 +280,16 @@ pub struct BucketView {
     /// a name to the person seeing it ("`data` from group `physics`"), and §6.2
     /// requirement 2 is that one fill serves both consumers — a second lookup
     /// would put a round trip on a path the budget says has none.
-    pub name_source: NameSource,
+    pub name_source:     NameSource,
     /// The public name this bucket is published under, if any (companion §17).
     /// Carried on the view for the same reason as `name_source` — the bucket
     /// list shows it — but the data path never reads it: staging and the worker
     /// fingerprint do not use it, so it costs nothing on the hot path.
-    pub public:      Option<String>,
+    pub public:          Option<String>,
+    /// Whether the publication allows anonymous listing (`PublicDoc.listable`,
+    /// companion §17.10 Q11). `None` when the bucket is not published. The data
+    /// path never reads this; the admin API's bucket list shows it.
+    pub public_listable: Option<bool>,
 }
 
 /// One document per Unix user, holding the local names that user has chosen
@@ -551,13 +564,20 @@ mod tests {
                 name:         "k3x9v2-data".into(),
                 published_at: 1_700_000_100,
                 published_by: "alice".into(),
+                listable:     true,
             }),
             ..serde_json::from_str(BEFORE_PUBLIC).unwrap()
         };
         let json = serde_json::to_value(&doc).unwrap();
         assert_eq!(json["public"]["name"], "k3x9v2-data");
         assert_eq!(json["public"]["published_by"], "alice");
+        assert_eq!(json["public"]["listable"], true);
         let back: BucketDoc = serde_json::from_value(json).unwrap();
         assert_eq!(back.public, doc.public);
+
+        // A document written before `listable` existed reads as not listable.
+        let old = r#"{"name":"k3x9v2-data","published_at":1,"published_by":"alice"}"#;
+        let doc: PublicDoc = serde_json::from_str(old).unwrap();
+        assert!(!doc.listable);
     }
 }

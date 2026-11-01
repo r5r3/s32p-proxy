@@ -97,14 +97,16 @@ pub trait BucketStore: Send + Sync {
     /// `(bucket_id, name)`: what a share to it is checked against.
     async fn group_share_names(&self, group: &str) -> Result<Vec<(String, String)>>;
 
-    /// Publish `bucket_id` under `public_name`, or re-publish it under a new
-    /// one, if `owner_uid` owns it **when the write lands** (companion §17.6).
-    /// The public-name claim is made by the same conditional write.
+    /// Publish `bucket_id` under `public_name` with the given `listable`
+    /// flag, or re-publish it under a new one, if `owner_uid` owns it **when
+    /// the write lands** (companion §17.6, §17.10 Q11). The public-name claim
+    /// is made by the same conditional write.
     async fn set_public(
         &self,
         bucket_id: &str,
         owner_uid: u32,
         public_name: &str,
+        listable: bool,
         published_by: &str,
     ) -> Result<PublicWrite>;
 
@@ -199,6 +201,7 @@ impl BucketStore for OpenBaoAdmin {
         bucket_id: &str,
         owner_uid: u32,
         public_name: &str,
+        listable: bool,
         published_by: &str,
     ) -> Result<PublicWrite> {
         s32p_directory::validate_bucket_name(public_name).context("public name")?;
@@ -211,12 +214,18 @@ impl BucketStore for OpenBaoAdmin {
                 return Ok(false);
             }
             let new = s32p_directory::PublicDoc {
-                name:         public_name.to_string(),
+                name: public_name.to_string(),
                 published_at: s32p_directory::now_unix(),
                 published_by: published_by.to_string(),
+                listable,
             };
             outcome = match &bucket.public {
-                Some(cur) if cur.name == new.name => PublicWrite::Unchanged,
+                Some(cur) if cur.name == new.name && cur.listable == new.listable => {
+                    PublicWrite::Unchanged
+                }
+                Some(cur) if cur.name == new.name => {
+                    PublicWrite::Updated { name: new.name.clone() }
+                }
                 Some(cur) => {
                     PublicWrite::Renamed { old: cur.name.clone(), name: new.name.clone() }
                 }

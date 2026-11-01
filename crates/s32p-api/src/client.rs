@@ -27,7 +27,7 @@ use crate::{
         CreateKeyRequest, IssuedKey, KeyView, KeysResponse, PasswordRequest, ScopeRequest,
     },
     paths,
-    public::{PublicResult, PublicSuffixRequest, PublishRequest, RotateRequest, UnpublishedResult},
+    public::{PublicResult, PublicUpdateRequest, PublishRequest, RotateRequest, UnpublishedResult},
     shares::{
         AliasRequest, AliasResult, Recipient, RevokedShare, ShareCheckQuery, ShareCheckResponse,
         ShareRequest, ShareResult, SharesResponse,
@@ -354,17 +354,18 @@ impl Client {
         decode(status, &body)
     }
 
-    /// `PUT /v1/buckets/{id}/public`: change the suffix of a published bucket.
-    /// Signed with a portal token; no password — it replaces a name, it cannot
-    /// widen one.
-    pub async fn set_public_suffix(
+    /// `PUT /v1/buckets/{id}/public`: change the suffix and/or the listing flag
+    /// of a published bucket. Signed with a portal token; no password — it
+    /// replaces a name or flips a flag on an already-published bucket, it
+    /// cannot mint or widen one.
+    pub async fn update_public(
         &self,
         token: &Credentials,
         bucket_id: &str,
-        suffix: &PublicSuffixRequest,
+        update: &PublicUpdateRequest,
     ) -> Result<PublicResult, ClientError> {
         let request =
-            self.signed_json(token, Method::PUT, &paths::bucket_public(bucket_id), suffix)?;
+            self.signed_json(token, Method::PUT, &paths::bucket_public(bucket_id), update)?;
         let (status, body) = self.send(request).await?;
         decode(status, &body)
     }

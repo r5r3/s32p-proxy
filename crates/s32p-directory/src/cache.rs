@@ -707,6 +707,7 @@ mod tests {
                 principal: crate::Principal::Uid { uid: 1000 },
             },
             public: None,
+            public_listable: None,
         }
     }
 
@@ -935,6 +936,7 @@ mod tests {
             public_name: name.into(),
             owner_uid:   Some(1000),
             data_path:   "/data/b1".into(),
+            listable:    false,
         }
     }
 

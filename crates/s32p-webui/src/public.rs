@@ -21,13 +21,13 @@ use axum::{
     routing::post,
 };
 use http::HeaderMap;
-use s32p_api::{ErrorCode, PublicSuffixRequest, PublishRequest};
+use s32p_api::{ErrorCode, PublicUpdateRequest, PublishRequest};
 
 use crate::api::{self, Intent, WebState, bucket_in_path as bucket, refuse};
 
 pub fn routes() -> Router<WebState> {
     Router::new()
-        .route("/api/buckets/{bucket_id}/public", post(publish).put(set_suffix).delete(unpublish))
+        .route("/api/buckets/{bucket_id}/public", post(publish).put(update).delete(unpublish))
         .route("/api/buckets/{bucket_id}/public/rotate", post(rotate))
 }
 
@@ -67,13 +67,14 @@ async fn publish(
     }
 }
 
-/// `PUT /api/buckets/{id}/public {suffix}` — change the owner-chosen suffix of
-/// the public name. No password: it replaces a name, it cannot mint one.
-async fn set_suffix(
+/// `PUT /api/buckets/{id}/public {suffix?, listable?}` — change the suffix
+/// and/or the listing flag of the public name. No password: it replaces a
+/// name or flips a flag on an already-published bucket, it cannot mint one.
+async fn update(
     State(state): State<WebState>,
     Path(bucket_id): Path<String>,
     headers: HeaderMap,
-    body: Result<Json<PublicSuffixRequest>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<PublicUpdateRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let session = match api::session_for(&state, &headers, Intent::Change) {
         Ok(session) => session,
@@ -85,7 +86,10 @@ async fn set_suffix(
     let Ok(Json(request)) = body else {
         return refuse(ErrorCode::MalformedRequest);
     };
-    match state.client.set_public_suffix(&session.token, &bucket_id, &request).await {
+    if request.suffix.is_none() && request.listable.is_none() {
+        return refuse(ErrorCode::MalformedRequest);
+    }
+    match state.client.update_public(&session.token, &bucket_id, &request).await {
         Ok(changed) => Json(changed).into_response(),
         Err(e) => api::relayed(&state, &session, e),
     }

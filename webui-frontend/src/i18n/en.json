@@ -325,6 +325,11 @@
     "rotated": "New address issued; the old one no longer works.",
     "unpublish": "Make it private again",
     "unpublished": "It is private again; anonymous reads stop.",
+    "listing": "Anonymous listing",
+    "listingOn": "anyone with the address can list the object names",
+    "listingOff": "only the direct address of a known object works",
+    "listable": "Let anyone list the object names",
+    "listableHint": "Off (the default): only the direct address of a known object works. On: everyone holding the address sees the whole key list.",
     "withinSeconds": "The change reaches the proxy within {seconds} seconds.",
     "nowVisible": "The change is in effect now.",
     "disabled": "This site does not allow public buckets."

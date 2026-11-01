@@ -69,7 +69,7 @@ pub use credentials::{
 };
 pub use error::{ApiError, ErrorCode};
 pub use public::{
-    PUBLIC_PREFIX_LEN, PublicResult, PublicSuffixRequest, PublishRequest, RotateRequest,
+    PUBLIC_PREFIX_LEN, PublicResult, PublicUpdateRequest, PublishRequest, RotateRequest,
     UnpublishedResult, compose_public_name, split_public_name,
 };
 /// The domain types the responses carry, so that a client can name them without

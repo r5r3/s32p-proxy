@@ -717,6 +717,7 @@ mod tests {
             _: &str,
             _: u32,
             _: &str,
+            _: bool,
             _: &str,
         ) -> anyhow::Result<s32p_admin::PublicWrite> {
             unreachable!("registration does not publish")

@@ -57,6 +57,22 @@ impl fmt::Display for PublicRootRefused {
 
 impl std::error::Error for PublicRootRefused {}
 
+/// The global `public_workers.max_active` ceiling is reached. Not an
+/// authorization answer, so the anonymous path answers 503 `SlowDown` rather
+/// than the uniform 403.
+#[derive(Debug)]
+pub struct PublicCeilingReached {
+    pub max_active: usize,
+}
+
+impl fmt::Display for PublicCeilingReached {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "public worker ceiling ({}) reached", self.max_active)
+    }
+}
+
+impl std::error::Error for PublicCeilingReached {}
+
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct WorkerKey {
     pub access_key: String,
@@ -634,13 +650,14 @@ impl WorkerManager {
             disabled_at:  None,
         };
         let buckets = vec![BucketView {
-            bucket_id:   view.bucket_id.clone(),
-            bucket_name: view.public_name.clone(),
-            data_path:   view.data_path.clone(),
-            access:      AccessLevel::ReadOnly,
-            owner_uid:   view.owner_uid,
-            name_source: NameSource::Public,
-            public:      Some(view.public_name.clone()),
+            bucket_id:       view.bucket_id.clone(),
+            bucket_name:     view.public_name.clone(),
+            data_path:       view.data_path.clone(),
+            access:          AccessLevel::ReadOnly,
+            owner_uid:       view.owner_uid,
+            name_source:     NameSource::Public,
+            public:          Some(view.public_name.clone()),
+            public_listable: Some(view.listable),
         }];
         let current = directory_fingerprint(&user, &buckets);
         if current != h.spawn_fingerprint {
@@ -786,7 +803,7 @@ impl WorkerManager {
         // not occupy a slot. The permit lives on the handle, so it counts
         // running public workers, not spawns.
         let permit = self.public_slots.clone().try_acquire_owned().map_err(|_| {
-            anyhow!("public worker ceiling ({}) reached", self.public_cfg.max_active)
+            anyhow!(PublicCeilingReached { max_active: self.public_cfg.max_active })
         })?;
         // The owner's identity comes from passwd, not the directory: a gone or
         // deactivated owner means a dark bucket (§17.1), so a missing account
@@ -821,13 +838,14 @@ impl WorkerManager {
             disabled_at:  None,
         };
         let buckets = vec![BucketView {
-            bucket_id:   view.bucket_id.clone(),
-            bucket_name: view.public_name.clone(),
-            data_path:   view.data_path.clone(),
-            access:      AccessLevel::ReadOnly,
-            owner_uid:   view.owner_uid,
-            name_source: NameSource::Public,
-            public:      Some(view.public_name.clone()),
+            bucket_id:       view.bucket_id.clone(),
+            bucket_name:     view.public_name.clone(),
+            data_path:       view.data_path.clone(),
+            access:          AccessLevel::ReadOnly,
+            owner_uid:       view.owner_uid,
+            name_source:     NameSource::Public,
+            public:          Some(view.public_name.clone()),
+            public_listable: Some(view.listable),
         }];
         let public_name = view.public_name.clone();
         let this = Arc::clone(self);
@@ -1647,6 +1665,7 @@ mod tests {
                 principal: s32p_directory::Principal::Uid { uid: 1000 },
             },
             public: None,
+            public_listable: None,
         }
     }
 
@@ -1688,6 +1707,7 @@ mod tests {
             owner_uid: owner,
             name_source: NameSource::Public,
             public: Some(name.to_string()),
+            public_listable: Some(false),
         };
         let base = directory_fingerprint(
             &user,

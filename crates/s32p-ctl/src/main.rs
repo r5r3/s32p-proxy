@@ -2278,8 +2278,13 @@ async fn async_main() -> Result<()> {
                     for b in &published {
                         let public = b.public.as_ref().expect("filtered above");
                         println!(
-                            "{}\t{}\t{}\t{}\tpublished by {}",
-                            b.id, b.name, b.data_path, public.name, public.published_by
+                            "{}\t{}\t{}\t{}\tlistable={}\tpublished by {}",
+                            b.id,
+                            b.name,
+                            b.data_path,
+                            public.name,
+                            public.listable,
+                            public.published_by
                         );
                     }
                     if published.is_empty() {
