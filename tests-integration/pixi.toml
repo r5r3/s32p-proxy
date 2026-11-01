@@ -53,6 +53,11 @@ ldaptor = ">=21.2.0,<22"
 # is fetched from outside this environment and the tests skip where there is
 # no browser.
 pytest-playwright = ">=0.9.0,<1"
+# Reads a published bucket anonymously, as a public dataset consumer would
+# (tests/test_public_buckets.py): zarr over S3 with s3fs `anon=True`, and over
+# plain HTTP with fsspec's HTTP filesystem.
+zarr = ">=3.4,<4"
+s3fs = ">=2026.9,<2027"
 
 [feature.dev.dependencies]
 ruff = "*"

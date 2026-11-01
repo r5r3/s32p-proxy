@@ -46,7 +46,9 @@ def _alloc_port(host: str = "127.0.0.1") -> int:
         return s.getsockname()[1]
 
 
-def _port_open(host: str, port: int, timeout: float = 0.25, *, tls: bool = False) -> bool:
+def _port_open(
+    host: str, port: int, timeout: float = 0.25, *, tls: bool = False
+) -> bool:
     """Liveness probe for the listener.
 
     With `tls=True` the probe completes a handshake before closing. A bare
@@ -106,9 +108,7 @@ class ProxyHarness:
     # directory file: mode 0600 or stricter, owned by the proxy uid.
     tls_cert_path: Path | None = None
     tls_key_path: Path | None = None
-    log_level: str = (
-        "s32p_proxy=info,s32p_gateway=info,pingora=warn,pingora_proxy=warn"
-    )
+    log_level: str = "s32p_proxy=info,s32p_gateway=info,pingora=warn,pingora_proxy=warn"
     virtual_hosted_suffixes: tuple[str, ...] = ()
     idle_timeout_secs: int = 600
     sweep_interval_secs: int = 5
@@ -153,6 +153,15 @@ class ProxyHarness:
     # so existing tests are unaffected, and the public-bucket tests need it.
     # The dev stack's `--no-public` turns it off.
     public_sharing_enabled: bool = True
+    # `workers.allowed_data_path_roots` / `allowed_public_data_path_roots`
+    # (§17.5, §17.7). Empty/None: not written, so the proxy's own default
+    # (no restriction) applies.
+    allowed_data_path_roots: tuple[str, ...] = ()
+    allowed_public_data_path_roots: tuple[str, ...] | None = None
+    # `public_workers.max_active` / `idle_timeout_secs` (§17.5). None: not
+    # written, the proxy's defaults (8 / 300) apply.
+    public_max_active: int | None = None
+    public_idle_timeout_secs: int | None = None
 
     # Derived in __post_init__
     posix_root: Path = field(init=False)
@@ -224,7 +233,9 @@ class ProxyHarness:
         # What clients are told to point at, which `listen` is not: the proxy
         # reports this over the `admind` channel and the portal pastes it into
         # a client configuration (web UI §12 Q13).
-        endpoint = self.base_url if self.public_endpoint is _OWN_URL else self.public_endpoint
+        endpoint = (
+            self.base_url if self.public_endpoint is _OWN_URL else self.public_endpoint
+        )
         if endpoint is not None:
             server["public_endpoint"] = endpoint
 
@@ -239,7 +250,8 @@ class ProxyHarness:
         cfg: dict = {
             "version": 1,
             "server": server,
-            "auth": self.auth_config or {
+            "auth": self.auth_config
+            or {
                 "backend": "yaml",
                 "yaml": {"path": str(self.directory_path)},
             },
@@ -268,15 +280,21 @@ class ProxyHarness:
             },
             "routing": {
                 "class_map": {
-                    "read":         {"action": "proxy", "worker_profile": self.profile_name},
-                    "write":        {"action": "proxy", "worker_profile": self.profile_name},
-                    "multipart":    {"action": "proxy", "worker_profile": self.profile_name},
-                    "other":        {"action": "proxy", "worker_profile": self.profile_name},
-                    "versioning":   {"action": "aws_compat"},
-                    "object_lock":  {"action": "aws_compat"},
-                    "service":      {"action": "aws_compat"},
-                    "bucket_admin": {"action": "not_implemented", "message": "bucket admin via s32p-ctl only"},
-                    "session":      {"action": "create_session"},
+                    "read": {"action": "proxy", "worker_profile": self.profile_name},
+                    "write": {"action": "proxy", "worker_profile": self.profile_name},
+                    "multipart": {
+                        "action": "proxy",
+                        "worker_profile": self.profile_name,
+                    },
+                    "other": {"action": "proxy", "worker_profile": self.profile_name},
+                    "versioning": {"action": "aws_compat"},
+                    "object_lock": {"action": "aws_compat"},
+                    "service": {"action": "aws_compat"},
+                    "bucket_admin": {
+                        "action": "not_implemented",
+                        "message": "bucket admin via s32p-ctl only",
+                    },
+                    "session": {"action": "create_session"},
                 },
             },
             "session": {
@@ -289,6 +307,14 @@ class ProxyHarness:
             # generates, so a reader of the file sees the whole shape.
             "public_sharing": {"enabled": self.public_sharing_enabled},
         }
+        if self.allowed_data_path_roots:
+            cfg["workers"]["allowed_data_path_roots"] = list(
+                self.allowed_data_path_roots
+            )
+        if self.allowed_public_data_path_roots is not None:
+            cfg["workers"]["allowed_public_data_path_roots"] = list(
+                self.allowed_public_data_path_roots
+            )
         if self.browse_enabled:
             cfg["workers"]["browse"] = {
                 "exec": str(gateway_binary()),
@@ -298,10 +324,22 @@ class ProxyHarness:
             }
         if self.browse_enabled or self.channel_enabled:
             cfg["admind_channel"] = {"socket": str(self.channel_socket)}
+        if (
+            self.public_max_active is not None
+            or self.public_idle_timeout_secs is not None
+        ):
+            public_workers: dict = {}
+            if self.public_max_active is not None:
+                public_workers["max_active"] = self.public_max_active
+            if self.public_idle_timeout_secs is not None:
+                public_workers["idle_timeout_secs"] = self.public_idle_timeout_secs
+            cfg["public_workers"] = public_workers
         return cfg
 
     def write_config(self) -> None:
-        self.config_path.write_text(yaml.safe_dump(self._build_config(), sort_keys=False))
+        self.config_path.write_text(
+            yaml.safe_dump(self._build_config(), sort_keys=False)
+        )
 
     # ----- lifecycle -----
 
