@@ -311,14 +311,17 @@
   // The listing flag as it stands now, for the toggle.
   let listable = $state(false);
 
-  // The proxy's endpoint, for printing the public address; asked once per
-  // session, and only when there is a published name to print.
+  // The proxy's facts, asked once per session: the endpoint for printing the
+  // public address, and whether this site serves public buckets at all
+  // (§17.7) — the publish controls are not offered when it has said no.
   $effect(() => {
-    if (bucket?.public !== undefined) {
-      listable = bucket.public_listable ?? false;
-      void loadS3();
-    }
+    void loadS3();
+    if (bucket?.public !== undefined) listable = bucket.public_listable ?? false;
   });
+
+  /** False only when the proxy has said the switch is off; absent means it
+   *  has not said (no channel), and the controls are offered. */
+  const publicAllowed = $derived(s3Facts().public_sharing_enabled !== false);
 
   async function makePublic(password: string): Promise<void> {
     busy = true;
@@ -513,7 +516,21 @@
       </Button>
 
       <h2>{t("public.heading")}</h2>
-      {#if bucket.public === undefined}
+      {#if !publicAllowed}
+        <!-- The proxy has said public sharing is off (§17.7): no controls,
+             because admind answers those routes as routes that do not exist.
+             A bucket published before the switch was flipped still shows its
+             state, read-only. -->
+        <p class="muted">{t("public.disabled")}</p>
+        {#if bucket.public !== undefined}
+          <dl>
+            <dt>{t("public.url")}</dt>
+            <dd><code>{publicUrl(s3Facts().endpoint, bucket.public)}</code></dd>
+            <dt>{t("public.listing")}</dt>
+            <dd>{listable ? t("public.listingOn") : t("public.listingOff")}</dd>
+          </dl>
+        {/if}
+      {:else if bucket.public === undefined}
         <p class="muted">{t("public.notPublished")}</p>
         <Button variant="primary" onclick={() => (publishing = true)}>
           {t("public.publish")}

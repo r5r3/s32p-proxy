@@ -1,9 +1,10 @@
 //! `GET /v1/s3` — what this deployment looks like from an S3 client's side
 //! (web UI design §7.4, §7.7, §12 Q13).
 //!
-//! Three facts the **proxy** holds and nothing else does: where clients reach
-//! it, what they sign for, and how long a change it was not told about takes to
-//! arrive. They were written a second and third time by hand — in the portal's
+//! Four facts the **proxy** holds and nothing else does: where clients reach
+//! it, what they sign for, how long a change it was not told about takes to
+//! arrive, and whether published buckets are served anonymously at all
+//! (§17.7). They were written a second and third time by hand — in the portal's
 //! `webui.yaml` and in this service's own `sharing.group_propagation_secs` —
 //! until this route existed, and a hand-copied number is one that drifts
 //! silently: a wrong region gives a SigV4 failure that names nothing.
@@ -52,9 +53,10 @@ async fn s3(State(state): State<S3State>) -> impl IntoResponse {
     };
     Json(match known {
         Some(facts) => S3Facts {
-            endpoint:         facts.endpoint,
-            region:           Some(facts.region),
-            propagation_secs: Some(facts.propagation_secs),
+            endpoint:               facts.endpoint,
+            region:                 Some(facts.region),
+            propagation_secs:       Some(facts.propagation_secs),
+            public_sharing_enabled: Some(facts.public_sharing_enabled),
         },
         None => S3Facts::default(),
     })
@@ -99,12 +101,24 @@ mod tests {
             endpoint:               Some("https://s3.example.invalid".into()),
             region:                 "eu-central-1".into(),
             propagation_secs:       120,
-            public_sharing_enabled: false,
+            public_sharing_enabled: true,
         })))
         .await;
         assert_eq!(answer.endpoint.as_deref(), Some("https://s3.example.invalid"));
         assert_eq!(answer.region.as_deref(), Some("eu-central-1"));
         assert_eq!(answer.propagation_secs, Some(120));
+        assert_eq!(answer.public_sharing_enabled, Some(true));
+
+        // … and the switch being off is passed on too — the portal hides the
+        // publish controls on it, so an absent field must not stand in for it.
+        let answer = answered(knowing(Some(ProxyFacts {
+            endpoint:               None,
+            region:                 "us-east-1".into(),
+            propagation_secs:       90,
+            public_sharing_enabled: false,
+        })))
+        .await;
+        assert_eq!(answer.public_sharing_enabled, Some(false));
     }
 
     #[tokio::test]

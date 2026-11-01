@@ -1,9 +1,10 @@
 //! What this deployment looks like from an S3 client's side (web UI design
 //! §7.4, §7.7, §12 Q13).
 //!
-//! Three facts that the **proxy** holds and nothing else in the system does:
-//! where clients reach it, what they sign for, and how long a change it was not
-//! told about takes to arrive. `s32p-admind` asks the proxy over its internal
+//! Four facts that the **proxy** holds and nothing else in the system does:
+//! where clients reach it, what they sign for, how long a change it was not
+//! told about takes to arrive, and whether it serves published buckets
+//! anonymously at all (§17.7). `s32p-admind` asks the proxy over its internal
 //! channel and caches the answer; this is the shape it passes on.
 //!
 //! Every field is optional, and the reason is worth stating once here rather
@@ -25,14 +26,21 @@ pub struct S3Facts {
     /// commonly `0.0.0.0:9000`, and behind TLS termination or a load balancer
     /// it resembles nothing a client should use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub endpoint:         Option<String>,
+    pub endpoint:               Option<String>,
     /// What a client signs for — the proxy's `server.region`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub region:           Option<String>,
+    pub region:                 Option<String>,
     /// An upper bound, in seconds, on how long a registration or a share takes
     /// to become visible to S3 clients.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub propagation_secs: Option<u32>,
+    pub propagation_secs:       Option<u32>,
+    /// Whether the proxy serves published buckets anonymously
+    /// (`public_sharing.enabled`, companion §17.7). When this is `false` the
+    /// portal does not offer the publish controls at all: `admind` answers
+    /// those routes as routes that do not exist, and the proxy enforces its
+    /// own copy regardless.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_sharing_enabled: Option<bool>,
 }
 
 #[cfg(test)]
@@ -50,11 +58,17 @@ mod tests {
     #[test]
     fn what_the_proxy_knows_survives_the_wire() {
         let facts = S3Facts {
-            endpoint:         Some("https://s3.example.invalid".into()),
-            region:           Some("eu-central-1".into()),
-            propagation_secs: Some(120),
+            endpoint:               Some("https://s3.example.invalid".into()),
+            region:                 Some("eu-central-1".into()),
+            propagation_secs:       Some(120),
+            public_sharing_enabled: Some(true),
         };
         let wire = serde_json::to_string(&facts).unwrap();
+        assert_eq!(serde_json::from_str::<S3Facts>(&wire).unwrap(), facts);
+        // … and the switch being off survives too, not just its absence.
+        let facts = S3Facts { public_sharing_enabled: Some(false), ..Default::default() };
+        let wire = serde_json::to_string(&facts).unwrap();
+        assert!(wire.contains("\"public_sharing_enabled\":false"), "{wire}");
         assert_eq!(serde_json::from_str::<S3Facts>(&wire).unwrap(), facts);
     }
 

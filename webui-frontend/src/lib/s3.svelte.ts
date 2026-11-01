@@ -1,7 +1,8 @@
 // What this deployment looks like to an S3 client (design §7.4, §7.7, §12 Q13).
 //
-// Three facts the **proxy** holds: where clients reach it, what they sign for,
-// and how long a change takes to arrive. They were configured a second time in
+// Four facts the **proxy** holds: where clients reach it, what they sign for,
+// how long a change takes to arrive, and whether published buckets are served
+// anonymously at all (§17.7). They were configured a second time in
 // `webui.yaml` until 2026-09-24, where they could drift from the proxy's own —
 // a wrong region is the worst of the three, because it fails as a SigV4 error
 // that names nothing. `admind` asks the proxy and holds the answer; this asks
@@ -25,6 +26,10 @@ export type S3Facts = {
   endpoint?: string;
   region?: string;
   propagation_secs?: number;
+  /** Whether the proxy serves published buckets anonymously
+   *  (`public_sharing.enabled`, design §17.7). Absent: the proxy has not
+   *  said (no channel), and the page offers the feature as it does today. */
+  public_sharing_enabled?: boolean;
 };
 
 const held = $state<{ facts: S3Facts; asked: boolean }>({ facts: {}, asked: false });
