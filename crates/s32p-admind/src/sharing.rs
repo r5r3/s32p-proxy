@@ -145,6 +145,7 @@ mod tests {
             access:      AccessLevel::ReadOnly,
             owner_uid:   None,
             name_source: NameSource::Owner,
+            public:      None,
         }
     }
 

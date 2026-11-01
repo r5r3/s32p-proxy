@@ -742,6 +742,53 @@ mod tests {
                 })
                 .collect())
         }
+
+        async fn set_public(
+            &self,
+            bucket_id: &str,
+            owner_uid: u32,
+            public_name: &str,
+            published_by: &str,
+        ) -> anyhow::Result<s32p_admin::PublicWrite> {
+            let mut docs = self.0.lock().unwrap();
+            let Some(bucket) = docs.get_mut(bucket_id).filter(|b| b.owner_uid == Some(owner_uid))
+            else {
+                return Ok(s32p_admin::PublicWrite::NotTheirs);
+            };
+            let new = s32p_directory::PublicDoc {
+                name:         public_name.to_string(),
+                published_at: s32p_directory::now_unix(),
+                published_by: published_by.to_string(),
+            };
+            let outcome = match &bucket.public {
+                Some(cur) if cur.name == new.name => s32p_admin::PublicWrite::Unchanged,
+                Some(cur) => s32p_admin::PublicWrite::Renamed {
+                    old:  cur.name.clone(),
+                    name: new.name.clone(),
+                },
+                None => s32p_admin::PublicWrite::Published { name: new.name.clone() },
+            };
+            bucket.public = Some(new);
+            Ok(outcome)
+        }
+
+        async fn unpublish(
+            &self,
+            bucket_id: &str,
+            owner_uid: u32,
+        ) -> anyhow::Result<crate::buckets::Unpublish> {
+            let mut docs = self.0.lock().unwrap();
+            let Some(bucket) = docs.get_mut(bucket_id).filter(|b| b.owner_uid == Some(owner_uid))
+            else {
+                return Ok(crate::buckets::Unpublish::NotTheirs);
+            };
+            let removed = bucket.public.take().is_some();
+            Ok(if removed {
+                crate::buckets::Unpublish::Removed
+            } else {
+                crate::buckets::Unpublish::NotPublic
+            })
+        }
     }
 
     /// Bob already has a bucket of his own called `data`, and `data-2`. Alice
@@ -760,6 +807,7 @@ mod tests {
                 access:      AccessLevel::ReadWrite,
                 owner_uid:   Some(uid),
                 name_source: NameSource::Owner,
+                public:      None,
             };
             let shared = |id: &str, name: &str| BucketView {
                 name_source: NameSource::Grant { principal: Principal::Uid { uid } },

@@ -640,6 +640,7 @@ impl WorkerManager {
             access:      AccessLevel::ReadOnly,
             owner_uid:   view.owner_uid,
             name_source: NameSource::Public,
+            public:      Some(view.public_name.clone()),
         }];
         let current = directory_fingerprint(&user, &buckets);
         if current != h.spawn_fingerprint {
@@ -826,6 +827,7 @@ impl WorkerManager {
             access:      AccessLevel::ReadOnly,
             owner_uid:   view.owner_uid,
             name_source: NameSource::Public,
+            public:      Some(view.public_name.clone()),
         }];
         let public_name = view.public_name.clone();
         let this = Arc::clone(self);
@@ -1644,6 +1646,7 @@ mod tests {
             name_source: s32p_directory::NameSource::Grant {
                 principal: s32p_directory::Principal::Uid { uid: 1000 },
             },
+            public: None,
         }
     }
 
@@ -1684,6 +1687,7 @@ mod tests {
             access,
             owner_uid: owner,
             name_source: NameSource::Public,
+            public: Some(name.to_string()),
         };
         let base = directory_fingerprint(
             &user,

@@ -373,6 +373,7 @@ pub fn resolve_visible(caller: &Caller<'_>, candidates: Vec<Candidate>) -> Resol
                     access: c.grant.access,
                     owner_uid: c.bucket.owner_uid,
                     name_source,
+                    public: c.bucket.public.as_ref().map(|p| p.name.clone()),
                 });
             }
         }
@@ -418,6 +419,7 @@ mod tests {
             access:      crate::directory::types::AccessLevel::ReadOnly,
             owner_uid:   None,
             name_source: NameSource::Owner,
+            public:      None,
         };
         let hidden = |id: &str| Shadowed {
             bucket_id:   id.into(),

@@ -52,6 +52,17 @@ pub const BUCKET_SHARE: &str = "/v1/buckets/{bucket_id}/shares/{recipient}";
 /// pattern, which [`alias`] fills in.
 pub const ALIAS: &str = "/v1/aliases/{bucket_id}";
 
+/// `POST`, signed with a portal token **and the password** — publish one of the
+/// caller's own buckets for anonymous read (companion §17.6); `PUT`, token
+/// only — change the owner-chosen suffix; `DELETE`, token only — unpublish. A
+/// route pattern, which [`bucket_public`] fills in.
+pub const BUCKET_PUBLIC: &str = "/v1/buckets/{bucket_id}/public";
+
+/// `POST`, signed with a portal token — rotate the random prefix of a published
+/// bucket, which kills every URL minted under the old one (§17.2). A route
+/// pattern, which [`bucket_public_rotate`] fills in.
+pub const BUCKET_PUBLIC_ROTATE: &str = "/v1/buckets/{bucket_id}/public/rotate";
+
 /// `GET` — the conflicts alone, for the CLI and for monitoring.
 ///
 /// A projection of the same resolution [`BUCKETS`] returns, not a second view of
@@ -167,6 +178,16 @@ pub fn bucket_share(bucket_id: &str, to: &crate::Recipient) -> String {
     BUCKET_SHARE
         .replace("{bucket_id}", bucket_id)
         .replace("{recipient}", &to.to_string())
+}
+
+/// [`BUCKET_PUBLIC`] for one bucket.
+pub fn bucket_public(bucket_id: &str) -> String {
+    BUCKET_PUBLIC.replace("{bucket_id}", bucket_id)
+}
+
+/// [`BUCKET_PUBLIC_ROTATE`] for one bucket.
+pub fn bucket_public_rotate(bucket_id: &str) -> String {
+    BUCKET_PUBLIC_ROTATE.replace("{bucket_id}", bucket_id)
 }
 
 /// Percent-encode everything but RFC 3986's unreserved characters, as SigV4

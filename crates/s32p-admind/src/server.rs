@@ -94,6 +94,8 @@ pub struct Features {
     pub registration: Option<RegistrationState>,
     /// Sharing, and the local names that go with it (§4.4).
     pub shares:       Option<SharesState>,
+    /// Publishing a bucket for anonymous read (§17).
+    pub public:       Option<crate::public::PublicState>,
     /// Suggesting who to share with: present only where `directory_search`
     /// names a directory to ask (§15 Q8b).
     pub recipients:   Option<crate::recipients::RecipientsState>,
@@ -110,6 +112,7 @@ impl Default for Features {
             credentials:  None,
             registration: None,
             shares:       None,
+            public:       None,
             recipients:   None,
             s3:           crate::s3::S3State { facts: None },
         }
@@ -127,7 +130,7 @@ pub fn router(
     names: ServerNames,
     features: Features,
 ) -> Router {
-    let Features { credentials, registration, shares, recipients, s3 } = features;
+    let Features { credentials, registration, shares, public, recipients, s3 } = features;
     let mut routes = api::routes(api_state)
         .merge(login::logout_routes(auth_state.tokens.clone()))
         .merge(crate::s3::routes(s3));
@@ -139,6 +142,9 @@ pub fn router(
     }
     if let Some(shares) = shares {
         routes = routes.merge(crate::shares::routes(shares));
+    }
+    if let Some(public) = public {
+        routes = routes.merge(crate::public::routes(public));
     }
     if let Some(recipients) = recipients {
         routes = routes.merge(crate::recipients::routes(recipients));

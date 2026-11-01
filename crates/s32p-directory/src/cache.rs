@@ -706,6 +706,7 @@ mod tests {
             name_source: crate::NameSource::Grant {
                 principal: crate::Principal::Uid { uid: 1000 },
             },
+            public: None,
         }
     }
 

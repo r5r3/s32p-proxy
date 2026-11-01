@@ -712,6 +712,20 @@ mod tests {
             unreachable!("registration does not share")
         }
 
+        async fn set_public(
+            &self,
+            _: &str,
+            _: u32,
+            _: &str,
+            _: &str,
+        ) -> anyhow::Result<s32p_admin::PublicWrite> {
+            unreachable!("registration does not publish")
+        }
+
+        async fn unpublish(&self, _: &str, _: u32) -> anyhow::Result<crate::buckets::Unpublish> {
+            unreachable!("registration does not publish")
+        }
+
         async fn delete_owned(
             &self,
             bucket_id: &str,

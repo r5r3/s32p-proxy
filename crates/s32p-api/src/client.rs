@@ -27,6 +27,7 @@ use crate::{
         CreateKeyRequest, IssuedKey, KeyView, KeysResponse, PasswordRequest, ScopeRequest,
     },
     paths,
+    public::{PublicResult, PublicSuffixRequest, PublishRequest, RotateRequest, UnpublishedResult},
     shares::{
         AliasRequest, AliasResult, Recipient, RevokedShare, ShareCheckQuery, ShareCheckResponse,
         ShareRequest, ShareResult, SharesResponse,
@@ -335,6 +336,65 @@ impl Client {
         alias: &AliasRequest,
     ) -> Result<AliasResult, ClientError> {
         let request = self.signed_json(token, Method::PUT, &paths::alias(bucket_id), alias)?;
+        let (status, body) = self.send(request).await?;
+        decode(status, &body)
+    }
+
+    /// `POST /v1/buckets/{id}/public`: publish one of the caller's buckets for
+    /// anonymous read, if the password is right. Like [`Self::share`].
+    pub async fn publish(
+        &self,
+        token: &Credentials,
+        bucket_id: &str,
+        publish: &PublishRequest,
+    ) -> Result<PublicResult, ClientError> {
+        let path = paths::bucket_public(bucket_id);
+        let request = self.with_password(token, Method::POST, &path, publish)?;
+        let (status, body) = self.send(request).await?;
+        decode(status, &body)
+    }
+
+    /// `PUT /v1/buckets/{id}/public`: change the suffix of a published bucket.
+    /// Signed with a portal token; no password — it replaces a name, it cannot
+    /// widen one.
+    pub async fn set_public_suffix(
+        &self,
+        token: &Credentials,
+        bucket_id: &str,
+        suffix: &PublicSuffixRequest,
+    ) -> Result<PublicResult, ClientError> {
+        let request =
+            self.signed_json(token, Method::PUT, &paths::bucket_public(bucket_id), suffix)?;
+        let (status, body) = self.send(request).await?;
+        decode(status, &body)
+    }
+
+    /// `POST /v1/buckets/{id}/public/rotate`: new random prefix; every URL under
+    /// the old one stops resolving. Token only.
+    pub async fn rotate_public(
+        &self,
+        token: &Credentials,
+        bucket_id: &str,
+    ) -> Result<PublicResult, ClientError> {
+        let request = self.signed_json(
+            token,
+            Method::POST,
+            &paths::bucket_public_rotate(bucket_id),
+            &RotateRequest {},
+        )?;
+        let (status, body) = self.send(request).await?;
+        decode(status, &body)
+    }
+
+    /// `DELETE /v1/buckets/{id}/public`: unpublish. Token only — a withdrawal
+    /// only narrows.
+    pub async fn unpublish(
+        &self,
+        token: &Credentials,
+        bucket_id: &str,
+    ) -> Result<UnpublishedResult, ClientError> {
+        let request =
+            self.signed(token, Method::DELETE, &paths::bucket_public(bucket_id), Vec::new())?;
         let (status, body) = self.send(request).await?;
         decode(status, &body)
     }

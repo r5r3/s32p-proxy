@@ -407,6 +407,7 @@ mod tests {
             owned: false,
             owner,
             data_path: None,
+            public: None,
             name_source: source,
         }
     }

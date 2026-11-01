@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fmt,
+};
 
 use anyhow::{Context, Result, anyhow};
 pub use s32p_directory::openbao_client::OpenBaoAuth;
@@ -51,7 +54,26 @@ pub enum PublicWrite {
     Renamed { old: String, name: String },
     /// It was already public under this name; nothing was written.
     Unchanged,
+    /// The bucket is not the caller's (or does not exist); nothing was written.
+    NotTheirs,
 }
+
+/// A public name is held by another bucket. Surfaced as a typed error so the
+/// admin API can answer `public_name_taken` (409) instead of a bare string
+/// match; a retry mints a new random prefix, so the caller should retry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicNameTaken {
+    pub name:   String,
+    pub holder: String,
+}
+
+impl fmt::Display for PublicNameTaken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "public name {:?} is already published by bucket {}", self.name, self.holder)
+    }
+}
+
+impl std::error::Error for PublicNameTaken {}
 
 /// Why a claim has nothing behind it any more.
 ///
@@ -1472,10 +1494,7 @@ path "{kv_mount}/metadata/{prefix}/*" {{
                     NameClaim::Claimed => true,
                     NameClaim::AlreadyOurs | NameClaim::Vanished => false,
                     NameClaim::HeldByOther(holder) => {
-                        return Err(anyhow!(
-                            "public name {:?} is already published by bucket {holder}",
-                            public.name
-                        ));
+                        return Err(PublicNameTaken { name: public.name.clone(), holder }.into());
                     }
                 }
             }

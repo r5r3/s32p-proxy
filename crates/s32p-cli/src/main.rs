@@ -798,6 +798,10 @@ fn explain(error: ClientError, call: Call) -> anyhow::Error {
             "that bucket is yours, and your own name for it always wins; rename the bucket \
              instead"
         }
+        (ErrorCode::PublicNameTaken, _) => {
+            "the generated public name was taken — astronomically unlikely; retrying mints \
+             another"
+        }
         (ErrorCode::TooManyShares, _) => {
             "that bucket is shared with as many recipients as your site allows; share it with a \
              group instead, or withdraw a share"

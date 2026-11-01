@@ -766,6 +766,7 @@ mod tests {
                 access:      s32p_directory::AccessLevel::ReadWrite,
                 owner_uid:   Some(ALICE),
                 name_source: s32p_directory::NameSource::Owner,
+                public:      None,
             };
             let hidden = s32p_directory::Shadowed {
                 bucket_id:   "b-3".into(),

@@ -22,6 +22,7 @@ mod ldap;
 mod login;
 mod provider;
 mod proxy_channel;
+mod public;
 mod ratelimit;
 mod recipients;
 mod registration;
@@ -252,6 +253,21 @@ fn main() -> Result<()> {
                     None => state,
                 }
             });
+            // Publishing needs a password to authorise it, so it is served
+            // only with a login provider, like sharing.
+            let invalidate_public: Option<Arc<dyn proxy_channel::InvalidatePublic>> =
+                proxy.clone().map(|p| p as Arc<dyn proxy_channel::InvalidatePublic>);
+            let public = login.clone().map(|login| {
+                let state = public::PublicState::new(bucket_store.clone(), Some(login));
+                let state = match facts.clone() {
+                    Some(facts) => state.with_facts(facts),
+                    None => state,
+                };
+                match invalidate_public {
+                    Some(channel) => state.with_invalidate(channel),
+                    None => state,
+                }
+            });
             match &shares {
                 None => tracing::info!(
                     "no login provider is configured: the share routes under \
@@ -338,6 +354,7 @@ fn main() -> Result<()> {
                 credentials: Some(credentials),
                 registration,
                 shares,
+                public,
                 recipients: Some(recipients),
                 s3: crate::s3::S3State { facts: facts.clone() },
             };

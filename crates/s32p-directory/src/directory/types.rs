@@ -272,6 +272,11 @@ pub struct BucketView {
     /// requirement 2 is that one fill serves both consumers — a second lookup
     /// would put a round trip on a path the budget says has none.
     pub name_source: NameSource,
+    /// The public name this bucket is published under, if any (companion §17).
+    /// Carried on the view for the same reason as `name_source` — the bucket
+    /// list shows it — but the data path never reads it: staging and the worker
+    /// fingerprint do not use it, so it costs nothing on the hot path.
+    pub public:      Option<String>,
 }
 
 /// One document per Unix user, holding the local names that user has chosen

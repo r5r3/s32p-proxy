@@ -392,6 +392,26 @@ impl InvalidatePerson for ProxyChannel {
     }
 }
 
+/// Telling the proxy about a published bucket's public name: its cached
+/// resolution is dropped and its anonymous worker retired (companion §17.4).
+#[async_trait]
+pub trait InvalidatePublic: Send + Sync {
+    /// `true` once the proxy has answered that it dropped what it held: only
+    /// then may a caller be told the change is in effect.
+    async fn invalidate_public_name(&self, name: &str, bucket_id: &str) -> bool;
+}
+
+#[async_trait]
+impl InvalidatePublic for ProxyChannel {
+    async fn invalidate_public_name(&self, name: &str, bucket_id: &str) -> bool {
+        self.send_invalidation(
+            &InvalidateRequest::for_public_name(name, bucket_id),
+            "a change to a public name",
+        )
+        .await
+    }
+}
+
 impl ProxyChannel {
     /// Best effort, by design: the write has happened, and a proxy that cannot
     /// be told notices when its cache expires. So a failure is logged, never

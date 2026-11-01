@@ -344,6 +344,20 @@ impl crate::buckets::BucketStore for OneBucket {
     async fn group_share_names(&self, _: &str) -> anyhow::Result<Vec<(String, String)>> {
         Ok(Vec::new())
     }
+
+    async fn set_public(
+        &self,
+        _: &str,
+        _: u32,
+        _: &str,
+        _: &str,
+    ) -> anyhow::Result<s32p_admin::PublicWrite> {
+        unreachable!("these tests do not publish")
+    }
+
+    async fn unpublish(&self, _: &str, _: u32) -> anyhow::Result<crate::buckets::Unpublish> {
+        unreachable!("these tests do not publish")
+    }
 }
 
 #[tokio::test]

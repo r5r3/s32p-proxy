@@ -52,6 +52,13 @@ pub struct BucketEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_path: Option<String>,
 
+    /// The public name this bucket is published under, **only for buckets the
+    /// caller owns** — the *My buckets* page's "public" badge (companion §17.10
+    /// Q6). Same disclosure rule as `data_path`: a share recipient has no use
+    /// for the owner's publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public: Option<String>,
+
     pub name_source: NameSource,
 }
 
@@ -121,6 +128,7 @@ impl BucketsResponse {
                     owned,
                     owner: owner_ref(v.owner_uid),
                     data_path: owned.then(|| v.data_path.clone()),
+                    public: owned.then(|| v.public.clone()).flatten(),
                     name_source: v.name_source.clone(),
                 }
             })
@@ -179,6 +187,7 @@ mod tests {
             access: AccessLevel::ReadWrite,
             owner_uid,
             name_source: source,
+            public: None,
         }
     }
 

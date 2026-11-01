@@ -223,6 +223,11 @@ pub enum ErrorCode {
     /// alias (companion §4.2), so it could never apply; they rename the bucket
     /// instead.
     OwnBucket,
+    /// Another bucket is already published under the public name this
+    /// publication generated (companion §17.2). Practically impossible with a
+    /// random prefix, but the CAS claim says it happened; a retry mints a new
+    /// one.
+    PublicNameTaken,
 }
 
 impl ErrorCode {
@@ -264,6 +269,7 @@ impl ErrorCode {
         ErrorCode::InvalidRecipient,
         ErrorCode::TooManyShares,
         ErrorCode::OwnBucket,
+        ErrorCode::PublicNameTaken,
     ];
 
     /// The wire form — the same string serde produces, and the key the SPA's
@@ -303,6 +309,7 @@ impl ErrorCode {
             ErrorCode::InvalidRecipient => "invalid_recipient",
             ErrorCode::TooManyShares => "too_many_shares",
             ErrorCode::OwnBucket => "own_bucket",
+            ErrorCode::PublicNameTaken => "public_name_taken",
         }
     }
 
@@ -341,6 +348,7 @@ impl ErrorCode {
             }
             ErrorCode::InvalidKeyName | ErrorCode::InvalidScope => StatusCode::BAD_REQUEST,
             ErrorCode::ShareNameTaken | ErrorCode::TooManyShares => StatusCode::CONFLICT,
+            ErrorCode::PublicNameTaken => StatusCode::CONFLICT,
             ErrorCode::InvalidRecipient | ErrorCode::OwnBucket => StatusCode::UNPROCESSABLE_ENTITY,
         }
     }
@@ -481,10 +489,11 @@ mod tests {
                 | ErrorCode::ShareNameTaken
                 | ErrorCode::InvalidRecipient
                 | ErrorCode::TooManyShares
-                | ErrorCode::OwnBucket => {}
+                | ErrorCode::OwnBucket
+                | ErrorCode::PublicNameTaken => {}
             }
         }
-        assert_eq!(ErrorCode::ALL.len(), 33, "a new variant belongs in ALL too");
+        assert_eq!(ErrorCode::ALL.len(), 34, "a new variant belongs in ALL too");
 
         // No duplicates, and no two variants sharing a wire form.
         let mut seen: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();

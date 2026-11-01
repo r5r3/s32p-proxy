@@ -5,9 +5,9 @@
 //! whose writes keep the ACL indices and the per-owner name claim that makes a
 //! name definitely the caller's or definitely not (companion §4.1, §7.2).
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
-use s32p_admin::{OpenBaoAdmin, put_grant};
+use s32p_admin::{OpenBaoAdmin, PublicWrite, put_grant};
 use s32p_directory::{AccessLevel, AclEntry, BucketDoc, Principal};
 
 /// What a share did.
@@ -29,6 +29,15 @@ pub enum Unshare {
     Removed,
     /// The bucket is theirs and carries no grant to that principal.
     NoSuchGrant,
+    NotTheirs,
+}
+
+/// What an unpublish did (companion §17.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unpublish {
+    Removed,
+    /// The bucket is theirs and was not published.
+    NotPublic,
     NotTheirs,
 }
 
@@ -87,6 +96,21 @@ pub trait BucketStore: Send + Sync {
     /// The names a group already sees its shared buckets under, as
     /// `(bucket_id, name)`: what a share to it is checked against.
     async fn group_share_names(&self, group: &str) -> Result<Vec<(String, String)>>;
+
+    /// Publish `bucket_id` under `public_name`, or re-publish it under a new
+    /// one, if `owner_uid` owns it **when the write lands** (companion §17.6).
+    /// The public-name claim is made by the same conditional write.
+    async fn set_public(
+        &self,
+        bucket_id: &str,
+        owner_uid: u32,
+        public_name: &str,
+        published_by: &str,
+    ) -> Result<PublicWrite>;
+
+    /// Withdraw the publication, if `owner_uid` owns the bucket when it is
+    /// withdrawn.
+    async fn unpublish(&self, bucket_id: &str, owner_uid: u32) -> Result<Unpublish>;
 }
 
 #[async_trait]
@@ -168,6 +192,56 @@ impl BucketStore for OpenBaoAdmin {
 
     async fn group_share_names(&self, group: &str) -> Result<Vec<(String, String)>> {
         OpenBaoAdmin::group_share_names(self, group).await
+    }
+
+    async fn set_public(
+        &self,
+        bucket_id: &str,
+        owner_uid: u32,
+        public_name: &str,
+        published_by: &str,
+    ) -> Result<PublicWrite> {
+        s32p_directory::validate_bucket_name(public_name).context("public name")?;
+        // Decided inside the write, so a retried write decides again on what it
+        // replaces — the same rule as `share`.
+        let mut outcome = PublicWrite::NotTheirs;
+        self.modify_bucket(bucket_id, |bucket| {
+            if bucket.owner_uid != Some(owner_uid) {
+                outcome = PublicWrite::NotTheirs;
+                return Ok(false);
+            }
+            let new = s32p_directory::PublicDoc {
+                name:         public_name.to_string(),
+                published_at: s32p_directory::now_unix(),
+                published_by: published_by.to_string(),
+            };
+            outcome = match &bucket.public {
+                Some(cur) if cur.name == new.name => PublicWrite::Unchanged,
+                Some(cur) => {
+                    PublicWrite::Renamed { old: cur.name.clone(), name: new.name.clone() }
+                }
+                None => PublicWrite::Published { name: new.name.clone() },
+            };
+            bucket.public = Some(new);
+            Ok(true)
+        })
+        .await?;
+        Ok(outcome)
+    }
+
+    async fn unpublish(&self, bucket_id: &str, owner_uid: u32) -> Result<Unpublish> {
+        let mut outcome = Unpublish::NotTheirs;
+        self.modify_bucket(bucket_id, |bucket| {
+            if bucket.owner_uid != Some(owner_uid) {
+                outcome = Unpublish::NotTheirs;
+                return Ok(false);
+            }
+            let removed = bucket.public.take().is_some();
+            outcome = if removed { Unpublish::Removed } else { Unpublish::NotPublic };
+            Ok(removed)
+        })
+        .await?;
+        Ok(outcome)
     }
 }
 

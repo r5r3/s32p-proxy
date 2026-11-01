@@ -49,6 +49,7 @@ mod client;
 mod credentials;
 mod error;
 pub mod paths;
+mod public;
 mod shares;
 mod site;
 mod suggest;
@@ -67,6 +68,10 @@ pub use credentials::{
     CreateKeyRequest, IssuedKey, KeyView, KeysResponse, PasswordRequest, ScopeRequest,
 };
 pub use error::{ApiError, ErrorCode};
+pub use public::{
+    PUBLIC_PREFIX_LEN, PublicResult, PublicSuffixRequest, PublishRequest, RotateRequest,
+    UnpublishedResult, compose_public_name, split_public_name,
+};
 /// The domain types the responses carry, so that a client can name them without
 /// a dependency of its own on `s32p-directory` — and cannot pick a different
 /// version of them than the contract's.
