@@ -98,6 +98,11 @@ pub enum NameSource {
     /// An ACL entry supplied it — with `share_as` if it carried one, otherwise
     /// the bucket's own name.
     Grant { principal: Principal },
+    /// The bucket is published for anonymous read and this is its public name
+    /// (companion §17). Never produced by `resolve` — it resolves per caller,
+    /// and an anonymous caller has none; only the public worker's staged view
+    /// carries it.
+    Public,
 }
 
 /// Who is asking: one access key, or a person. Everything here is already in

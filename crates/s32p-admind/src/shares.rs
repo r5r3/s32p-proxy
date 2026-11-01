@@ -871,6 +871,7 @@ mod tests {
                 endpoint: None,
                 region: "us-east-1".into(),
                 propagation_secs,
+                public_sharing_enabled: false,
             })
         }
     }

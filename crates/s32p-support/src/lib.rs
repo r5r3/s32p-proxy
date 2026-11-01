@@ -506,6 +506,15 @@ pub fn parse_presigned_query(uri: &Uri) -> Result<Option<PresignedSigV4Auth>> {
 
 /// Extract access key from either Authorization header (standard SigV4)
 /// or from presigned URL query (X-Amz-Credential).
+/// Whether a request carries no credential at all: no `Authorization` header
+/// and no presign query parameters. Such a request can only be served from a
+/// published bucket (companion §17); everything else is refused. A malformed
+/// presign query is *not* anonymous — it falls through to the ordinary
+/// credential-error path.
+pub fn request_is_anonymous(uri: &Uri, headers: &HeaderMap) -> bool {
+    headers.get("authorization").is_none() && matches!(parse_presigned_query(uri), Ok(None))
+}
+
 pub fn extract_access_key_from_request(uri: &Uri, headers: &HeaderMap) -> Result<String> {
     if headers.get("authorization").is_some() {
         return extract_access_key(headers);

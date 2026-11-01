@@ -16,20 +16,46 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use dashmap::DashMap;
 use s32p_directory::{
-    AccessLevel, BucketView, Directory, UserDoc,
-    posix_users::{IdentityCheck, verify_identity},
+    AccessLevel, BucketView, Directory, KeyKind, NameSource, PublicBucketView, UserDoc,
+    posix_users::{IdentityCheck, account_for_uid, verify_identity},
 };
 use tempfile::TempDir;
 use tokio::{
     process::{Child, Command},
-    sync::Mutex,
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore},
     time,
 };
 
 use crate::{
-    config::{ServerConfig, WorkersConfig},
+    config::{PublicWorkersConfig, ServerConfig, WorkersConfig},
     worker_slots::{SlotWorker, WorkerSlots},
 };
+
+/// The worker key prefix for a published bucket's anonymous worker
+/// (companion §17.5): one worker per bucket, keyed `public:<bucket_id>`.
+pub fn public_worker_key(bucket_id: &str) -> String {
+    format!("public:{bucket_id}")
+}
+
+/// The bucket id a public worker key names, if it is one. The prefix contains
+/// `:`, which no valid access key may, so no real key can collide with it.
+pub fn public_bucket_id_of(access_key: &str) -> Option<&str> {
+    access_key.strip_prefix("public:")
+}
+
+/// The spawn failed because the bucket's `data_path` is outside every
+/// `allowed_public_data_path_roots` entry. The anonymous answer is the uniform
+/// 403, like every other refusal on that path.
+#[derive(Debug)]
+pub struct PublicRootRefused;
+
+impl fmt::Display for PublicRootRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the published bucket's data_path is outside allowed_public_data_path_roots")
+    }
+}
+
+impl std::error::Error for PublicRootRefused {}
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct WorkerKey {
@@ -58,6 +84,13 @@ pub struct WorkerManager {
     /// revocations / new grants.
     directory:          Arc<dyn Directory>,
     reconciler_started: AtomicBool,
+    /// Effective `allowed_public_data_path_roots` (already defaulted from
+    /// `allowed_data_path_roots`), applied to public workers' data paths.
+    public_roots:       Vec<String>,
+    /// Public-worker caps: the global `max_active` ceiling and idle timeout.
+    public_cfg:         PublicWorkersConfig,
+    /// One permit per running public worker; the ceiling on them.
+    public_slots:       Arc<Semaphore>,
     /// Workers the reconciler has replaced: kept alive to drain their
     /// in-flight requests, then terminated once `terminate_after_unix` passes
     /// (swept on the regular sweep cadence).
@@ -137,6 +170,14 @@ pub struct WorkerHandle {
     /// set) this worker was spawned from. The reconciler recomputes it from the
     /// current directory and recycles the worker on a mismatch.
     spawn_fingerprint: u64,
+    /// Set when this is a published bucket's anonymous worker: the public name
+    /// it was staged under, so the reconciler can re-resolve it by name.
+    pub public_name:   Option<String>,
+    /// The public-workers ceiling permit, held for as long as this worker runs
+    /// and released when the handle is dropped (companion §17.5). Never read —
+    /// holding it *is* the ceiling.
+    #[expect(dead_code, reason = "the permit's Drop is the release; nothing reads it")]
+    pub public_permit: Option<OwnedSemaphorePermit>,
     tempdir:           Mutex<Option<TempDir>>,
     last_used_unix:    AtomicU64,
     child:             Mutex<Child>,
@@ -212,7 +253,10 @@ impl WorkerManager {
         server_cfg: ServerConfig,
         nss_sock_env: String,
         directory: Arc<dyn Directory>,
+        public_cfg: PublicWorkersConfig,
     ) -> Arc<Self> {
+        let public_roots = cfg.effective_public_data_path_roots();
+        let max_active = public_cfg.max_active.max(1);
         Arc::new(Self {
             cfg,
             server_cfg,
@@ -221,9 +265,17 @@ impl WorkerManager {
             nss_sock_env,
             directory,
             reconciler_started: AtomicBool::new(false),
+            public_roots,
+            public_slots: Arc::new(Semaphore::new(max_active)),
+            public_cfg,
             retiring: Mutex::new(Vec::new()),
             identity_cache: DashMap::new(),
         })
+    }
+
+    /// The roots a published bucket's `data_path` must be under.
+    pub fn public_roots(&self) -> &[String] {
+        &self.public_roots
     }
 
     /// Whether the unix identity check runs at all. It guards the uid the
@@ -383,6 +435,12 @@ impl WorkerManager {
         self.identity_cache.retain(|_, v| v.checked_at.elapsed() < identity_ttl);
 
         for (key, h) in self.slots.all_running().await {
+            // A published bucket's anonymous worker has no access key and no
+            // user document: it is re-resolved by its public name instead.
+            if let Some(bucket_id) = public_bucket_id_of(&key.access_key) {
+                self.reconcile_public(&key, h, bucket_id, grace).await;
+                continue;
+            }
             // Refetch the user. A definitive `Ok(None)` means the access key
             // was deleted → retire. A backend error is transient → skip.
             let user = match self.directory.user_by_access_key(&key.access_key).await {
@@ -474,6 +532,122 @@ impl WorkerManager {
                 );
                 self.retire_worker(&key, h, grace).await;
             }
+        }
+    }
+
+    /// Reconcile one published bucket's anonymous worker (companion §17.5):
+    /// re-resolve its public name, re-derive the owner's identity from passwd,
+    /// and retire the worker when the name is gone, moved, re-pointed, outside
+    /// the public roots, or its owner no longer exists — a deactivated owner
+    /// means a dark bucket (§17.1). A backend error is transient and leaves
+    /// the worker in place.
+    async fn reconcile_public(
+        self: &Arc<Self>,
+        key: &WorkerKey,
+        h: Arc<WorkerHandle>,
+        bucket_id: &str,
+        grace: u64,
+    ) {
+        let Some(name) = h.public_name.clone() else {
+            // A public-keyed worker without a public name is inconsistent; retire.
+            tracing::warn!(
+                access_key = key.access_key.as_str(),
+                "public worker has no public name; retiring it"
+            );
+            self.retire_worker(key, h, grace).await;
+            return;
+        };
+        let view = match self.directory.public_bucket_by_name(&name).await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!(
+                    access_key = key.access_key.as_str(),
+                    error = %e,
+                    "reconcile: public name lookup failed; leaving worker in place"
+                );
+                return;
+            }
+        };
+        let Some(view) = view.filter(|v| v.bucket_id == bucket_id) else {
+            tracing::info!(
+                access_key = key.access_key.as_str(),
+                public_name = name.as_str(),
+                "public name no longer resolves to this bucket; retiring worker"
+            );
+            self.retire_worker(key, h, grace).await;
+            return;
+        };
+        if !data_path_under_allowed_root(&view.data_path, &self.public_roots) {
+            tracing::warn!(
+                access_key = key.access_key.as_str(),
+                data_path = %view.data_path,
+                "published bucket left allowed_public_data_path_roots; retiring worker"
+            );
+            self.retire_worker(key, h, grace).await;
+            return;
+        }
+        // The owner's identity, recomputed as at spawn: a gone owner retires
+        // the worker (the bucket goes dark), a lookup error leaves it alone.
+        let Some(owner_uid) = view.owner_uid else {
+            self.retire_worker(key, h, grace).await;
+            return;
+        };
+        let account = match tokio::task::spawn_blocking(move || account_for_uid(owner_uid)).await {
+            Ok(Ok(Some(a))) => a,
+            Ok(Ok(None)) => {
+                tracing::warn!(
+                    access_key = key.access_key.as_str(),
+                    uid = owner_uid,
+                    "published bucket's owner has no passwd entry; retiring worker"
+                );
+                self.retire_worker(key, h, grace).await;
+                return;
+            }
+            Ok(Err(e)) => {
+                tracing::debug!(
+                    access_key = key.access_key.as_str(),
+                    error = %e,
+                    "reconcile: owner passwd lookup failed; leaving worker in place"
+                );
+                return;
+            }
+            Err(e) => {
+                tracing::debug!(
+                    access_key = key.access_key.as_str(),
+                    error = %e,
+                    "reconcile: owner passwd lookup task failed; leaving worker in place"
+                );
+                return;
+            }
+        };
+        let user = UserDoc {
+            access_key:   key.access_key.clone(),
+            secret_key:   String::new(),
+            username:     account.username,
+            uid:          account.uid,
+            gid:          account.gid,
+            kind:         KeyKind::LongTerm,
+            created_at:   None,
+            rotated_at:   None,
+            last_used_at: None,
+            scope:        None,
+            disabled_at:  None,
+        };
+        let buckets = vec![BucketView {
+            bucket_id:   view.bucket_id.clone(),
+            bucket_name: view.public_name.clone(),
+            data_path:   view.data_path.clone(),
+            access:      AccessLevel::ReadOnly,
+            owner_uid:   view.owner_uid,
+            name_source: NameSource::Public,
+        }];
+        let current = directory_fingerprint(&user, &buckets);
+        if current != h.spawn_fingerprint {
+            tracing::info!(
+                access_key = key.access_key.as_str(),
+                "published bucket snapshot changed; retiring worker for replacement"
+            );
+            self.retire_worker(key, h, grace).await;
         }
     }
 
@@ -576,7 +750,7 @@ impl WorkerManager {
                     // `spawn_worker`, and it is surfaced through the same `Err`
                     // path so the slot is released.
                     this.check_identity(&user).await?;
-                    this.spawn_worker(&user, &buckets, &profile).await
+                    this.spawn_worker(&user, &buckets, &profile, None).await
                 },
             )
             .await?;
@@ -584,11 +758,125 @@ impl WorkerManager {
         Ok(h)
     }
 
+    /// Ensure the anonymous worker for one published bucket: keyed
+    /// `public:<bucket_id>`, one per bucket, running as the owner, read-only
+    /// (companion §17.5). `public` carries the worker's public name and the
+    /// ceiling permit, both stored on the handle so the reconciler can
+    /// re-resolve by name and the ceiling counts running workers.
+    ///
+    /// The bucket's `data_path` is checked against the public roots here as
+    /// well as in the spawn filter: a refusal must answer the uniform 403 on
+    /// the anonymous path, not spawn a worker that stages nothing.
+    pub async fn ensure_public_running(
+        self: &Arc<Self>,
+        view: &PublicBucketView,
+        profile: &str,
+    ) -> Result<Arc<WorkerHandle>> {
+        if !data_path_under_allowed_root(&view.data_path, &self.public_roots) {
+            return Err(PublicRootRefused.into());
+        }
+        let access_key = public_worker_key(&view.bucket_id);
+        let key = WorkerKey::new(&access_key, profile);
+        if let Some(h) = self.get_running(&access_key, profile).await {
+            h.touch();
+            return Ok(h);
+        }
+        // The global ceiling, taken before the slot work: a refused spawn must
+        // not occupy a slot. The permit lives on the handle, so it counts
+        // running public workers, not spawns.
+        let permit = self.public_slots.clone().try_acquire_owned().map_err(|_| {
+            anyhow!("public worker ceiling ({}) reached", self.public_cfg.max_active)
+        })?;
+        // The owner's identity comes from passwd, not the directory: a gone or
+        // deactivated owner means a dark bucket (§17.1), so a missing account
+        // is the same refusal `check_identity` produces for a stale key.
+        let owner_uid = view
+            .owner_uid
+            .ok_or_else(|| anyhow!("published bucket {} has no owner", view.bucket_id))?;
+        let account = tokio::task::spawn_blocking(move || account_for_uid(owner_uid))
+            .await
+            .context("passwd lookup task failed")?
+            .context("passwd lookup failed")?
+            .ok_or_else(|| {
+                anyhow!(IdentityRefused {
+                    access_key: access_key.clone(),
+                    username:   String::new(),
+                    reason:     format!("owner uid {owner_uid} has no passwd entry"),
+                })
+            })?;
+        let user = UserDoc {
+            access_key:   access_key.clone(),
+            // Never verified: anonymous requests carry no signature, and the
+            // worker is told so via `X-S32P-Validated` instead.
+            secret_key:   String::new(),
+            username:     account.username,
+            uid:          account.uid,
+            gid:          account.gid,
+            kind:         KeyKind::LongTerm,
+            created_at:   None,
+            rotated_at:   None,
+            last_used_at: None,
+            scope:        None,
+            disabled_at:  None,
+        };
+        let buckets = vec![BucketView {
+            bucket_id:   view.bucket_id.clone(),
+            bucket_name: view.public_name.clone(),
+            data_path:   view.data_path.clone(),
+            access:      AccessLevel::ReadOnly,
+            owner_uid:   view.owner_uid,
+            name_source: NameSource::Public,
+        }];
+        let public_name = view.public_name.clone();
+        let this = Arc::clone(self);
+        let h = self
+            .slots
+            .ensure(
+                &key,
+                |_| true,
+                move |dead| {
+                    let this = Arc::clone(&this);
+                    let user = user.clone();
+                    let buckets = buckets.clone();
+                    let profile = profile.to_string();
+                    let public_name = public_name.clone();
+                    async move {
+                        if let Some(dead) = dead {
+                            dead.terminate().await;
+                        }
+                        this.check_identity(&user).await?;
+                        this.spawn_worker(&user, &buckets, &profile, Some((public_name, permit)))
+                            .await
+                    }
+                },
+            )
+            .await?;
+        h.touch();
+        Ok(h)
+    }
+
+    /// Retire the anonymous worker of one published bucket, on a publish,
+    /// rotation, suffix change or unpublish told over the channel. Returns how
+    /// many were retired.
+    pub async fn retire_public_bucket(self: &Arc<Self>, bucket_id: &str) -> usize {
+        let grace = self.cfg.lifecycle.reconcile_grace_secs;
+        let wanted = public_worker_key(bucket_id);
+        let mut retired = 0;
+        for (key, handle) in self.slots.all_running().await {
+            if key.access_key == wanted {
+                self.retire_worker(&key, handle, grace).await;
+                retired += 1;
+            }
+        }
+        retired
+    }
+
     async fn spawn_worker(
         &self,
         user: &UserDoc,
         buckets: &[BucketView],
         profile_name: &str,
+        public: Option<(String, OwnedSemaphorePermit)>,
     ) -> Result<Arc<WorkerHandle>> {
         let profile = self
             .cfg
@@ -598,19 +886,25 @@ impl WorkerManager {
 
         let euid_is_root = unsafe { libc::geteuid() == 0 };
 
-        // Restrict bucket `data_path` to `workers.allowed_data_path_roots`.
-        // A bucket whose `data_path` is outside every configured root is
-        // dropped from this worker's set entirely — no symlink, not in the
-        // Landlock allow-list (`--ro`/`--rw` below), and not in
+        // Restrict bucket `data_path` to `workers.allowed_data_path_roots` —
+        // or, for a published bucket's anonymous worker, to
+        // `allowed_public_data_path_roots` (companion §17.5), which defaults to
+        // the former. A bucket whose `data_path` is outside every configured
+        // root is dropped from this worker's set entirely — no symlink, not in
+        // the Landlock allow-list (`--ro`/`--rw` below), and not in
         // `S32P_BUCKET_ACL` — so a misconfigured or compromised directory
         // entry can never widen the worker's filesystem reach. The caller's
         // other buckets are unaffected. An empty roots list keeps every
         // bucket (no restriction).
+        let roots: &[String] = if public_bucket_id_of(&user.access_key).is_some() {
+            &self.public_roots
+        } else {
+            &self.cfg.allowed_data_path_roots
+        };
         let filtered_buckets: Vec<BucketView> = buckets
             .iter()
             .filter(|b| {
-                let allowed =
-                    data_path_under_allowed_root(&b.data_path, &self.cfg.allowed_data_path_roots);
+                let allowed = data_path_under_allowed_root(&b.data_path, roots);
                 if !allowed {
                     tracing::warn!(
                         access_key = %user.access_key,
@@ -845,6 +1139,10 @@ impl WorkerManager {
 
         let child = cmd.spawn().context("failed to spawn launcher/worker")?;
 
+        let (public_name, public_permit) = match public {
+            Some((name, permit)) => (Some(name), Some(permit)),
+            None => (None, None),
+        };
         let handle = Arc::new(WorkerHandle {
             key: WorkerKey::new(user.access_key.as_str(), profile_name),
             username: user.username.clone(),
@@ -856,6 +1154,8 @@ impl WorkerManager {
             // the worker; the reconciler recomputes from the same filter so the
             // two fingerprints are comparable.
             spawn_fingerprint: directory_fingerprint(user, buckets),
+            public_name,
+            public_permit,
             tempdir: Mutex::new(Some(tempdir)),
             last_used_unix: AtomicU64::new(WorkerHandle::now_unix()),
             child: Mutex::new(child),
@@ -868,6 +1168,7 @@ impl WorkerManager {
     async fn sweep_once(self: &Arc<Self>) {
         let now = WorkerHandle::now_unix();
         let idle_secs = self.cfg.lifecycle.idle_timeout_secs;
+        let public_idle_secs = self.public_cfg.idle_timeout_secs;
 
         // Terminate retired workers whose drain window has elapsed.
         // They no longer receive new requests (their slot was flipped to
@@ -897,7 +1198,13 @@ impl WorkerManager {
                 continue;
             }
 
-            // Idle timeout, checked again under the slot's lock
+            // Idle timeout, checked again under the slot's lock. A published
+            // bucket's worker uses the public idle timeout (companion §17.5).
+            let idle_secs = if public_bucket_id_of(&key.access_key).is_some() {
+                public_idle_secs
+            } else {
+                idle_secs
+            };
             let idle = |h: &WorkerHandle| now.saturating_sub(h.last_used_unix()) >= idle_secs;
             if idle(&h) && self.slots.stop_if(&key, &h, idle).await {
                 tracing::info!(
@@ -1338,6 +1645,94 @@ mod tests {
                 principal: s32p_directory::Principal::Uid { uid: 1000 },
             },
         }
+    }
+
+    #[test]
+    fn a_public_worker_key_round_trips_and_can_never_be_a_real_access_key() {
+        let key = public_worker_key("b-123");
+        assert_eq!(key, "public:b-123");
+        assert_eq!(public_bucket_id_of(&key), Some("b-123"));
+        // `:` is outside the access-key charset, so no real credential can
+        // collide with a public worker key — and the directory answers such a
+        // key as unknown, which is what retires nothing by accident.
+        assert!(s32p_directory::validate_access_key(&key).is_err());
+        assert_eq!(public_bucket_id_of("AKIAIOSFODNN7EXAMPLE"), None);
+        assert_eq!(public_bucket_id_of("public:"), Some(""));
+    }
+
+    #[test]
+    fn a_public_buckets_fingerprint_covers_name_path_owner_and_access() {
+        // The reconciler re-derives this from the public name; a rotation, a
+        // suffix change, a re-point or an owner change must all change it.
+        let user = UserDoc {
+            access_key:   public_worker_key("b1"),
+            secret_key:   String::new(),
+            username:     "alice".into(),
+            uid:          1000,
+            gid:          1000,
+            kind:         KeyKind::LongTerm,
+            created_at:   None,
+            rotated_at:   None,
+            last_used_at: None,
+            scope:        None,
+            disabled_at:  None,
+        };
+        let view = |name: &str, path: &str, owner: Option<u32>, access: AccessLevel| BucketView {
+            bucket_id: "b1".into(),
+            bucket_name: name.into(),
+            data_path: path.into(),
+            access,
+            owner_uid: owner,
+            name_source: NameSource::Public,
+        };
+        let base = directory_fingerprint(
+            &user,
+            &[view("k3x9v2-data", "/srv/data", Some(1000), AccessLevel::ReadOnly)],
+        );
+        assert_eq!(
+            base,
+            directory_fingerprint(
+                &user,
+                &[view("k3x9v2-data", "/srv/data", Some(1000), AccessLevel::ReadOnly)]
+            ),
+            "deterministic"
+        );
+        assert_ne!(
+            base,
+            directory_fingerprint(
+                &user,
+                &[view("k3x9v2-data", "/srv/data", Some(1000), AccessLevel::ReadWrite)]
+            ),
+            "an access-level change recycles"
+        );
+        assert_ne!(
+            base,
+            directory_fingerprint(
+                &user,
+                &[view("zz9y8w-data", "/srv/data", Some(1000), AccessLevel::ReadOnly)]
+            ),
+            "a prefix rotation recycles"
+        );
+        assert_ne!(
+            base,
+            directory_fingerprint(
+                &user,
+                &[view("k3x9v2-data", "/srv/other", Some(1000), AccessLevel::ReadOnly)]
+            ),
+            "a re-pointed data_path recycles"
+        );
+        // An owner change recycles through the synthetic user's uid, which is
+        // what `reconcile_public` re-derives from passwd (the view's owner_uid
+        // is not hashed — the user's is).
+        let other_owner = UserDoc { uid: 1001, gid: 1001, ..user.clone() };
+        assert_ne!(
+            base,
+            directory_fingerprint(
+                &other_owner,
+                &[view("k3x9v2-data", "/srv/data", Some(1001), AccessLevel::ReadOnly)]
+            ),
+            "an owner change recycles"
+        );
     }
 
     #[test]

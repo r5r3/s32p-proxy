@@ -800,9 +800,10 @@ mod tests {
     #[test]
     fn a_known_answer_is_kept_far_longer_than_a_failure_is() {
         let facts = ProxyFacts {
-            endpoint:         None,
-            region:           "us-east-1".into(),
-            propagation_secs: 120,
+            endpoint:               None,
+            region:                 "us-east-1".into(),
+            propagation_secs:       120,
+            public_sharing_enabled: false,
         };
         let held = |ago: Duration| Held {
             asked: Instant::now().checked_sub(ago),

@@ -15,6 +15,60 @@ pub struct Config {
     /// The socket `s32p-admind` asks the proxy over. Absent: no channel.
     #[serde(default)]
     pub admind_channel: Option<AdmindChannelConfig>,
+    /// Anonymous read-only publication of buckets (companion §17). **Off by
+    /// default**: with it off the proxy answers every unauthenticated request
+    /// with the same 403 it gives an unknown key, and `admind` does not serve
+    /// the publish routes at all. The proxy enforces its own copy — it never
+    /// relies on `admind` having refused.
+    #[serde(default)]
+    pub public_sharing: PublicSharingConfig,
+    /// Caps for the public workers (one per published bucket). Absent: the
+    /// defaults of [`PublicWorkersConfig`].
+    #[serde(default)]
+    pub public_workers: Option<PublicWorkersConfig>,
+}
+
+/// The global switch for anonymous publication (companion §17.7).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PublicSharingConfig {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+impl Default for PublicSharingConfig {
+    fn default() -> Self {
+        Self { enabled: false }
+    }
+}
+
+/// Limits for the public workers: one per published bucket, so the global
+/// ceiling bounds how many buckets can be served anonymously at once, and the
+/// idle timeout bounds how long an unpopular one lingers (companion §17.5).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PublicWorkersConfig {
+    #[serde(default = "default_public_max_active")]
+    pub max_active:        usize,
+    #[serde(default = "default_public_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+}
+
+impl Default for PublicWorkersConfig {
+    fn default() -> Self {
+        Self {
+            max_active:        default_public_max_active(),
+            idle_timeout_secs: default_public_idle_timeout_secs(),
+        }
+    }
+}
+
+fn default_public_max_active() -> usize {
+    8
+}
+
+fn default_public_idle_timeout_secs() -> u64 {
+    300
 }
 
 /// The Unix socket `s32p-admind` asks the proxy over: listings and stats as a
@@ -357,6 +411,14 @@ pub struct WorkersConfig {
     #[serde(default)]
     pub allowed_data_path_roots: Vec<String>,
 
+    /// The roots a *published* bucket's `data_path` must live under, checked
+    /// in addition to `allowed_data_path_roots` (companion §17.5). **Absent:
+    /// the same list as `allowed_data_path_roots`** — publication narrows
+    /// nothing unless the operator says so. An empty list means no
+    /// restriction, exactly as for `allowed_data_path_roots`.
+    #[serde(default)]
+    pub allowed_public_data_path_roots: Option<Vec<String>>,
+
     pub launcher:  LauncherConfig,
     pub lifecycle: LifecycleConfig,
 
@@ -371,6 +433,18 @@ pub struct WorkersConfig {
     /// Browse workers, one per uid. Absent: nothing can be browsed.
     #[serde(default)]
     pub browse: Option<BrowseWorkersConfig>,
+}
+
+impl WorkersConfig {
+    /// The roots a *published* bucket's `data_path` must be under:
+    /// `allowed_public_data_path_roots` when set, otherwise
+    /// `allowed_data_path_roots` (companion §17.7 — publication narrows
+    /// nothing unless the operator says so).
+    pub fn effective_public_data_path_roots(&self) -> Vec<String> {
+        self.allowed_public_data_path_roots
+            .clone()
+            .unwrap_or_else(|| self.allowed_data_path_roots.clone())
+    }
 }
 
 /// The directory stores the uid a worker runs as, and nothing else re-derives
@@ -714,6 +788,16 @@ impl Config {
             }
         }
 
+        if let Some(public_roots) = &self.workers.allowed_public_data_path_roots {
+            for root in public_roots {
+                if !std::path::Path::new(root).is_absolute() {
+                    return Err(anyhow!(
+                        "workers.allowed_public_data_path_roots entry must be an absolute path (got {root:?})"
+                    ));
+                }
+            }
+        }
+
         if self.workers.launcher.path.trim().is_empty() {
             return Err(anyhow!("workers.launcher.path must not be empty"));
         }
@@ -941,5 +1025,47 @@ routing:
         assert!(
             config_with("", "admind_channel:\n  socket: /run/a.sock\n  group: \"\"\n").is_err()
         );
+    }
+
+    #[test]
+    fn public_sharing_is_off_unless_enabled_and_roots_default_to_the_data_roots() {
+        // An existing config gains nothing: no `public_sharing`, no
+        // `allowed_public_data_path_roots`, no `public_workers` — off, and the
+        // public roots are the data roots.
+        let cfg = config_with("", "").unwrap();
+        assert!(!cfg.public_sharing.enabled, "off by default");
+        assert_eq!(
+            cfg.workers.effective_public_data_path_roots(),
+            cfg.workers.allowed_data_path_roots
+        );
+        assert!(cfg.public_workers.is_none());
+
+        let cfg = config_with(
+            "",
+            "public_sharing:\n  enabled: true\npublic_workers:\n  max_active: 4\n  idle_timeout_secs: 60\n",
+        )
+        .unwrap();
+        assert!(cfg.public_sharing.enabled);
+        let public = cfg.public_workers.unwrap();
+        assert_eq!((public.max_active, public.idle_timeout_secs), (4, 60));
+
+        // A narrower public list is honoured, and validated like the data one.
+        let with_roots = config_with(
+            "  allowed_data_path_roots: [/srv/s3]\n  allowed_public_data_path_roots: [/srv/public]\n",
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            with_roots.workers.effective_public_data_path_roots(),
+            vec!["/srv/public".to_string()]
+        );
+        // Absent, the public roots are the data roots.
+        let data_only = config_with("  allowed_data_path_roots: [/srv/s3]\n", "").unwrap();
+        assert_eq!(
+            data_only.workers.effective_public_data_path_roots(),
+            vec!["/srv/s3".to_string()]
+        );
+        // A relative public root is refused, as a relative data root is.
+        assert!(config_with("  allowed_public_data_path_roots: [srv/public]\n", "").is_err());
     }
 }

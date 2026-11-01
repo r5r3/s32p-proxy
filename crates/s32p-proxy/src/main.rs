@@ -63,6 +63,10 @@ struct S3ProxyApp {
     /// Requests counted per access key, drained by `admind` over the channel
     /// and written there as `last_used_at` (`usage.rs`).
     usage:                   Arc<usage::UsageCounts>,
+    /// `public_sharing.enabled`: whether anonymous requests can be served
+    /// from published buckets at all (companion §17). Off: every
+    /// unauthenticated request gets the same 403 as an unknown key.
+    public_enabled:          bool,
 }
 
 /// Pingora background service that terminates worker processes on graceful
@@ -104,6 +108,10 @@ struct ProxyCtx {
     // inject `X-S32P-Validated: <worker_token>` so the gateway short-circuits
     // its own SigV4 re-check.
     session_validated: bool,
+    // True when the request carried no credential at all and was authorized
+    // against a published bucket's public name (companion §17). Same
+    // `X-S32P-Validated` short-circuit: the proxy did the whole check.
+    anonymous:         bool,
     // Source IP this request reserved a per-IP limiter slot for. `Some(ip)`
     // means `logging()` must `release(ip)` on completion; `None` means the
     // request bypassed the cap (loopback, UDS peer, or cap disabled). Set
@@ -150,6 +158,146 @@ impl BackgroundService for NssListenerService {
             }
         };
         let _ = shutdown.changed().await;
+    }
+}
+
+impl S3ProxyApp {
+    /// The one refusal every branch of the anonymous path shares: a generic
+    /// 403 `AccessDenied`, identical for every cause (companion §17.4).
+    async fn deny_anonymous(session: &mut Session, req: &RequestHeader) -> PResult<bool> {
+        responses::respond_s3_error(
+            session,
+            StatusCode::FORBIDDEN,
+            responses::error_code::ACCESS_DENIED,
+            "Access Denied",
+            Some(req.uri.path()),
+            None,
+        )
+        .await?;
+        Ok(true)
+    }
+
+    /// The anonymous path (companion §17.4): `GET`/`HEAD` of a known object
+    /// key from a published bucket, read-only, served by the one worker per
+    /// bucket running as the owner. Bucket-level `GET` (list) and every write
+    /// verb are refused outright (§17.1); an unknown or unpublished name, the
+    /// switch off, a path outside the public roots and a gone owner all get
+    /// the same uniform 403. Only an overload of the public-worker ceiling is
+    /// answered differently (503 `SlowDown`), because it is not an
+    /// authorization answer.
+    async fn handle_anonymous(
+        &self,
+        session: &mut Session,
+        req: &RequestHeader,
+        class: &s32p_support::classifier::S3RequestClass,
+        action: &config::RouteAction,
+        ctx: &mut ProxyCtx,
+    ) -> PResult<bool> {
+        if !self.public_enabled {
+            tracing::debug!(path = req.uri.path(), "anonymous request; public sharing is disabled");
+            return Self::deny_anonymous(session, req).await;
+        }
+        let profile = match action {
+            config::RouteAction::Proxy { worker_profile } => worker_profile.as_str(),
+            _ => return Self::deny_anonymous(session, req).await,
+        };
+        if !matches!(req.method.as_str(), "GET" | "HEAD")
+            || class.bucket.as_deref().is_none_or(str::is_empty)
+            || class.key.as_deref().is_none_or(str::is_empty)
+        {
+            return Self::deny_anonymous(session, req).await;
+        }
+        let bucket = class.bucket.as_deref().unwrap();
+        let view = match self.directory.public_bucket_by_name(bucket).await {
+            Ok(v) => v,
+            Err(e) => {
+                // Fail closed: a directory error is answered like a miss, and
+                // logged, so it cannot be told apart from one either.
+                tracing::warn!(error = %format!("{e:#}"), bucket, "public name lookup failed; refusing anonymously");
+                return Self::deny_anonymous(session, req).await;
+            }
+        };
+        let Some(view) = view else {
+            return Self::deny_anonymous(session, req).await;
+        };
+        if !worker_manager::data_path_under_allowed_root(
+            &view.data_path,
+            self.workers.public_roots(),
+        ) {
+            tracing::warn!(
+                bucket,
+                data_path = %view.data_path,
+                "published bucket outside allowed_public_data_path_roots; refusing"
+            );
+            return Self::deny_anonymous(session, req).await;
+        }
+
+        // Access log with the source IP and no uid: anonymous requests have
+        // none (§17.8).
+        let client_ip = session
+            .client_addr()
+            .and_then(|a| a.as_inet())
+            .map(|sa| sa.ip().to_string())
+            .unwrap_or_else(|| "unix".to_string());
+        tracing::info!(
+            client_ip = %client_ip,
+            method = req.method.as_str(),
+            path = req.uri.path(),
+            bucket = %bucket,
+            public_name = %view.public_name,
+            "anonymous public request"
+        );
+
+        let access_key = worker_manager::public_worker_key(&view.bucket_id);
+        let h = match self.workers.get_running(&access_key, profile).await {
+            Some(h) => {
+                h.touch();
+                h
+            }
+            None => match self.workers.ensure_public_running(&view, profile).await {
+                Ok(h) => h,
+                Err(e)
+                    if e.downcast_ref::<worker_manager::PublicRootRefused>().is_some()
+                        || e.downcast_ref::<worker_manager::IdentityRefused>().is_some() =>
+                {
+                    // Outside the public roots, or the owner no longer exists:
+                    // the bucket is dark, and the answer is the uniform 403.
+                    Self::deny_anonymous(session, req).await?;
+                    return Ok(true);
+                }
+                Err(e) if e.to_string().contains("ceiling") => {
+                    responses::respond_s3_error(
+                        session,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "SlowDown",
+                        "too many public buckets are being served; retry later",
+                        Some(req.uri.path()),
+                        None,
+                    )
+                    .await?;
+                    return Ok(true);
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, bucket, "failed to start public worker");
+                    responses::respond_s3_error(
+                        session,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        responses::error_code::SERVICE_UNAVAILABLE,
+                        "failed to start worker",
+                        Some(req.uri.path()),
+                        None,
+                    )
+                    .await?;
+                    return Ok(true);
+                }
+            },
+        };
+
+        ctx.worker_profile = Some(profile.to_string());
+        ctx.upstream = Some(h.endpoint.clone());
+        ctx.worker = Some(h);
+        ctx.anonymous = true;
+        Ok(false)
     }
 }
 
@@ -277,6 +425,15 @@ impl ProxyHttp for S3ProxyApp {
             ?action,
             "classified request and selected route action"
         );
+
+        // 0) Anonymous requests: no `Authorization` header and no presign
+        // params. They can only be served from a published bucket
+        // (companion §17); every refusal on this path is the same uniform 403,
+        // so an anonymous caller cannot distinguish "not published" from "does
+        // not exist" from "disabled on this site".
+        if s32p_support::request_is_anonymous(&req.uri, &req.headers) {
+            return self.handle_anonymous(session, &req, &class, action, ctx).await;
+        }
 
         let method = req.method.as_str();
         let path = req.uri.path();
@@ -849,12 +1006,13 @@ impl ProxyHttp for S3ProxyApp {
         upstream_request.remove_header("te");
         upstream_request.remove_header("upgrade");
 
-        // If this request authenticated via a session credential, hand the
+        // If this request was validated by the proxy itself — via a session
+        // credential, or anonymously against a published bucket — hand the
         // worker its own per-spawn token so it can skip SigV4 re-validation.
         // The trust chain is: (a) connection is loopback/UDS, (b) header
         // present, (c) value matches the worker's env-loaded
         // `S32P_WORKER_TOKEN`. All three are checked in the gateway.
-        if ctx.session_validated
+        if (ctx.session_validated || ctx.anonymous)
             && let Some(handle) = ctx.worker.as_ref()
         {
             upstream_request.insert_header("X-S32P-Validated", handle.worker_token.as_str())?;
@@ -1075,11 +1233,12 @@ fn proxy_facts(cfg: &config::Config) -> s32p_support::channel::ProxyFacts {
         + lifecycle.reconcile_interval_secs
         + lifecycle.reconcile_grace_secs;
     s32p_support::channel::ProxyFacts {
-        endpoint:         cfg.server.public_endpoint.clone(),
-        region:           cfg.server.region.clone(),
+        endpoint:               cfg.server.public_endpoint.clone(),
+        region:                 cfg.server.region.clone(),
         // Saturating rather than `as`: a TTL near `u64::MAX` parses as YAML,
         // and this number is printed to a person as a number of seconds.
-        propagation_secs: u32::try_from(seconds).unwrap_or(u32::MAX),
+        propagation_secs:       u32::try_from(seconds).unwrap_or(u32::MAX),
+        public_sharing_enabled: cfg.public_sharing.enabled,
     }
 }
 
@@ -1221,7 +1380,14 @@ fn main() -> Result<()> {
         cfg.server.clone(),
         nss_sock_env_value.clone(),
         data_directory,
+        cfg.public_workers.clone().unwrap_or_default(),
     );
+    if cfg.public_sharing.enabled {
+        tracing::info!(
+            max_active = cfg.public_workers.as_ref().map_or(8, |p| p.max_active),
+            "public bucket sharing is ENABLED: published buckets are served anonymously, read-only"
+        );
+    }
     if workers.identity_check_active() {
         tracing::info!(
             ttl_secs = cfg.workers.identity_check.ttl_secs,
@@ -1302,6 +1468,7 @@ fn main() -> Result<()> {
         virtual_hosted_suffixes: cfg.server.virtual_hosted_suffixes.clone(),
         conn_limiter,
         usage: usage.clone(),
+        public_enabled: cfg.public_sharing.enabled,
     };
 
     let pingora_conf = ServerConf {

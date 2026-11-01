@@ -298,6 +298,18 @@ async fn invalidate(channel: &Channel, request: InvalidateRequest) -> Response<F
             );
             retired
         }
+        InvalidateTarget::PublicName { name, bucket_id } => {
+            channel.directory.invalidate_public_name(name).await;
+            let retired = channel.workers.retire_public_bucket(bucket_id).await;
+            tracing::info!(
+                public_name = name,
+                bucket_id,
+                workers_retired = retired,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "admind invalidated a public name"
+            );
+            retired
+        }
     };
     answer(StatusCode::OK, &InvalidateResponse { workers_retired })
 }
@@ -415,6 +427,10 @@ mod tests {
         async fn invalidate_uid(&self, uid: u32) {
             self.0.lock().unwrap().push(format!("uid:{uid}"));
         }
+
+        async fn invalidate_public_name(&self, name: &str) {
+            self.0.lock().unwrap().push(format!("public:{name}"));
+        }
     }
 
     fn channel_for(directory: Arc<dyn Directory>) -> Channel {
@@ -428,13 +444,20 @@ mod tests {
         .unwrap();
         Channel {
             browse: None,
-            workers: WorkerManager::new(workers, server, String::new(), Arc::clone(&directory)),
+            workers: WorkerManager::new(
+                workers,
+                server,
+                String::new(),
+                Arc::clone(&directory),
+                Default::default(),
+            ),
             directory,
             usage: Arc::new(UsageCounts::new()),
             facts: ProxyFacts {
-                endpoint:         None,
-                region:           "us-east-1".into(),
-                propagation_secs: 120,
+                endpoint:               None,
+                region:                 "us-east-1".into(),
+                propagation_secs:       120,
+                public_sharing_enabled: false,
             },
         }
     }
@@ -463,6 +486,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalidating_a_public_name_drops_its_cache_entry_and_names_the_bucket() {
+        let directory = Arc::new(Invalidated::default());
+        let channel = channel_for(directory.clone());
+
+        let (status, answer): (_, InvalidateResponse) = answered(
+            invalidate(&channel, InvalidateRequest::for_public_name("k3x9v2-data", "b1")).await,
+        )
+        .await;
+        assert_eq!((status, answer.workers_retired), (StatusCode::OK, 0));
+        assert_eq!(directory.0.lock().unwrap().as_slice(), ["public:k3x9v2-data"]);
+    }
+
+    #[tokio::test]
     async fn invalidating_a_person_reaches_the_directory_by_uid_and_nothing_else() {
         let directory = Arc::new(Invalidated::default());
         let channel = channel_for(directory.clone());
@@ -474,8 +510,31 @@ mod tests {
 
         // Both, or neither: refused before anything is dropped.
         for bad in [
-            InvalidateRequest { access_key: Some("AKIA1".into()), uid: Some(1000) },
-            InvalidateRequest { access_key: None, uid: None },
+            InvalidateRequest {
+                access_key:       Some("AKIA1".into()),
+                uid:              Some(1000),
+                public_name:      None,
+                public_bucket_id: None,
+            },
+            InvalidateRequest {
+                access_key:       None,
+                uid:              None,
+                public_name:      None,
+                public_bucket_id: None,
+            },
+            // A public name without its bucket id, and the other way round.
+            InvalidateRequest {
+                access_key:       None,
+                uid:              None,
+                public_name:      Some("k3x9v2-data".into()),
+                public_bucket_id: None,
+            },
+            InvalidateRequest {
+                access_key:       None,
+                uid:              None,
+                public_name:      None,
+                public_bucket_id: Some("b1".into()),
+            },
         ] {
             let (status, error): (_, CtlError) = answered(invalidate(&channel, bad).await).await;
             assert_eq!((status, error.code), (StatusCode::BAD_REQUEST, ErrorCode::BadRequest));

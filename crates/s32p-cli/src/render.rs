@@ -342,6 +342,7 @@ fn via(source: &NameSource) -> String {
     match source {
         NameSource::Owner => "owner".to_string(),
         NameSource::Alias => "your alias".to_string(),
+        NameSource::Public => "public".to_string(),
         NameSource::Grant { principal: Principal::Uid { .. } } => "shared with you".to_string(),
         NameSource::Grant { principal: Principal::GroupName { name } } => format!("group {name}"),
         NameSource::Grant { principal: Principal::AccessKey { access_key } } => {

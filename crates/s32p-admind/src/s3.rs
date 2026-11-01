@@ -96,9 +96,10 @@ mod tests {
     #[tokio::test]
     async fn the_proxys_answer_is_passed_on_whole() {
         let answer = answered(knowing(Some(ProxyFacts {
-            endpoint:         Some("https://s3.example.invalid".into()),
-            region:           "eu-central-1".into(),
-            propagation_secs: 120,
+            endpoint:               Some("https://s3.example.invalid".into()),
+            region:                 "eu-central-1".into(),
+            propagation_secs:       120,
+            public_sharing_enabled: false,
         })))
         .await;
         assert_eq!(answer.endpoint.as_deref(), Some("https://s3.example.invalid"));
@@ -112,9 +113,10 @@ mod tests {
         // `server.public_endpoint`: the region and the wait are still worth
         // having, and the page fills in what it can.
         let answer = answered(knowing(Some(ProxyFacts {
-            endpoint:         None,
-            region:           "us-east-1".into(),
-            propagation_secs: 90,
+            endpoint:               None,
+            region:                 "us-east-1".into(),
+            propagation_secs:       90,
+            public_sharing_enabled: false,
         })))
         .await;
         assert_eq!(answer.endpoint, None);

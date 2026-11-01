@@ -175,9 +175,16 @@ pub struct UidStatResponse {
 #[serde(deny_unknown_fields)]
 pub struct InvalidateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub access_key: Option<String>,
+    pub access_key:       Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub uid:        Option<u32>,
+    pub uid:              Option<u32>,
+    /// A public name whose cached resolution is stale (companion §17.4), sent
+    /// with the `public_bucket_id` of the worker(s) to retire. Sent by a
+    /// publish, rotation, suffix change or unpublish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_name:      Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_bucket_id: Option<String>,
 }
 
 /// What an [`InvalidateRequest`] names, once it is known to name one thing.
@@ -185,26 +192,50 @@ pub struct InvalidateRequest {
 pub enum InvalidateTarget<'a> {
     AccessKey(&'a str),
     Uid(u32),
+    PublicName { name: &'a str, bucket_id: &'a str },
 }
 
 impl InvalidateRequest {
     pub fn for_access_key(access_key: &str) -> Self {
-        Self { access_key: Some(access_key.to_string()), uid: None }
+        Self {
+            access_key:       Some(access_key.to_string()),
+            uid:              None,
+            public_name:      None,
+            public_bucket_id: None,
+        }
     }
 
     pub fn for_uid(uid: u32) -> Self {
-        Self { access_key: None, uid: Some(uid) }
+        Self {
+            access_key:       None,
+            uid:              Some(uid),
+            public_name:      None,
+            public_bucket_id: None,
+        }
+    }
+
+    pub fn for_public_name(name: &str, bucket_id: &str) -> Self {
+        Self {
+            access_key:       None,
+            uid:              None,
+            public_name:      Some(name.to_string()),
+            public_bucket_id: Some(bucket_id.to_string()),
+        }
     }
 
     /// The one thing this names, or why it names none. An empty key names
     /// nothing: invalidating it would do nothing, and silently.
     pub fn target(&self) -> Result<InvalidateTarget<'_>, &'static str> {
-        match (self.access_key.as_deref(), self.uid) {
-            (Some(""), None) => Err("access_key must not be empty"),
-            (Some(key), None) => Ok(InvalidateTarget::AccessKey(key)),
-            (None, Some(uid)) => Ok(InvalidateTarget::Uid(uid)),
-            (Some(_), Some(_)) => Err("name an access_key or a uid, not both"),
-            (None, None) => Err("name an access_key or a uid"),
+        match (self.access_key.as_deref(), self.uid, self.public_name.as_deref()) {
+            (Some(""), None, None) => Err("access_key must not be empty"),
+            (Some(key), None, None) => Ok(InvalidateTarget::AccessKey(key)),
+            (None, Some(uid), None) => Ok(InvalidateTarget::Uid(uid)),
+            (None, None, Some(name)) => match self.public_bucket_id.as_deref() {
+                _ if name.is_empty() => Err("public_name must not be empty"),
+                Some("") | None => Err("a public name needs its bucket id"),
+                Some(bucket_id) => Ok(InvalidateTarget::PublicName { name, bucket_id }),
+            },
+            _ => Err("name one of access_key, uid, public_name"),
         }
     }
 }
@@ -377,12 +408,19 @@ pub struct ProxyFacts {
     /// by the operator or left out; left out, the portal says it does not know
     /// rather than printing an address that looks ready and fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub endpoint:         Option<String>,
+    pub endpoint:               Option<String>,
     /// `server.region` — what a client signs for.
-    pub region:           String,
+    pub region:                 String,
     /// How long a change the proxy is not told about takes to reach it: the
     /// directory cache's TTL for buckets plus the reconciler's interval and its
     /// grace. `admind` configures the same figure as a fallback for where there
     /// is no channel, and prefers this one.
-    pub propagation_secs: u32,
+    pub propagation_secs:       u32,
+    /// Whether this proxy serves published buckets anonymously at all
+    /// (`public_sharing.enabled`, companion §17.7). The proxy enforces its own
+    /// copy; `admind` reads this one so it can refuse to serve the publish
+    /// routes when the switch is off. Documents from before the field read as
+    /// `false`.
+    #[serde(default)]
+    pub public_sharing_enabled: bool,
 }
