@@ -168,6 +168,42 @@ pub struct BucketDoc {
     /// is used as a tie-break, because they demonstrably predate it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<i64>,
+    /// Anonymous read-only publication of this bucket (companion §17). `None`
+    /// is not public. The public name is an **external alias only**: it appears
+    /// in no per-user view, and its claim lives in a *global* namespace
+    /// (`index/public_name/`), unlike the canonical name's per-owner one.
+    ///
+    /// A proxy older than this field ignores it, and so serves nothing
+    /// anonymously: an old proxy simply has no public path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public:     Option<PublicDoc>,
+}
+
+/// A bucket published for anonymous read (companion §17.2): the external name
+/// it is served under, and who published it and when.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicDoc {
+    /// `<random-prefix>-<suffix>`, a valid bucket name — the address anonymous
+    /// clients use. Held to `validate_bucket_name` at every ingestion point,
+    /// like `share_as` and aliases, because it is staged as the public worker's
+    /// directory name.
+    pub name:         String,
+    /// Unix seconds at publication, or at the last re-publication (rotation or
+    /// suffix change re-stamps it).
+    pub published_at: i64,
+    /// The username that published it, recorded as `created_by` records one.
+    pub published_by: String,
+}
+
+/// What the proxy resolves one public name to: the single bucket served under
+/// it, read-only, as its owner. Never a per-user view — an anonymous caller has
+/// no user, so there are no ranks to resolve against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicBucketView {
+    pub bucket_id:   String,
+    pub public_name: String,
+    pub owner_uid:   Option<u32>,
+    pub data_path:   String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -488,5 +524,35 @@ mod tests {
             BrowseGrant::Browse < BrowseGrant::BrowseRegister,
             "registering is the wider grant"
         );
+    }
+
+    const BEFORE_PUBLIC: &str = r#"{"id":"b1","name":"data","data_path":"/data/b1","acl":[],"owner_uid":1000,"created_at":1700000000}"#;
+
+    #[test]
+    fn a_bucket_from_before_the_public_field_is_private_and_written_back_so() {
+        let doc: BucketDoc = serde_json::from_str(BEFORE_PUBLIC).unwrap();
+        assert_eq!(doc.public, None);
+        assert_eq!(
+            serde_json::to_string(&doc).unwrap(),
+            BEFORE_PUBLIC,
+            "an old proxy reading the rewritten document is none the wiser"
+        );
+    }
+
+    #[test]
+    fn a_publication_round_trips() {
+        let doc = BucketDoc {
+            public: Some(PublicDoc {
+                name:         "k3x9v2-data".into(),
+                published_at: 1_700_000_100,
+                published_by: "alice".into(),
+            }),
+            ..serde_json::from_str(BEFORE_PUBLIC).unwrap()
+        };
+        let json = serde_json::to_value(&doc).unwrap();
+        assert_eq!(json["public"]["name"], "k3x9v2-data");
+        assert_eq!(json["public"]["published_by"], "alice");
+        let back: BucketDoc = serde_json::from_value(json).unwrap();
+        assert_eq!(back.public, doc.public);
     }
 }

@@ -8,9 +8,12 @@ use s32p_support::utils::trim_slashes;
 use crate::{
     directory::{
         AliasDoc, BrowseRootDirectory, BrowseRootDoc, BrowseRootView, BucketDoc, Directory,
-        PersonDirectory, UserDoc,
+        PersonDirectory, PublicBucketView, UserDoc,
         browse::{BrowseIndexDoc, browse_roots_visible, validate_browse_root_id},
-        layout::{DirectoryLayout, IndexDoc, validate_access_key, validate_group_name},
+        layout::{
+            DirectoryLayout, IndexDoc, NameClaimDoc, validate_access_key, validate_bucket_name,
+            validate_group_name,
+        },
         nss,
         resolve::{Caller, Candidate, Resolved, effective_grant, resolve_visible},
     },
@@ -73,6 +76,42 @@ impl Directory for OpenBaoDirectory {
         let groups = nss::groups_for_user(&user.username, user.gid).await?;
         let resolved = self.resolve_for(Some(access_key), user.uid, groups).await?;
         Ok(resolved.scoped(user.scope.as_deref()))
+    }
+
+    async fn public_bucket_by_name(&self, name: &str) -> Result<Option<PublicBucketView>> {
+        // The name arrives from a client's Host or path and becomes a KV path
+        // segment. A name that cannot be a bucket name cannot be a public name,
+        // so it is answered as one that is not published, without a request —
+        // same rule as `user_by_access_key`.
+        if validate_bucket_name(name).is_err() {
+            return Ok(None);
+        }
+        let Some(claim) = self
+            .client
+            .kv2_read_opt::<NameClaimDoc>(&self.kv_mount, &self.layout.idx_public_name(name))
+            .await?
+        else {
+            return Ok(None);
+        };
+        // A stale claim (the bucket was unpublished, or renamed, between the
+        // claim write and the document write) names a bucket that does not
+        // corroborate it: skipped, as a stale grant index entry is.
+        let Some(bucket) = self
+            .client
+            .kv2_read_opt::<BucketDoc>(&self.kv_mount, &self.layout.bucket(&claim.bucket_id))
+            .await?
+        else {
+            return Ok(None);
+        };
+        match bucket.public {
+            Some(public) if public.name == name => Ok(Some(PublicBucketView {
+                bucket_id:   bucket.id,
+                public_name: public.name,
+                owner_uid:   bucket.owner_uid,
+                data_path:   bucket.data_path,
+            })),
+            _ => Ok(None),
+        }
     }
 }
 

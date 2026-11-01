@@ -8,10 +8,10 @@ use async_trait::async_trait;
 
 use crate::directory::{
     BrowseRootDirectory, BrowseRootDoc, BrowseRootView, BucketDoc, Directory, PersonDirectory,
-    Principal, UserDoc,
+    Principal, PublicBucketView, UserDoc,
     browse::{browse_roots_visible, check_browse_names_unique, normalize_browse_acl},
     file::{DirectoryFileV1, parse_directory_yaml_str},
-    layout::normalize_acl,
+    layout::{normalize_acl, validate_bucket_name},
     nss,
     resolve::{Caller, Candidate, Resolved, effective_grant, resolve_visible},
 };
@@ -271,6 +271,24 @@ impl Directory for YamlDirectory {
         Ok(self
             .resolve_for(Some(access_key), user.uid, groups)
             .scoped(user.scope.as_deref()))
+    }
+
+    async fn public_bucket_by_name(&self, name: &str) -> Result<Option<PublicBucketView>> {
+        // The YAML loader validates every public name, so a name that fails the
+        // bucket-name rule cannot be here; this is the read-side guard for a
+        // hand-built document.
+        if validate_bucket_name(name).is_err() {
+            return Ok(None);
+        }
+        Ok(self.buckets.values().find_map(|b| {
+            let public = b.public.as_ref()?;
+            (public.name == name).then(|| PublicBucketView {
+                bucket_id:   b.id.clone(),
+                public_name: public.name.clone(),
+                owner_uid:   b.owner_uid,
+                data_path:   b.data_path.clone(),
+            })
+        }))
     }
 }
 
@@ -629,6 +647,7 @@ mod tests {
             acl:        vec![],
             owner_uid:  None,
             created_at: None,
+            public:     None,
         };
         let s = serde_yaml::to_string(&doc).unwrap();
         for field in ["created_at", "owner_uid"] {

@@ -276,6 +276,7 @@ impl OneBucket {
             acl:        self.0.lock().unwrap().clone(),
             owner_uid:  Some(unsafe { libc::getuid() }),
             created_at: None,
+            public:     None,
         }
     }
 }

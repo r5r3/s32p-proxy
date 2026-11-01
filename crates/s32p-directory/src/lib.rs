@@ -15,9 +15,10 @@ pub use directory::{
     },
     layout,
     layout::{
-        DirectoryLayout, IndexDoc, KeyIndexDoc, check_owned_names_unique, inherit_acl_created_at,
-        normalize_acl, owned_name_conflicts, principal_key, validate_access_key, validate_acl,
-        validate_bucket_id, validate_bucket_name, validate_principal,
+        DirectoryLayout, IndexDoc, KeyIndexDoc, check_owned_names_unique,
+        check_public_names_unique, inherit_acl_created_at, normalize_acl, owned_name_conflicts,
+        principal_key, public_name_conflicts, validate_access_key, validate_acl,
+        validate_bucket_id, validate_bucket_name, validate_principal, validate_public_doc,
     },
     openbao, posix_groups, posix_users, resolve,
     resolve::{
@@ -27,7 +28,8 @@ pub use directory::{
     types,
     types::{
         AccessLevel, AclEntry, AliasDoc, BrowseAclEntry, BrowseGrant, BrowseRootDoc,
-        BrowseRootView, BucketDoc, BucketView, KeyKind, Principal, UserDoc, now_unix,
+        BrowseRootView, BucketDoc, BucketView, KeyKind, Principal, PublicBucketView, PublicDoc,
+        UserDoc, now_unix,
     },
     yaml,
 };

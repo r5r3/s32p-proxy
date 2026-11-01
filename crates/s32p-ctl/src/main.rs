@@ -2192,6 +2192,7 @@ async fn async_main() -> Result<()> {
                             acl,
                             owner_uid: None,
                             created_at: Some(s32p_directory::now_unix()),
+                            public: None,
                         };
                         admin.upsert_bucket(bucket).await?;
                         println!("ok");
@@ -2221,6 +2222,7 @@ async fn async_main() -> Result<()> {
                         acl,
                         owner_uid: None,
                         created_at: Some(s32p_directory::now_unix()),
+                        public: None,
                     };
                     yaml_bucket_upsert(&mut doc, bucket);
                     save_directory_yaml_file(path.to_str().unwrap(), &doc)?;
@@ -2953,6 +2955,7 @@ mod tests {
             acl,
             owner_uid: None,
             created_at: None,
+            public: None,
         }
     }
 
@@ -3103,6 +3106,7 @@ mod tests {
             acl:        vec![],
             owner_uid:  owner,
             created_at: None,
+            public:     None,
         };
         let buckets =
             [bucket("mine", Some(1000)), bucket("gone", Some(4242)), bucket("operators", None)];

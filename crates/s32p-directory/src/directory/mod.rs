@@ -27,7 +27,7 @@ pub use resolve::{
 };
 pub use types::{
     AccessLevel, AclEntry, AliasDoc, BrowseAclEntry, BrowseGrant, BrowseRootDoc, BrowseRootView,
-    BucketDoc, BucketView, KeyKind, Principal, UserDoc, now_unix,
+    BucketDoc, BucketView, KeyKind, Principal, PublicBucketView, PublicDoc, UserDoc, now_unix,
 };
 
 #[async_trait]
@@ -54,6 +54,21 @@ pub trait Directory: Send + Sync {
     /// was made or withdrawn. The keys themselves are not touched: a share
     /// changes no credential. Nothing by default, as above.
     async fn invalidate_uid(&self, _uid: u32) {}
+
+    /// Resolve one public name to the bucket served under it anonymously
+    /// (companion §17.4). `Ok(None)` when nothing is published under that
+    /// name. This is the proxy's anonymous path, so it belongs to this trait
+    /// and its cache — not to `PersonDirectory`, which has no anonymous caller.
+    ///
+    /// A name that cannot be a bucket name cannot be a public name, and is
+    /// answered `Ok(None)` without a request, as a key that cannot exist is.
+    async fn public_bucket_by_name(&self, name: &str) -> Result<Option<PublicBucketView>>;
+
+    /// Forget what is held for `name`'s public resolution, so the next read
+    /// asks the backend again. `s32p-admind` calls this over the proxy's
+    /// channel after a publish, rotation or unpublish, in place of waiting out
+    /// a TTL. Nothing by default, as above.
+    async fn invalidate_public_name(&self, _name: &str) {}
 }
 
 /// A **person's** view: every bucket a uid can see, whichever of their

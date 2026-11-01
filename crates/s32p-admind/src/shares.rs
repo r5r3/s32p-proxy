@@ -857,6 +857,7 @@ mod tests {
             }],
             owner_uid:  Some(owner),
             created_at: Some(1),
+            public:     None,
         }
     }
 

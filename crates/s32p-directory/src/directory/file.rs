@@ -66,6 +66,13 @@ impl DirectoryFileV1 {
                 .with_context(|| format!("bucket id {}", b.id))?;
             crate::directory::layout::validate_acl(&b.acl)
                 .with_context(|| format!("bucket {} ({})", b.id, b.name))?;
+            // The public name is staged as the public worker's directory name
+            // and served to anonymous S3 clients, so it is held to exactly the
+            // same rules as a canonical name (companion §17.2).
+            if let Some(public) = &b.public {
+                crate::directory::layout::validate_public_doc(public)
+                    .with_context(|| format!("bucket {} ({})", b.id, b.name))?;
+            }
         }
         for root in &self.browse_roots {
             crate::directory::browse::validate_browse_root(root)?;
@@ -235,6 +242,41 @@ buckets:
         const SRC: &str = "version: 1\nbrowse_roots:\n  - id: scratch\n    name: scratch\n    path: /scratch\n    acl: [{principal: {type: access_key, access_key: alice}, grant: browse}]\n";
         let shown = format!("{:#}", parse_directory_yaml_str(SRC).unwrap_err());
         assert!(shown.contains("browse root scratch") && shown.contains("access key"), "{shown}");
+    }
+
+    #[test]
+    fn a_public_name_in_a_hand_edited_document_is_rejected_and_a_good_one_round_trips() {
+        // The public name is the anonymous address and is staged as a
+        // directory name; the loader is the trust boundary for a hand-editable
+        // backend, so it enforces the bucket-name rules here (§17.2).
+        const BAD: &str = r#"
+version: 1
+users: []
+buckets:
+  - id: b1
+    name: data
+    data_path: /d
+    public: {name: "../UP PER", published_at: 1700000000, published_by: alice}
+"#;
+        let err = parse_directory_yaml_str(BAD).expect_err("a bad public name must be rejected");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("bucket b1"), "the error should name the bucket: {msg}");
+        assert!(msg.contains("public name"), "and the field: {msg}");
+
+        const GOOD: &str = r#"
+version: 1
+users: []
+buckets:
+  - id: b1
+    name: data
+    data_path: /d
+    public: {name: "k3x9v2-data", published_at: 1700000000, published_by: alice}
+"#;
+        let doc = parse_directory_yaml_str(GOOD).expect("a well-formed public name parses");
+        let public = doc.buckets[0].public.as_ref().unwrap();
+        assert_eq!((public.name.as_str(), public.published_by.as_str()), ("k3x9v2-data", "alice"));
+        let again = parse_directory_yaml_str(&render_directory_yaml_string(&doc).unwrap()).unwrap();
+        assert_eq!(again.buckets[0].public, doc.buckets[0].public, "and round-trips");
     }
 
     #[test]

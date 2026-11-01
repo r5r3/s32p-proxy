@@ -464,6 +464,7 @@ mod tests {
             acl,
             owner_uid: None,
             created_at,
+            public: None,
         }
     }
     fn owned(

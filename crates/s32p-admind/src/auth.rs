@@ -587,6 +587,13 @@ mod tests {
         ) -> anyhow::Result<s32p_directory::Resolved> {
             std::future::pending().await
         }
+
+        async fn public_bucket_by_name(
+            &self,
+            _: &str,
+        ) -> anyhow::Result<Option<s32p_directory::PublicBucketView>> {
+            Ok(None)
+        }
     }
 
     fn amz_now() -> (String, String) {

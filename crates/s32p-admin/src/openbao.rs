@@ -12,15 +12,16 @@ use s32p_directory::{
         },
         layout::{
             DirectoryLayout, IndexDoc, KeyIndexDoc, NameClaimDoc, OPERATOR_NAMESPACE,
-            check_owned_names_unique, normalize_acl, principal_key, validate_bucket_id,
-            validate_bucket_name, validate_group_name,
+            check_owned_names_unique, check_public_names_unique, normalize_acl, principal_key,
+            validate_bucket_id, validate_bucket_name, validate_group_name, validate_public_doc,
         },
     },
     now_unix,
     openbao_client::{CasOutcome, OpenBaoClient, build_openbao_http_client},
     parse_directory_yaml_str, render_directory_yaml_string,
     types::{
-        AccessLevel, AclEntry, AliasDoc, BrowseGrant, BrowseRootDoc, BucketDoc, Principal, UserDoc,
+        AccessLevel, AclEntry, AliasDoc, BrowseGrant, BrowseRootDoc, BucketDoc, Principal,
+        PublicDoc, UserDoc,
     },
 };
 use s32p_support::utils::trim_slashes;
@@ -38,6 +39,18 @@ enum NameClaim {
     HeldByOther(String),
     /// Held when we wrote, gone when we read it back.
     Vanished,
+}
+
+/// What publishing or re-publishing a bucket did (companion §17.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PublicWrite {
+    /// The bucket was not public; it is now, under `name`.
+    Published { name: String },
+    /// It was public under `old`; it is now public under `name` (a suffix
+    /// change or a prefix rotation).
+    Renamed { old: String, name: String },
+    /// It was already public under this name; nothing was written.
+    Unchanged,
 }
 
 /// Why a claim has nothing behind it any more.
@@ -265,6 +278,53 @@ struct ClaimRow {
     bucket_id:  String,
     /// From the directory's clock; `None` if it reported none.
     created_at: Option<i64>,
+}
+
+/// One public-name claim as the index holds it, for the repair pass.
+struct PublicClaimRow {
+    name:       String,
+    bucket_id:  String,
+    /// From the directory's clock; `None` if it reported none.
+    created_at: Option<i64>,
+}
+
+/// A public-name claim no bucket backs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicStaleClaim {
+    pub name:      String,
+    pub bucket_id: String,
+    pub reason:    StaleReason,
+}
+
+/// What one reconcile pass over the public-name index found, and did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PublicNameIndexReport {
+    /// Public buckets with no claim on their public name. Written on a write run.
+    pub missing:        Vec<(String, String)>,
+    pub claims_written: usize,
+    /// Claims with no bucket behind them. Deleted on a write run.
+    pub stale:          Vec<PublicStaleClaim>,
+    pub claims_removed: usize,
+    /// Claims that look stale but are younger than the grace period, so they
+    /// were left alone: a publish between its two writes looks exactly like an
+    /// abandoned claim.
+    pub too_young:      usize,
+    /// Two buckets published under one public name, as `(name, bucket_id, the
+    /// bucket the claim names)`. No repair can settle which keeps it.
+    pub duplicates:     Vec<(String, String, String)>,
+}
+
+impl PublicNameIndexReport {
+    /// Whether the index and the documents disagree at all.
+    pub fn is_clean(&self) -> bool {
+        self.missing.is_empty() && self.stale.is_empty() && self.duplicates.is_empty()
+    }
+
+    /// Whether anything is left for another pass: the exit-code condition for
+    /// the CLI.
+    pub fn outstanding(&self, wrote: bool) -> bool {
+        if wrote { self.too_young > 0 || !self.duplicates.is_empty() } else { !self.is_clean() }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1083,6 +1143,47 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         Ok(())
     }
 
+    /// Try to record `bucket_id` as the holder of the **public** name `name`
+    /// (companion §17.2). Same CAS-claim shape as [`Self::claim_name`], but in
+    /// the global public namespace: a public name is the address anonymous
+    /// clients use, so unlike a canonical name it is unique across *all*
+    /// buckets, and a name held by another bucket is always a refusal.
+    async fn claim_public_name(&self, name: &str, bucket_id: &str) -> Result<NameClaim> {
+        let path = self.layout.idx_public_name(name);
+        let doc = NameClaimDoc { bucket_id: bucket_id.to_string() };
+
+        for _ in 0..CLAIM_ATTEMPTS {
+            match self.client.kv2_write_cas(&self.kv_mount, &path, &doc, 0).await? {
+                CasOutcome::Written => return Ok(NameClaim::Claimed),
+                CasOutcome::Conflict => {
+                    match self.kv_get_opt::<NameClaimDoc>(&path).await? {
+                        Some(held) if held.bucket_id == bucket_id => {
+                            return Ok(NameClaim::AlreadyOurs);
+                        }
+                        Some(held) => return Ok(NameClaim::HeldByOther(held.bucket_id)),
+                        // Claimed and released between our write and our read.
+                        None => continue,
+                    }
+                }
+            }
+        }
+        Ok(NameClaim::Vanished)
+    }
+
+    /// Drop a public-name claim, but only if it still points at `bucket_id` —
+    /// the same guard as [`Self::release_name`], so a late unpublish cannot
+    /// free a name somebody else has since taken.
+    async fn release_public_name(&self, name: &str, bucket_id: &str) -> Result<()> {
+        let path = self.layout.idx_public_name(name);
+        match self.kv_get_opt::<NameClaimDoc>(&path).await? {
+            Some(held) if held.bucket_id == bucket_id => {
+                self.kv_delete_metadata(&path).await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Enforce the claim for a bucket that is being created, renamed, or having
     /// its owner changed.
     ///
@@ -1143,6 +1244,7 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             // arrives with self-service registration and `bucket set-owner`.
             owner_uid: None,
             created_at: Some(s32p_directory::now_unix()),
+            public: None,
         };
         self.create_new_bucket(bucket).await?;
         Ok(id)
@@ -1184,6 +1286,7 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             acl,
             owner_uid: Some(owner_uid),
             created_at: Some(s32p_directory::now_unix()),
+            public: None,
         })
         .await?;
         Ok(Some(id))
@@ -1343,6 +1446,10 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             bucket.acl = s32p_directory::inherit_acl_created_at(&old.acl, bucket.acl);
         }
         bucket.acl = normalize_acl(bucket.acl);
+        if let Some(public) = &bucket.public {
+            validate_public_doc(public)
+                .with_context(|| format!("bucket {} ({})", bucket.id, bucket.name))?;
+        }
 
         // 1. The name. Claimed on every write, not only on a rename, so a write
         // also repairs a claim an interruption lost.
@@ -1350,6 +1457,30 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             .as_ref()
             .is_none_or(|(old, _)| old.name != bucket.name || old.owner_uid != bucket.owner_uid);
         let claimed_now = self.reserve_name(bucket.owner_uid, &bucket.name, &bucket.id).await?;
+
+        // 1b. The public name, same shape: claimed on every write that changes
+        // it, in the global public index (companion §17.2). A name held by
+        // another bucket is always a refusal — the public namespace has no
+        // per-owner scoping to soften it.
+        let cur_public = bucket.public.as_ref().map(|p| p.name.as_str());
+        let public_changed = stored
+            .as_ref()
+            .is_none_or(|(old, _)| old.public.as_ref().map(|p| p.name.as_str()) != cur_public);
+        let claimed_public_now = match &bucket.public {
+            Some(public) if public_changed => {
+                match self.claim_public_name(&public.name, &bucket.id).await? {
+                    NameClaim::Claimed => true,
+                    NameClaim::AlreadyOurs | NameClaim::Vanished => false,
+                    NameClaim::HeldByOther(holder) => {
+                        return Err(anyhow!(
+                            "public name {:?} is already published by bucket {holder}",
+                            public.name
+                        ));
+                    }
+                }
+            }
+            _ => false,
+        };
 
         // 2. Grants added. Diffed on the principals themselves, never on a
         // parsed `principal_key` string: the string form needs a catch-all arm,
@@ -1389,6 +1520,9 @@ path "{kv_mount}/metadata/{prefix}/*" {{
                 self.release_name_unless_used(bucket.owner_uid, &bucket.name, &bucket.id)
                     .await?;
             }
+            if claimed_public_now && let Some(public) = &bucket.public {
+                self.release_public_name(&public.name, &bucket.id).await?;
+            }
             return Ok(CasOutcome::Conflict);
         }
 
@@ -1411,6 +1545,14 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             if !new_by_key.contains_key(key) {
                 self.index_remove_bucket(principal, &bucket.id).await?;
             }
+        }
+        // 4c. The public name given up, once the document that no longer uses
+        // it is the stored one. Guarded on the holder, so a rotation that
+        // finished between the two writes keeps its claim.
+        if let Some((old, _)) = stored.as_ref().filter(|_| public_changed)
+            && let Some(old_public) = &old.public
+        {
+            self.release_public_name(&old_public.name, &bucket.id).await?;
         }
         if let Some((old, _)) = stored.filter(|_| renamed) {
             self.release_name_unless_used(old.owner_uid, &old.name, &bucket.id).await?;
@@ -1500,6 +1642,9 @@ path "{kv_mount}/metadata/{prefix}/*" {{
                 self.index_remove_bucket(&e.principal, bid).await?;
             }
             self.release_name(bucket.owner_uid, &bucket.name, bid).await?;
+            if let Some(public) = &bucket.public {
+                self.release_public_name(&public.name, bid).await?;
+            }
             return Ok(Some(bucket));
         }
         Err(anyhow!("bucket {bid} kept changing while it was being deleted; try again"))
@@ -1648,6 +1793,74 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             }
         }
         Ok(out)
+    }
+
+    /* --------------------------- Public buckets --------------------------- */
+
+    /// Publish `bucket_id` under `public_name`, or re-publish it under a new
+    /// one (suffix change or prefix rotation, companion §17.2). The name is
+    /// claimed in the global public index by the write itself
+    /// ([`Self::write_bucket`]); a name another bucket holds is refused there.
+    ///
+    /// `published_by` is recorded on the document, as `created_by` records a
+    /// registration. Re-publishing re-stamps `published_at`.
+    pub async fn set_bucket_public(
+        &self,
+        bucket_id: &str,
+        public_name: &str,
+        published_by: &str,
+    ) -> Result<PublicWrite> {
+        validate_bucket_name(public_name).context("public name")?;
+        let mut outcome = PublicWrite::Unchanged;
+        let found = self
+            .modify_bucket(bucket_id, |bucket| {
+                let new = PublicDoc {
+                    name:         public_name.to_string(),
+                    published_at: now_unix(),
+                    published_by: published_by.to_string(),
+                };
+                match &bucket.public {
+                    Some(cur) if cur.name == new.name => {
+                        outcome = PublicWrite::Unchanged;
+                        Ok(false)
+                    }
+                    old => {
+                        outcome = match old {
+                            Some(old) => PublicWrite::Renamed {
+                                old:  old.name.clone(),
+                                name: new.name.clone(),
+                            },
+                            None => PublicWrite::Published { name: new.name.clone() },
+                        };
+                        bucket.public = Some(new);
+                        Ok(true)
+                    }
+                }
+            })
+            .await?;
+        match found {
+            None => Err(anyhow!("bucket not found: {}", bucket_id.trim())),
+            Some(_) => Ok(outcome),
+        }
+    }
+
+    /// Withdraw a bucket's publication. `false` if it was not public. The
+    /// claim in the public index is released by the same write.
+    pub async fn clear_bucket_public(&self, bucket_id: &str) -> Result<bool> {
+        let mut removed = false;
+        let found = self
+            .modify_bucket(bucket_id, |bucket| {
+                removed = bucket.public.is_some();
+                if removed {
+                    bucket.public = None;
+                }
+                Ok(removed)
+            })
+            .await?;
+        if found.is_none() {
+            return Err(anyhow!("bucket not found: {}", bucket_id.trim()));
+        }
+        Ok(removed)
     }
 
     /* ----------------------------- Browse roots ----------------------------- */
@@ -2049,6 +2262,143 @@ path "{kv_mount}/metadata/{prefix}/*" {{
         Ok(report)
     }
 
+    /* ------------------------ Public-name index ------------------------ */
+
+    /// Every public-name claim as the index holds it, for a repair pass.
+    async fn list_public_name_claims(&self) -> Result<Vec<PublicClaimRow>> {
+        let mut out = Vec::new();
+        let Some(names) = self.kv_list_opt(&self.layout.idx_public_name_root()).await? else {
+            return Ok(out);
+        };
+        for name in names {
+            let name = name.trim_end_matches('/').to_string();
+            if name.is_empty() {
+                continue;
+            }
+            // A name that cannot be a bucket name could never have been
+            // claimed (writes validate); skip rather than hand the KV client
+            // an unsafe segment.
+            if validate_bucket_name(&name).is_err() {
+                tracing::warn!(
+                    name = name.as_str(),
+                    "public name index holds an invalid name; skipping it"
+                );
+                continue;
+            }
+            let path = self.layout.idx_public_name(&name);
+            let read =
+                self.client.kv2_read_with_meta::<NameClaimDoc>(&self.kv_mount, &path).await?;
+            if let Some((doc, meta)) = read {
+                out.push(PublicClaimRow {
+                    name,
+                    bucket_id: doc.bucket_id,
+                    created_at: meta.created_at,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Make the public-name index agree with the bucket documents, in both
+    /// directions — the same job [`Self::reindex_names`] does for canonical
+    /// names, but over the one global namespace: claims nothing backs are
+    /// dropped once past the grace period, and public buckets with no claim
+    /// get one written. A public name claimed by two buckets is reported as a
+    /// duplicate; no repair can settle which of them keeps it.
+    ///
+    /// Idempotent, and safe to run against a live directory.
+    pub async fn reindex_public_names(
+        &self,
+        buckets: &[BucketDoc],
+        write: bool,
+        min_age_secs: i64,
+    ) -> Result<PublicNameIndexReport> {
+        let mut report = PublicNameIndexReport::default();
+
+        let by_id: HashMap<&str, &BucketDoc> = buckets.iter().map(|b| (b.id.as_str(), b)).collect();
+        let claims = self.list_public_name_claims().await?;
+        let now = now_unix();
+
+        // Pass 1: claims nothing backs.
+        let mut held: HashMap<String, String> = HashMap::new();
+        for row in claims {
+            let reason = match by_id.get(row.bucket_id.as_str()) {
+                None => Some(StaleReason::Vanished),
+                Some(b) => match &b.public {
+                    Some(p) if p.name == row.name => None,
+                    _ => Some(StaleReason::Moved),
+                },
+            };
+
+            let Some(reason) = reason else {
+                held.insert(row.name, row.bucket_id);
+                continue;
+            };
+
+            // Unknown age counts as too young, as in `reindex_names`: we cannot
+            // prove the claim is not a publish in flight.
+            let old_enough =
+                row.created_at.is_some_and(|at| now.saturating_sub(at) >= min_age_secs);
+            if !old_enough {
+                report.too_young += 1;
+                held.insert(row.name, row.bucket_id);
+                continue;
+            }
+
+            if write {
+                self.release_public_name(&row.name, &row.bucket_id).await?;
+                report.claims_removed += 1;
+            }
+            report.stale.push(PublicStaleClaim {
+                name: row.name,
+                bucket_id: row.bucket_id,
+                reason,
+            });
+        }
+
+        // Pass 2: public buckets with no claim on their public name.
+        for b in buckets {
+            let Some(public) = &b.public else { continue };
+            match held.get(&public.name) {
+                Some(holder) if holder == &b.id => continue,
+                Some(holder) => {
+                    report.duplicates.push((public.name.clone(), b.id.clone(), holder.clone()));
+                    continue;
+                }
+                None => {}
+            }
+
+            report.missing.push((public.name.clone(), b.id.clone()));
+            if !write {
+                continue;
+            }
+            match self.claim_public_name(&public.name, &b.id).await? {
+                NameClaim::Claimed => {
+                    report.claims_written += 1;
+                    held.insert(public.name.clone(), b.id.clone());
+                }
+                NameClaim::AlreadyOurs | NameClaim::Vanished => {
+                    held.insert(public.name.clone(), b.id.clone());
+                }
+                NameClaim::HeldByOther(holder) => {
+                    tracing::warn!(
+                        name = public.name.as_str(),
+                        bucket_id = b.id.as_str(),
+                        holder = holder.as_str(),
+                        "public name was claimed by another bucket while reindexing; leaving the \
+                         existing claim in place"
+                    );
+                    held.insert(public.name.clone(), holder);
+                }
+            }
+        }
+
+        report.missing.sort();
+        report.stale.sort_by(|a, b| a.name.cmp(&b.name));
+        report.duplicates.sort();
+        Ok(report)
+    }
+
     /// Make the key index agree with the key documents: every key named in its
     /// uid's index, and no entry naming anything else.
     ///
@@ -2318,6 +2668,11 @@ path "{kv_mount}/metadata/{prefix}/*" {{
             effective.insert(b.id.clone(), b.clone());
         }
         check_owned_names_unique(effective.values())
+            .context("the imported directory would not be resolvable")?;
+        // Public names are unique globally, so an import that publishes two
+        // buckets under one name is refused before the first write, as above.
+        // The claims themselves are made by each `upsert_bucket` below.
+        check_public_names_unique(effective.values())
             .context("the imported directory would not be resolvable")?;
 
         // Browse-root names likewise, which are unique among all roots.

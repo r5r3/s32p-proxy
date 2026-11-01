@@ -677,6 +677,7 @@ mod tests {
                     acl,
                     owner_uid: Some(owner_uid),
                     created_at: Some(1),
+                    public: None,
                 },
             );
             Ok(Some(id))
@@ -1167,6 +1168,7 @@ mod tests {
             acl:        vec![],
             owner_uid:  Some(BOB),
             created_at: Some(1),
+            public:     None,
         }]);
         let service = service_with(buckets, None, RegistrationConfig::default());
         let wrong = r#"{"password":"not the password"}"#;
@@ -1201,6 +1203,7 @@ mod tests {
             ],
             owner_uid:  Some(ALICE),
             created_at: Some(1),
+            public:     None,
         };
         let buckets = Memory::with(vec![shared]);
         let service = service_with(buckets.clone(), None, RegistrationConfig::default());
@@ -1234,6 +1237,7 @@ mod tests {
             acl:        vec![],
             owner_uid:  Some(ALICE),
             created_at: Some(1),
+            public:     None,
         };
         let theirs = BucketDoc { id: "b-theirs".into(), owner_uid: Some(BOB), ..mine.clone() };
         let operators = BucketDoc { id: "b-op".into(), owner_uid: None, ..mine.clone() };

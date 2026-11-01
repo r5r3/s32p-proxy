@@ -401,6 +401,13 @@ mod tests {
             Ok(Resolved { views: vec![], shadowed: vec![] })
         }
 
+        async fn public_bucket_by_name(
+            &self,
+            _name: &str,
+        ) -> Result<Option<s32p_directory::PublicBucketView>> {
+            Ok(None)
+        }
+
         async fn invalidate_access_key(&self, access_key: &str) {
             self.0.lock().unwrap().push(access_key.to_string());
         }

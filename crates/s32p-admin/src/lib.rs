@@ -3,10 +3,11 @@ pub mod versity_iam;
 pub mod yaml;
 
 pub use openbao::{
-    AppRoleCredentials, KeyIndexReport, NameIndexReport, OpenBaoAdmin, OpenBaoAuth, SetupResult,
-    StaleClaim, StaleKeyEntry, StaleKeyReason, StaleReason, put_grant,
+    AppRoleCredentials, KeyIndexReport, NameIndexReport, OpenBaoAdmin, OpenBaoAuth,
+    PublicNameIndexReport, PublicStaleClaim, PublicWrite, SetupResult, StaleClaim, StaleKeyEntry,
+    StaleKeyReason, StaleReason, put_grant,
 };
-pub use s32p_directory::types::{AccessLevel, AclEntry, BucketDoc, Principal, UserDoc};
+pub use s32p_directory::types::{AccessLevel, AclEntry, BucketDoc, Principal, PublicDoc, UserDoc};
 pub use yaml::{
     DirectoryFileV1, load_directory_yaml_file, parse_directory_yaml_str,
     render_directory_yaml_string, save_directory_yaml_file,

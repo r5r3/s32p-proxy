@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::directory::types::{AclEntry, BucketDoc, Principal};
+use crate::directory::types::{AclEntry, BucketDoc, Principal, PublicDoc};
 
 /// Allowed access-key principal: must start with `[A-Za-z0-9_]`, then up to 127
 /// more of `[A-Za-z0-9_.-]`. Same shape as [`GROUP_NAME_RE`], because access
@@ -296,6 +296,20 @@ impl DirectoryLayout {
         }
     }
 
+    /// The claim on one public name (companion §17.2). Unlike a canonical name,
+    /// the public namespace is **global**: a public name is the address
+    /// anonymous clients use, so two buckets may never share one. The random
+    /// prefix (§17.2) makes a collision practically impossible; the CAS claim
+    /// makes it impossible. Under `index/`, so an `import --replace` clears it.
+    pub fn idx_public_name(&self, name: &str) -> String {
+        self.join(&format!("index/public_name/{name}"))
+    }
+
+    /// Every public-name claim, for listing and repair.
+    pub fn idx_public_name_root(&self) -> String {
+        self.join("index/public_name")
+    }
+
     /// Every browse root's document (companion §9.2). A tree of its own: data
     /// resolution neither lists nor reads it, so a root never becomes a bucket.
     pub fn browse_roots_root(&self) -> String {
@@ -372,6 +386,61 @@ where
             (owner, name.to_string(), ids.into_iter().map(str::to_string).collect())
         })
         .collect()
+}
+
+/// A bucket's public document, held to the bucket-name rules at every
+/// ingestion point — the same reason `share_as` and aliases are
+/// (`validate_acl`): the public name is staged as the public worker's
+/// directory name and served to S3 clients, and the staging backstop fails
+/// the *whole* staging, not one bucket (§5).
+pub fn validate_public_doc(public: &PublicDoc) -> Result<()> {
+    validate_bucket_name(&public.name).context("public name")?;
+    Ok(())
+}
+
+/// Public names that would be claimed twice, as `(name, bucket_ids)` with the
+/// ids sorted. The public namespace is global, so — unlike
+/// [`owned_name_conflicts`] — two buckets with one public name is always a
+/// conflict, whatever their owners.
+pub fn public_name_conflicts<'a, I>(buckets: I) -> Vec<(String, Vec<String>)>
+where
+    I: IntoIterator<Item = &'a BucketDoc>,
+{
+    let mut by_name: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for b in buckets {
+        if let Some(public) = &b.public {
+            by_name.entry(public.name.as_str()).or_default().insert(b.id.as_str());
+        }
+    }
+    by_name
+        .into_iter()
+        .filter(|(_, ids)| ids.len() > 1)
+        .map(|(name, ids)| (name.to_string(), ids.into_iter().map(str::to_string).collect()))
+        .collect()
+}
+
+/// Refuse a set of buckets whose public names are not unique. Runs before the
+/// first write of a bulk import, as [`check_owned_names_unique`] does for
+/// canonical names: the refusal must arrive before part of the batch is
+/// applied, not in the middle of it.
+pub fn check_public_names_unique<'a, I>(buckets: I) -> Result<()>
+where
+    I: IntoIterator<Item = &'a BucketDoc>,
+{
+    let conflicts = public_name_conflicts(buckets);
+    if conflicts.is_empty() {
+        return Ok(());
+    }
+    let detail = conflicts
+        .iter()
+        .map(|(name, ids)| format!("public name {name:?}: {}", ids.join(", ")))
+        .collect::<Vec<_>>()
+        .join("; ");
+    bail!(
+        "public names must be unique, but {} would be claimed twice ({detail}). \
+         Re-publish one bucket under another name, and try again",
+        conflicts.len()
+    )
 }
 
 /// Refuse a set of buckets whose owned names are not unique.
@@ -682,6 +751,7 @@ mod tests {
                     acl:        acl.clone(),
                     owner_uid:  None,
                     created_at: None,
+                    public:     None,
                 };
                 let seen = crate::directory::resolve::effective_grant(
                     &before,
@@ -809,6 +879,64 @@ mod tests {
     }
 
     #[test]
+    fn public_name_paths_are_a_global_tree_under_index() {
+        let l = DirectoryLayout::new("s32p");
+        assert_eq!(l.idx_public_name("k3x9v2-data"), "s32p/index/public_name/k3x9v2-data");
+        // One global namespace, unlike index/name/<owner>/<name>.
+        assert_eq!(l.idx_public_name("data"), l.idx_public_name("data"));
+        // Under `index`, so an `import --replace` clears it before rebuilding.
+        assert!(l.idx_public_name("data").starts_with(&l.index_root()));
+        assert_eq!(l.idx_public_name_root(), "s32p/index/public_name");
+    }
+
+    #[test]
+    fn public_names_must_be_unique_globally_and_are_held_to_the_name_rules() {
+        let publ = |name: &str| {
+            Some(PublicDoc {
+                name:         name.to_string(),
+                published_at: 1_700_000_000,
+                published_by: "alice".into(),
+            })
+        };
+        let set = [
+            tap_public(b("b1", "data", Some(1000)), publ("k3x9v2-data")),
+            tap_public(b("b2", "other", Some(1001)), publ("k3x9v2-data")),
+        ];
+        // Different owners do not save a collision: the public namespace is
+        // global, because the name is the anonymous address.
+        let conflicts = public_name_conflicts(&set);
+        assert_eq!(
+            conflicts,
+            vec![("k3x9v2-data".to_string(), vec!["b1".to_string(), "b2".to_string()])]
+        );
+        let err = check_public_names_unique(&set).expect_err("a duplicate public name is refused");
+        assert!(format!("{err:#}").contains("k3x9v2-data"));
+
+        // One per name is fine, and a bucket with no publication claims nothing.
+        let ok =
+            [tap_public(b("b1", "data", Some(1000)), publ("k3x9v2-data")), b("b2", "x-y", None)];
+        check_public_names_unique(&ok).expect("distinct public names pass");
+
+        // The name is staged as a directory name, so it is held to the rules.
+        assert!(
+            validate_public_doc(&PublicDoc {
+                name:         "UPPER".into(),
+                published_at: 1,
+                published_by: "alice".into(),
+            })
+            .is_err()
+        );
+        assert!(
+            validate_public_doc(&PublicDoc {
+                name:         "k3x9v2-data".into(),
+                published_at: 1,
+                published_by: "alice".into(),
+            })
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn a_uid_principal_gets_its_own_stable_key() {
         // `normalize_acl` and the index diff in `s32p-admin` both key on this,
         // so a uid grant must not collide with an access key called "1000".
@@ -912,7 +1040,13 @@ mod tests {
             acl: vec![],
             owner_uid,
             created_at: None,
+            public: None,
         }
+    }
+
+    fn tap_public(mut bucket: BucketDoc, public: Option<PublicDoc>) -> BucketDoc {
+        bucket.public = public;
+        bucket
     }
 
     #[test]

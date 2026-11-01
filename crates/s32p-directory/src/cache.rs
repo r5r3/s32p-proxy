@@ -54,7 +54,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use tokio::sync::{Mutex, RwLock};
 
-use crate::{BrowseRootDirectory, BrowseRootView, Directory, Resolved, UserDoc};
+use crate::{BrowseRootDirectory, BrowseRootView, Directory, PublicBucketView, Resolved, UserDoc};
 
 /// Cache parameters. Positive entries (user found, buckets list ready)
 /// live for `user_ttl` / `buckets_ttl`; negative `user_by_access_key`
@@ -107,6 +107,11 @@ pub struct CachingDirectory<D: ?Sized> {
     /// Keyed by the uid in decimal.
     browse_roots:          RwLock<HashMap<String, Entry<Option<Vec<BrowseRootView>>>>>,
     browse_roots_inflight: FlightSlots,
+    /// Public names (companion §17.4), keyed by the name. Negative results are
+    /// cached for `negative_ttl` so anonymous probing of unknown names cannot
+    /// hammer the backend.
+    public:                RwLock<HashMap<String, Entry<Option<PublicBucketView>>>>,
+    public_inflight:       FlightSlots,
 }
 
 impl<D: ?Sized> CachingDirectory<D> {
@@ -140,6 +145,8 @@ impl<D: Directory + ?Sized> CachingDirectory<D> {
             buckets_inflight: Mutex::new(HashMap::new()),
             browse_roots: RwLock::new(HashMap::new()),
             browse_roots_inflight: Mutex::new(HashMap::new()),
+            public: RwLock::new(HashMap::new()),
+            public_inflight: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -291,6 +298,74 @@ impl<D: Directory + ?Sized> Directory for CachingDirectory<D> {
         result
     }
 
+    /// One public name's resolution (companion §17.4), cached exactly like the
+    /// other maps: `buckets_ttl` when published, `negative_ttl` when not, one
+    /// backend pass per cold name however many callers race, and a fill that
+    /// started before an invalidation is answered but not cached.
+    async fn public_bucket_by_name(&self, name: &str) -> Result<Option<PublicBucketView>> {
+        if let Some(hit) = read_fresh(&self.public, name).await {
+            tracing::trace!(
+                target: "s32p_directory::cache",
+                name,
+                map = "public",
+                outcome = if hit.is_some() { "positive" } else { "negative" },
+                "cache hit",
+            );
+            return Ok(hit);
+        }
+
+        let key_lock = acquire_flight_slot(&self.public_inflight, name).await;
+        let flight = key_lock.lock().await;
+
+        if let Some(hit) = read_fresh(&self.public, name).await {
+            tracing::trace!(
+                target: "s32p_directory::cache",
+                name,
+                map = "public",
+                outcome = if hit.is_some() { "positive" } else { "negative" },
+                role = "follower",
+                "single-flight cache hit",
+            );
+            drop(flight);
+            drop(key_lock);
+            release_flight_slot(&self.public_inflight, name).await;
+            return Ok(hit);
+        }
+
+        let started_at = self.generation.load(Ordering::SeqCst);
+        let result = self.inner.public_bucket_by_name(name).await;
+        if let Ok(value) = &result
+            && self.still_current(started_at, name, "public")
+        {
+            let (ttl, outcome) = if value.is_some() {
+                (self.cfg.buckets_ttl, "positive")
+            } else {
+                (self.cfg.negative_ttl, "negative")
+            };
+            tracing::debug!(
+                target: "s32p_directory::cache",
+                name,
+                map = "public",
+                outcome,
+                ttl_secs = ttl.as_secs(),
+                "cache miss; populated from backend",
+            );
+            insert_with_cap(&self.public, name, value.clone(), ttl, self.cfg.max_entries).await;
+        } else {
+            tracing::debug!(
+                target: "s32p_directory::cache",
+                name,
+                map = "public",
+                "cache miss; backend error, not cached",
+            );
+        }
+
+        drop(flight);
+        drop(key_lock);
+        release_flight_slot(&self.public_inflight, name).await;
+        result
+    }
+
     /// Drop both entries for this key, so the next read asks the backend. What
     /// a key's mutation cannot change is left alone: the browse roots are held
     /// per uid and follow grants, not credentials.
@@ -345,6 +420,21 @@ impl<D: Directory + ?Sized> Directory for CachingDirectory<D> {
             "invalidated a person on request",
         );
         self.inner.invalidate_uid(uid).await;
+    }
+
+    /// Drop one public name's entry after a publish, rotation or unpublish, so
+    /// the next anonymous request asks the backend. The generation bump keeps
+    /// a fill that is in flight from caching the pre-change answer.
+    async fn invalidate_public_name(&self, name: &str) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let removed = self.public.write().await.remove(name).is_some();
+        tracing::debug!(
+            target: "s32p_directory::cache",
+            name,
+            removed,
+            "invalidated a public name on request",
+        );
+        self.inner.invalidate_public_name(name).await;
     }
 }
 
@@ -497,6 +587,8 @@ mod tests {
         user_error_once_left: AtomicUsize, // emit Err on this many remaining calls
         browse_roots:         HashMap<u32, Option<Vec<BrowseRootView>>>,
         browse_calls:         AtomicUsize,
+        public:               std::sync::Mutex<HashMap<String, Option<PublicBucketView>>>,
+        public_calls:         AtomicUsize,
     }
 
     impl MockDirectory {
@@ -509,7 +601,14 @@ mod tests {
                 user_error_once_left: AtomicUsize::new(0),
                 browse_roots:         HashMap::new(),
                 browse_calls:         AtomicUsize::new(0),
+                public:               std::sync::Mutex::new(HashMap::new()),
+                public_calls:         AtomicUsize::new(0),
             }
+        }
+
+        fn with_public(self, name: &str, view: Option<PublicBucketView>) -> Self {
+            self.public.lock().unwrap().insert(name.to_string(), view);
+            self
         }
 
         fn with_browse_roots(mut self, uid: u32, roots: Option<Vec<BrowseRootView>>) -> Self {
@@ -555,6 +654,11 @@ mod tests {
             self.buckets_calls.fetch_add(1, Ordering::SeqCst);
             let views = self.buckets.get(k).cloned().unwrap_or_default();
             Ok(Resolved { views, shadowed: vec![] })
+        }
+
+        async fn public_bucket_by_name(&self, name: &str) -> Result<Option<PublicBucketView>> {
+            self.public_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.public.lock().unwrap().get(name).cloned().flatten())
         }
     }
 
@@ -703,6 +807,10 @@ mod tests {
                 shadowed: vec![],
             })
         }
+
+        async fn public_bucket_by_name(&self, _name: &str) -> Result<Option<PublicBucketView>> {
+            Ok(None)
+        }
     }
 
     #[tokio::test]
@@ -817,6 +925,79 @@ mod tests {
             mock.user_calls.load(Ordering::SeqCst),
             2,
             "negative_ttl must expire independently of user_ttl"
+        );
+    }
+
+    fn sample_public(name: &str) -> PublicBucketView {
+        PublicBucketView {
+            bucket_id:   "b1".into(),
+            public_name: name.into(),
+            owner_uid:   Some(1000),
+            data_path:   "/data/b1".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_public_name_is_cached_positive_negative_and_invalidated_by_name() {
+        let mock = Arc::new(
+            MockDirectory::new()
+                .with_public("k3x9v2-data", Some(sample_public("k3x9v2-data")))
+                .with_public("gone", None),
+        );
+        let cache = CachingDirectory::new(mock.clone(), fast_cfg());
+
+        // Published: one backend call, then cache hits.
+        let v = cache.public_bucket_by_name("k3x9v2-data").await.unwrap().unwrap();
+        assert_eq!(v.bucket_id, "b1");
+        cache.public_bucket_by_name("k3x9v2-data").await.unwrap();
+        assert_eq!(mock.public_calls.load(Ordering::SeqCst), 1, "warm path is zero reads");
+
+        // Unknown name: negative-cached for negative_ttl (40ms), then refetched.
+        assert!(cache.public_bucket_by_name("gone").await.unwrap().is_none());
+        assert!(cache.public_bucket_by_name("gone").await.unwrap().is_none());
+        assert_eq!(mock.public_calls.load(Ordering::SeqCst), 2);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(cache.public_bucket_by_name("gone").await.unwrap().is_none());
+        assert_eq!(mock.public_calls.load(Ordering::SeqCst), 3, "negative_ttl expired");
+
+        // A publish under an already-cached-negative name: invalidation makes
+        // the next read ask the backend, not wait out the TTL.
+        mock.public
+            .lock()
+            .unwrap()
+            .insert("gone".to_string(), Some(sample_public("gone")));
+        cache.invalidate_public_name("gone").await;
+        let v = cache.public_bucket_by_name("gone").await.unwrap().unwrap();
+        assert_eq!(v.public_name, "gone");
+        assert_eq!(mock.public_calls.load(Ordering::SeqCst), 4);
+
+        // An unpublish under a cached-positive name: same, the other way round.
+        mock.public.lock().unwrap().insert("k3x9v2-data".to_string(), None);
+        cache.invalidate_public_name("k3x9v2-data").await;
+        assert!(cache.public_bucket_by_name("k3x9v2-data").await.unwrap().is_none());
+        assert_eq!(mock.public_calls.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn concurrent_public_misses_fetch_once() {
+        let mock = Arc::new(
+            MockDirectory::new().with_public("k3x9v2-data", Some(sample_public("k3x9v2-data"))),
+        );
+        let cache = Arc::new(CachingDirectory::new(mock.clone(), fast_cfg()));
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let cache = cache.clone();
+            handles.push(tokio::spawn(async move {
+                cache.public_bucket_by_name("k3x9v2-data").await.unwrap()
+            }));
+        }
+        for h in handles {
+            assert!(h.await.unwrap().is_some());
+        }
+        assert_eq!(
+            mock.public_calls.load(Ordering::SeqCst),
+            1,
+            "single-flight collapses concurrent cold misses into one backend pass"
         );
     }
 
@@ -943,6 +1124,10 @@ mod tests {
             self.buckets_calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.delay).await;
             Ok(Resolved { views: self.buckets.clone(), shadowed: vec![] })
+        }
+
+        async fn public_bucket_by_name(&self, _name: &str) -> Result<Option<PublicBucketView>> {
+            Ok(None)
         }
     }
 
