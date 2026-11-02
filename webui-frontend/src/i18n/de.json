@@ -319,6 +319,7 @@
     "publishWarning": "Jede Person im Internet kann dann jedes Objekt in diesem Bucket unter seinem öffentlichen Namen lesen, ohne sich anzumelden. Schreiben kann niemand. Sie können das jederzeit rückgängig machen.",
     "suffix": "Öffentlicher Name endet mit",
     "suffixHint": "Leer lassen, um den eigenen Namen des Buckets zu verwenden.",
+    "prefixOnly": "Nur das Zufallspräfix verwenden, keinen lesbaren Zusatz",
     "published": "Er ist jetzt öffentlich.",
     "url": "Öffentliche Adresse",
     "rotate": "Präfix neu würfeln",

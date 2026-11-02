@@ -864,6 +864,28 @@ def test_publish_lifecycle_through_the_api(pub_world):
     assert r.status_code == 403, r.text
     assert _s3_code(r) == "AccessDenied"
 
+    # An explicitly empty suffix publishes the bare random prefix (§17.2):
+    # no dash, just the 12-char capability.
+    r = _send(pub_world, "POST", path, {"password": PASSWORD, "suffix": ""})
+    assert r.status_code == 201, r.text
+    bare = r.json()["public_name"]
+    assert len(bare) == 12 and "-" not in bare, bare
+
+    # Rotation keeps it prefix-only (new prefix, still no suffix)…
+    r = _send(pub_world, "POST", f"{path}/rotate", {})
+    assert r.status_code == 200, r.text
+    rotated_bare = r.json()["public_name"]
+    assert len(rotated_bare) == 12 and rotated_bare != bare
+    r = _anon(proxy, "GET", f"/{bare}/hello.txt")
+    assert r.status_code == 403, "the rotated-away name is dead"
+
+    # …a suffix can be added to the same prefix, and stripped again.
+    r = _send(pub_world, "PUT", path, {"suffix": "data"})
+    assert r.status_code == 200 and r.json()["public_name"] == f"{rotated_bare}-data"
+    r = _send(pub_world, "PUT", path, {"suffix": ""})
+    assert r.status_code == 200 and r.json()["public_name"] == rotated_bare
+    _send(pub_world, "DELETE", path)
+
 
 @pytest.mark.requires_openbao
 def test_publish_is_owner_only(pub_world):

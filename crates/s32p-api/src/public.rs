@@ -72,33 +72,48 @@ pub struct UnpublishedResult {
     pub visible_within_secs: u32,
 }
 
-/// Compose `<prefix>-<suffix>` into a valid bucket name, or `None` if the result
-/// cannot be one — over 63 characters, or ending in a character a bucket name
+/// Compose the public name from a random `prefix` and an optional owner-chosen
+/// `suffix`: `<prefix>-<suffix>`, or just `<prefix>` when `suffix` is `None` or
+/// empty (Decided 2026-11-01, §17.2: prefix-only names for applications that
+/// want a purely random address — the suffix adds no entropy, so this loses
+/// nothing but the readable hint). Returns `None` if the result cannot be a
+/// bucket name — over 63 characters, or ending in a character a bucket name
 /// may not end in. A suffix that does not fit is shortened from the end, never
 /// below the point where the name would stop being valid; the caller decides
 /// what to tell the user about the shortening.
-pub fn compose_public_name(prefix: &str, suffix: &str) -> Option<String> {
+pub fn compose_public_name(prefix: &str, suffix: Option<&str>) -> Option<String> {
     if prefix.len() != PUBLIC_PREFIX_LEN
         || !prefix.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
     {
         return None;
     }
-    let room = 63usize.saturating_sub(PUBLIC_PREFIX_LEN + 1);
-    let suffix: String = suffix.chars().take(room).collect();
-    let suffix = suffix.trim_end_matches(['-', '.']).to_string();
-    let name = format!("{prefix}-{suffix}");
+    let suffix = suffix.unwrap_or("").trim_end_matches(['-', '.']);
+    let name = if suffix.is_empty() {
+        prefix.to_string()
+    } else {
+        let room = 63usize.saturating_sub(PUBLIC_PREFIX_LEN + 1);
+        let suffix: String = suffix.chars().take(room).collect();
+        format!("{prefix}-{suffix}")
+    };
     validate_bucket_name(&name).ok().map(|_| name)
 }
 
 /// Split a public name written by this build into its `(prefix, suffix)`.
 ///
-/// The prefix is the first [`PUBLIC_PREFIX_LEN`] characters and the dash after
-/// them; anything else is not a name this build composed, and the caller treats
-/// it as opaque.
-pub fn split_public_name(name: &str) -> Option<(&str, &str)> {
+/// The prefix is the first [`PUBLIC_PREFIX_LEN`] characters; a name of exactly
+/// that length is prefix-only (`suffix` is `None`), otherwise the next
+/// character must be the dash and the rest is the suffix. Anything else is not
+/// a name this build composed, and the caller treats it as opaque.
+pub fn split_public_name(name: &str) -> Option<(&str, Option<&str>)> {
     let (prefix, rest) = name.split_at_checked(PUBLIC_PREFIX_LEN)?;
+    if prefix.len() != PUBLIC_PREFIX_LEN {
+        return None;
+    }
+    if rest.is_empty() {
+        return Some((prefix, None));
+    }
     let suffix = rest.strip_prefix('-')?;
-    (prefix.len() == PUBLIC_PREFIX_LEN).then_some((prefix, suffix))
+    Some((prefix, if suffix.is_empty() { None } else { Some(suffix) }))
 }
 
 #[cfg(test)]
@@ -107,15 +122,25 @@ mod tests {
 
     #[test]
     fn a_composed_name_round_trips_through_split() {
-        let name = compose_public_name("k3x9v2abc012", "my-data").unwrap();
+        let name = compose_public_name("k3x9v2abc012", Some("my-data")).unwrap();
         assert_eq!(name, "k3x9v2abc012-my-data");
-        assert_eq!(split_public_name(&name), Some(("k3x9v2abc012", "my-data")));
+        assert_eq!(split_public_name(&name), Some(("k3x9v2abc012", Some("my-data"))));
+    }
+
+    #[test]
+    fn no_suffix_composes_to_the_bare_prefix_and_splits_back_to_none() {
+        for suffix in [None, Some("")] {
+            let name = compose_public_name("k3x9v2abc012", suffix).unwrap();
+            assert_eq!(name, "k3x9v2abc012", "prefix-only, no dash");
+            assert!(validate_bucket_name(&name).is_ok());
+            assert_eq!(split_public_name(&name), Some(("k3x9v2abc012", None)));
+        }
     }
 
     #[test]
     fn a_long_suffix_is_shortened_to_a_valid_name_not_rejected() {
         let long = "d".repeat(80);
-        let name = compose_public_name("k3x9v2abc012", &long).unwrap();
+        let name = compose_public_name("k3x9v2abc012", Some(&long)).unwrap();
         assert_eq!(name.len(), 63);
         assert!(validate_bucket_name(&name).is_ok());
         assert!(name.starts_with("k3x9v2abc012-"));
@@ -124,16 +149,19 @@ mod tests {
     #[test]
     fn an_unsplittable_name_is_opaque() {
         assert_eq!(split_public_name("short"), None);
-        // Twelve characters but no dash after them: not our shape.
+        // Twelve characters, dash, then nothing: prefix-only, as composed.
+        assert_eq!(split_public_name("k3x9v2abc012-"), Some(("k3x9v2abc012", None)));
+        // Thirteen characters without the dash: not our shape.
         assert_eq!(split_public_name("k3x9v2abc01xy"), None);
         // A bad prefix length composes to nothing.
-        assert!(compose_public_name("short", "data").is_none());
-        assert!(compose_public_name("K3X9V2ABC012", "data").is_none(), "uppercase prefix");
+        assert!(compose_public_name("short", Some("data")).is_none());
+        assert!(compose_public_name("K3X9V2ABC012", Some("data")).is_none(), "uppercase prefix");
+        assert!(compose_public_name("K3X9V2ABC012", None).is_none());
     }
 
     #[test]
     fn a_suffix_that_ends_the_name_invalid_is_trimmed() {
-        let name = compose_public_name("k3x9v2abc012", "data-").unwrap();
+        let name = compose_public_name("k3x9v2abc012", Some("data-")).unwrap();
         assert!(name.ends_with(|c: char| c.is_ascii_alphanumeric()), "{name}");
         assert!(validate_bucket_name(&name).is_ok());
     }

@@ -163,13 +163,20 @@ async fn publish(
         Ok(None) => return event.refuse(ErrorCode::NotFound, "no such bucket of the caller's"),
         Err(e) => return failed(&event, "reading the bucket failed", &e),
     };
-    let suffix = suffix.unwrap_or_else(|| bucket.name.clone());
+    // An absent suffix defaults to the bucket's canonical name; an explicitly
+    // empty one means a prefix-only name (§17.2 — the suffix adds no entropy,
+    // so a bare random prefix is just as unguessable).
+    let suffix = match suffix.as_deref() {
+        None => Some(bucket.name.clone()),
+        Some("") => None,
+        Some(s) => Some(s.to_string()),
+    };
     // Listing is the owner's choice, off by default (§17.10 Q8).
     let listable = listable.unwrap_or(false);
     // The prefix is minted here, from the CSPRNG: the public URL is a
     // capability URL because of it (§17.2).
     let prefix = s32p_support::keygen::random_public_prefix(PUBLIC_PREFIX_LEN);
-    let Some(name) = compose_public_name(&prefix, &suffix) else {
+    let Some(name) = compose_public_name(&prefix, suffix.as_deref()) else {
         return event.refuse(ErrorCode::InvalidBucketName, "the name cannot be a bucket's");
     };
 
@@ -227,7 +234,8 @@ async fn update(
         return event.refuse(ErrorCode::NotFound, "the bucket is not published");
     };
     // A suffix change keeps the prefix — the capability — so outstanding URLs
-    // keep working; an absent suffix keeps the current name.
+    // keep working; an absent suffix keeps the current name, an empty one
+    // strips it down to the bare prefix (§17.2).
     let name = match &suffix {
         Some(suffix) => {
             let Some((prefix, _)) = split_public_name(&current.name) else {
@@ -237,6 +245,7 @@ async fn update(
                     &anyhow::anyhow!("unsplittable public name"),
                 );
             };
+            let suffix = if suffix.is_empty() { None } else { Some(suffix.as_str()) };
             match compose_public_name(prefix, suffix) {
                 Some(name) => name,
                 None => {
@@ -291,15 +300,15 @@ async fn rotate(
     let Some(current) = &bucket.public else {
         return event.refuse(ErrorCode::NotFound, "the bucket is not published");
     };
-    // The suffix and the listing flag survive the rotation; a stored name this
-    // build cannot split falls back to the bucket's canonical name rather than
-    // failing.
+    // The suffix (if any) and the listing flag survive the rotation — a
+    // prefix-only name stays prefix-only; a stored name this build cannot
+    // split falls back to the bucket's canonical name rather than failing.
     let suffix = split_public_name(&current.name)
-        .map(|(_, s)| s.to_string())
-        .unwrap_or_else(|| bucket.name.clone());
+        .map(|(_, s)| s.map(str::to_string))
+        .unwrap_or_else(|| Some(bucket.name.clone()));
     let listable = current.listable;
     let prefix = s32p_support::keygen::random_public_prefix(PUBLIC_PREFIX_LEN);
-    let Some(name) = compose_public_name(&prefix, &suffix) else {
+    let Some(name) = compose_public_name(&prefix, suffix.as_deref()) else {
         return event.refuse(ErrorCode::InvalidBucketName, "the name cannot be a bucket's");
     };
 
@@ -755,7 +764,7 @@ mod tests {
         assert_eq!(result.visible_within_secs, 0, "the proxy confirmed it");
         let (prefix, suffix) = split_public_name(&result.public_name).expect("our shape");
         assert_eq!(prefix.len(), PUBLIC_PREFIX_LEN);
-        assert_eq!(suffix, "runs", "the suffix defaults to the bucket's name");
+        assert_eq!(suffix, Some("runs"), "the suffix defaults to the bucket's name");
 
         let stored = service.buckets.doc("b-mine").public.unwrap();
         assert_eq!(stored.name, result.public_name);
@@ -816,7 +825,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         let renamed: PublicResult = serde_json::from_slice(&body).unwrap();
         let (prefix, suffix) = split_public_name(&renamed.public_name).unwrap();
-        assert_eq!(suffix, "public-runs");
+        assert_eq!(suffix, Some("public-runs"));
         assert_eq!(prefix, split_public_name(&first.public_name).unwrap().0, "the prefix survives");
         // Both names were told to the proxy: the new one first, then the old
         // one that must stop resolving.
@@ -835,7 +844,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         let rotated: PublicResult = serde_json::from_slice(&body).unwrap();
         let (new_prefix, suffix) = split_public_name(&rotated.public_name).unwrap();
-        assert_eq!(suffix, "public-runs", "the suffix survives a rotation");
+        assert_eq!(suffix, Some("public-runs"), "the suffix survives a rotation");
         assert_ne!(new_prefix, prefix, "the prefix was rotated");
         assert_eq!(
             service.told.0.lock().unwrap().as_slice(),
@@ -945,6 +954,65 @@ mod tests {
         let rotated: PublicResult = serde_json::from_slice(&body).unwrap();
         assert!(rotated.listable, "the listing flag survives a rotation");
         assert_ne!(rotated.public_name, first.public_name);
+    }
+
+    #[tokio::test]
+    async fn an_empty_suffix_publishes_the_bare_prefix_and_rotation_keeps_it_prefix_only() {
+        let service = service(Some(true));
+        // An explicit empty suffix publishes the bare random prefix (§17.2).
+        let (status, body) = answer(
+            &service,
+            signed(
+                "POST",
+                &paths::bucket_public("b-mine"),
+                &format!(r#"{{"suffix":"","password":"{PASSWORD}"}}"#),
+                &token(&service),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&body));
+        let result: PublicResult = serde_json::from_slice(&body).unwrap();
+        assert_eq!(result.public_name.len(), PUBLIC_PREFIX_LEN, "bare prefix, no dash");
+        assert_eq!(
+            split_public_name(&result.public_name),
+            Some((result.public_name.as_str(), None))
+        );
+
+        // Rotation mints a new prefix and keeps the name prefix-only.
+        let (status, body) = answer(
+            &service,
+            signed("POST", &paths::bucket_public_rotate("b-mine"), "{}", &token(&service)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let rotated: PublicResult = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rotated.public_name.len(), PUBLIC_PREFIX_LEN);
+        assert_ne!(rotated.public_name, result.public_name, "the prefix was rotated");
+
+        // A suffix can be added later to the same prefix…
+        let (status, body) = answer(
+            &service,
+            signed(
+                "PUT",
+                &paths::bucket_public("b-mine"),
+                r#"{"suffix":"data"}"#,
+                &token(&service),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let renamed: PublicResult = serde_json::from_slice(&body).unwrap();
+        assert_eq!(renamed.public_name, format!("{}-data", rotated.public_name));
+
+        // … and stripped again with an empty suffix, same prefix.
+        let (status, body) = answer(
+            &service,
+            signed("PUT", &paths::bucket_public("b-mine"), r#"{"suffix":""}"#, &token(&service)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let stripped: PublicResult = serde_json::from_slice(&body).unwrap();
+        assert_eq!(stripped.public_name, rotated.public_name);
     }
 
     #[tokio::test]

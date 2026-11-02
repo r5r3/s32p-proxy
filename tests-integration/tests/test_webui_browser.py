@@ -20,6 +20,8 @@ browser-compatibility matrix — one Chromium, the one already installed (see
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from playwright.sync_api import Page, expect
 
@@ -269,7 +271,9 @@ def test_escape_closes_the_list_and_not_the_share_dialog(page: Page, stocked: St
 
 
 @pytest.mark.requires_openbao
-def test_the_share_dialog_says_a_name_is_nobody_before_the_password(page: Page, stocked: Stack):
+def test_the_share_dialog_says_a_name_is_nobody_before_the_password(
+    page: Page, stocked: Stack
+):
     """The check runs as the field is typed into; its refusal waits for the
     field to be left.
 
@@ -314,6 +318,45 @@ def test_the_share_dialog_says_a_name_is_nobody_before_the_password(page: Page, 
 
 
 @pytest.mark.requires_openbao
+def test_the_publish_checkbox_gives_a_bare_prefix_name(page: Page, stocked: Stack):
+    """The "random prefix only" checkbox must reach the service as
+    `suffix: ""` (§17.2). It once was dropped on the way, so the bucket's own
+    name was appended as the suffix anyway — the checkbox did nothing."""
+    sign_in(page, stocked)
+    page.get_by_role("link", name="data", exact=True).first.click()
+    expect(page.get_by_role("heading", name="Public access")).to_be_visible()
+    page.get_by_role("button", name="Make it public").click()
+
+    prompt = page.get_by_role("dialog")
+    prompt.get_by_role(
+        "checkbox", name="Use only the random prefix, no readable tail"
+    ).check()
+    # Checked, the suffix field is out of the way.
+    expect(prompt.get_by_label("Public name ends with")).to_be_disabled()
+    prompt.get_by_label("Password").fill(stocked.password)
+    prompt.get_by_role("button", name="Continue").click()
+
+    # The published address is the bare 12-char prefix — no dash, no "data".
+    address = page.locator("dt", has_text="Public address").locator("+ dd code")
+    expect(address).to_be_visible()
+    shown = address.text_content().strip()
+    bare = shown.split("/")[0]
+    assert re.fullmatch(r"[a-z0-9]{12}", bare), f"not a bare prefix: {shown!r}"
+
+    # Unchecking the box on the bucket page saves: the empty suffix field means
+    # the bucket's own name, so the same prefix gains "-data" back.
+    page.get_by_role(
+        "checkbox", name="Use only the random prefix, no readable tail"
+    ).uncheck()
+    expect(page.get_by_label("Public name ends with")).to_be_enabled()
+    page.get_by_role("button", name="Save").click()
+    expect(address).to_have_text(f"{bare}-data/<key>")
+
+    # Leave the fixture as it was.
+    page.get_by_role("button", name="Make it private again").click()
+    expect(page.get_by_text("This bucket is private")).to_be_visible()
+
+
 def test_a_key_is_created_through_the_pages_and_its_secret_shown_once(
     page: Page, stocked: Stack
 ):

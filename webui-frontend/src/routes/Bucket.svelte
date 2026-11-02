@@ -19,7 +19,14 @@
   import { unregisterBucket } from "../lib/buckets";
   import { day } from "../lib/format";
   import { t } from "../lib/i18n.svelte";
-  import { publishBucket, publicUrl, rotatePublic, unpublish, updatePublic } from "../lib/public";
+  import {
+    isPrefixOnly,
+    publishBucket,
+    publicUrl,
+    rotatePublic,
+    unpublish,
+    updatePublic,
+  } from "../lib/public";
   import { reaching } from "../lib/reach";
   import { fromWire, typed } from "../lib/recipient";
   import { intercept, routeParams } from "../lib/router.svelte";
@@ -308,15 +315,30 @@
   let publicSuffix = $state("");
   let pubBusy = $state(false);
   let publishListable = $state(false);
+  // "Random prefix only": no readable suffix in the public name (§17.2).
+  let publishPrefixOnly = $state(false);
   // The listing flag as it stands now, for the toggle.
   let listable = $state(false);
+  // The suffix form's prefix-only checkbox.
+  let prefixOnly = $state(false);
+
+  // Whether saving the suffix form would change anything: the box flipped, or
+  // a non-empty suffix typed. (Unchecking on a bare-prefix name restores the
+  // bucket's own name as the suffix, so that alone is a change.)
+  const suffixChangePending = $derived(
+    prefixOnly !== (bucket?.public !== undefined && isPrefixOnly(bucket.public)) ||
+      publicSuffix.trim() !== "",
+  );
 
   // The proxy's facts, asked once per session: the endpoint for printing the
   // public address, and whether this site serves public buckets at all
   // (§17.7) — the publish controls are not offered when it has said no.
   $effect(() => {
     void loadS3();
-    if (bucket?.public !== undefined) listable = bucket.public_listable ?? false;
+    if (bucket?.public !== undefined) {
+      listable = bucket.public_listable ?? false;
+      prefixOnly = isPrefixOnly(bucket.public);
+    }
   });
 
   /** False only when the proxy has said the switch is off; absent means it
@@ -326,12 +348,9 @@
   async function makePublic(password: string): Promise<void> {
     busy = true;
     problem = null;
-    const answer = await publishBucket(
-      bucketId,
-      publicSuffix.trim() || undefined,
-      publishListable,
-      password,
-    );
+    // An empty suffix on the wire means "bare random prefix only" (§17.2).
+    const suffix = publishPrefixOnly ? "" : publicSuffix.trim() || undefined;
+    const answer = await publishBucket(bucketId, suffix, publishListable, password);
     busy = false;
     if (!answer.ok) {
       // The ownership is already known client-side, so a not_found here is
@@ -343,6 +362,7 @@
     publishing = false;
     publicSuffix = "";
     publishListable = false;
+    publishPrefixOnly = false;
     notice = `${t("public.published")} ${soon(answer.value.visible_within_secs)}`;
     await load();
   }
@@ -351,7 +371,11 @@
     event.preventDefault();
     pubBusy = true;
     trouble = null;
-    const answer = await updatePublic(bucketId, { suffix: publicSuffix.trim() });
+    // An empty field means the bucket's own name — the same default as at
+    // publish — so unchecking "prefix only" on a bare-prefix name restores a
+    // suffix; a checked box sends "" (bare prefix, §17.2).
+    const suffix = prefixOnly ? "" : publicSuffix.trim() || bucket?.name || "";
+    const answer = await updatePublic(bucketId, { suffix });
     pubBusy = false;
     if (!answer.ok) {
       trouble = answer.failure.message;
@@ -549,13 +573,18 @@
               class="grow"
               label={t("public.suffix")}
               bind:value={publicSuffix}
+              disabled={prefixOnly}
               autocapitalize="none"
               spellcheck="false"
             />
-            <Button type="submit" disabled={pubBusy || publicSuffix.trim() === ""} busy={pubBusy}>
+            <Button type="submit" disabled={pubBusy || !suffixChangePending} busy={pubBusy}>
               {t("alias.save")}
             </Button>
           </div>
+          <label>
+            <input type="checkbox" bind:checked={prefixOnly} disabled={pubBusy} />
+            {t("public.prefixOnly")}
+          </label>
           <p class="muted hint">{t("public.suffixHint")}</p>
         </form>
         <label>
@@ -736,10 +765,15 @@
       id="public-suffix"
       label={t("public.suffix")}
       bind:value={publicSuffix}
+      disabled={publishPrefixOnly}
       autocapitalize="none"
       spellcheck="false"
     />
     <p class="muted hint">{t("public.suffixHint")}</p>
+    <label>
+      <input type="checkbox" bind:checked={publishPrefixOnly} />
+      {t("public.prefixOnly")}
+    </label>
     <label>
       <input type="checkbox" bind:checked={publishListable} />
       {t("public.listable")}

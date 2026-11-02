@@ -319,6 +319,7 @@
     "publishWarning": "Anyone on the internet will be able to read every object in this bucket under its public name, without logging in. Nobody will be able to write. You can undo this at any time.",
     "suffix": "Public name ends with",
     "suffixHint": "Leave this empty to use the bucket's own name.",
+    "prefixOnly": "Use only the random prefix, no readable tail",
     "published": "It is public now.",
     "url": "Public address",
     "rotate": "Rotate the prefix",

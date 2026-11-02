@@ -138,13 +138,16 @@ enum BucketChange {
     /// read-only. Asks for your password
     Publish {
         /// Your bucket, by the name `s32p buckets` shows
-        bucket:   String,
+        bucket:      String,
         /// The tail of the public name [default: the bucket's name]
-        #[arg(long = "as", value_name = "SUFFIX")]
-        suffix:   Option<String>,
+        #[arg(long = "as", value_name = "SUFFIX", conflicts_with = "prefix_only")]
+        suffix:      Option<String>,
+        /// Use only the random prefix as the public name, no readable tail
+        #[arg(long)]
+        prefix_only: bool,
         /// Also let anonymous callers list the bucket's keys [default: no]
         #[arg(long)]
-        listable: bool,
+        listable:    bool,
     },
     /// Change the settings of a published bucket: the tail of its public name
     /// and/or whether anonymous callers may list its keys
@@ -152,8 +155,11 @@ enum BucketChange {
         /// Your bucket, by the name `s32p buckets` shows
         bucket:      String,
         /// The new tail of the public name [default: unchanged]
-        #[arg(long = "as", value_name = "SUFFIX")]
+        #[arg(long = "as", value_name = "SUFFIX", conflicts_with = "prefix_only")]
         suffix:      Option<String>,
+        /// Strip the name down to only the random prefix
+        #[arg(long)]
+        prefix_only: bool,
         /// Let anonymous callers list the bucket's keys
         #[arg(long, conflicts_with = "no_listable")]
         listable:    bool,
@@ -412,14 +418,15 @@ fn change_bucket(
                 .map_err(refused)?;
             if json { render::json(&result)? } else { render::aliased(&result) }
         }
-        BucketChange::Publish { bucket, suffix, listable } => {
+        BucketChange::Publish { bucket, suffix, prefix_only, listable } => {
             let (bucket_id, bucket_name) = buckets::owned(&bucket, &seen)?;
             if let Some(suffix) = &suffix {
                 buckets::bucket_name(suffix)?;
             }
+            // An empty suffix on the wire means "bare prefix only" (§17.2).
+            let suffix = if prefix_only { Some(String::new()) } else { suffix.clone() };
             let password = password_for(&format!("to publish {bucket_name} on the internet"))?;
-            let request =
-                PublishRequest { suffix: suffix.clone(), listable: Some(listable), password };
+            let request = PublishRequest { suffix, listable: Some(listable), password };
             let result = runtime
                 .block_on(client.publish(&credentials, bucket_id, &request))
                 .map_err(refused)?;
@@ -431,11 +438,13 @@ fn change_bucket(
                 render::published(bucket_name, &result, endpoint.as_deref())
             }
         }
-        BucketChange::PublicSet { bucket, suffix, listable, no_listable } => {
+        BucketChange::PublicSet { bucket, suffix, prefix_only, listable, no_listable } => {
             let (bucket_id, bucket_name) = buckets::owned(&bucket, &seen)?;
             if let Some(suffix) = &suffix {
                 buckets::bucket_name(suffix)?;
             }
+            // An empty suffix on the wire means "bare prefix only" (§17.2).
+            let suffix = if prefix_only { Some(String::new()) } else { suffix.clone() };
             let listable = if no_listable {
                 Some(false)
             } else if listable {
@@ -444,9 +453,11 @@ fn change_bucket(
                 None
             };
             if suffix.is_none() && listable.is_none() {
-                bail!("nothing to change: give --as SUFFIX, --listable or --no-listable");
+                bail!(
+                    "nothing to change: give --as SUFFIX, --prefix-only, --listable or --no-listable"
+                );
             }
-            let request = PublicUpdateRequest { suffix: suffix.clone(), listable };
+            let request = PublicUpdateRequest { suffix, listable };
             let result = runtime
                 .block_on(client.update_public(&credentials, bucket_id, &request))
                 .map_err(refused)?;

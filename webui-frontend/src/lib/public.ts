@@ -16,8 +16,18 @@ export type UnpublishedResult = {
   visible_within_secs: number;
 };
 
-/** `PUT /api/buckets/{id}/public`: at least one of `suffix` / `listable`. */
+/** `PUT /api/buckets/{id}/public`: at least one of `suffix` / `listable`.
+ *  `suffix: ""` strips the name down to the bare prefix (§17.2). */
 export type PublicUpdate = { suffix?: string; listable?: boolean };
+
+/** The random prefix length (§17.2); a public name of exactly this length is
+ *  prefix-only. */
+export const PREFIX_LEN = 12;
+
+/** Whether a public name is the bare random prefix, with no suffix. */
+export function isPrefixOnly(publicName: string): boolean {
+  return publicName.length === PREFIX_LEN;
+}
 
 const of = (bucketId: string) => `/api/buckets/${encodeURIComponent(bucketId)}`;
 
@@ -29,7 +39,9 @@ export function publishBucket(
   password: string,
 ): Promise<Answer<PublicResult>> {
   return postJson<PublicResult>(`${of(bucketId)}/public`, {
-    ...(suffix === undefined || suffix === "" ? {} : { suffix }),
+    // `suffix: ""` is meaningful — it asks for the bare prefix (§17.2) — so it
+    // is sent as-is; only an absent suffix is left out.
+    ...(suffix === undefined ? {} : { suffix }),
     listable,
     password,
   });
