@@ -99,7 +99,7 @@ pub trait BucketStore: Send + Sync {
 
     /// Publish `bucket_id` under `public_name` with the given `listable`
     /// flag, or re-publish it under a new one, if `owner_uid` owns it **when
-    /// the write lands** (companion §17.6, §17.10 Q11). The public-name claim
+    /// the write lands** (companion §17.6, §17.10 Q8). The public-name claim
     /// is made by the same conditional write.
     async fn set_public(
         &self,

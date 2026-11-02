@@ -193,7 +193,7 @@ pub struct PublicDoc {
     pub published_at: i64,
     /// The username that published it, recorded as `created_by` records one.
     pub published_by: String,
-    /// The owner's choice (Decided 2026-11-01, §17.10 Q11): may anonymous
+    /// The owner's choice (Decided 2026-11-01, §17.10 Q8): may anonymous
     /// callers list this bucket's keys? Default `false` — "get with known
     /// name only". The capability URL still gates who may list.
     #[serde(default)]
@@ -209,7 +209,7 @@ pub struct PublicBucketView {
     pub public_name: String,
     pub owner_uid:   Option<u32>,
     pub data_path:   String,
-    /// Whether anonymous callers may list the bucket's keys (§17.10 Q11).
+    /// Whether anonymous callers may list the bucket's keys (§17.10 Q8).
     /// Decided by the owner on the document, enforced per request by the
     /// proxy's anonymous gate.
     pub listable:    bool,
@@ -287,7 +287,7 @@ pub struct BucketView {
     /// fingerprint do not use it, so it costs nothing on the hot path.
     pub public:          Option<String>,
     /// Whether the publication allows anonymous listing (`PublicDoc.listable`,
-    /// companion §17.10 Q11). `None` when the bucket is not published. The data
+    /// companion §17.10 Q8). `None` when the bucket is not published. The data
     /// path never reads this; the admin API's bucket list shows it.
     pub public_listable: Option<bool>,
 }

@@ -59,7 +59,7 @@ pub struct BucketEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public: Option<String>,
 
-    /// Whether the publication allows anonymous listing (§17.10 Q11), **only
+    /// Whether the publication allows anonymous listing (§17.10 Q8), **only
     /// for buckets the caller owns**, like `public`. `None` when the bucket is
     /// not published.
     #[serde(default, skip_serializing_if = "Option::is_none")]

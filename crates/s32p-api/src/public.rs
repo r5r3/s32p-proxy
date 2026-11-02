@@ -25,7 +25,7 @@ pub const PUBLIC_PREFIX_LEN: usize = 12;
 /// beyond the cluster (§8.6 measure 4): a portal token alone must not be able
 /// to publish. `suffix` is the owner-chosen tail of the public name, defaulting
 /// to the bucket's canonical name. `listable` asks that anonymous callers may
-/// list the bucket's keys (§17.10 Q11); it defaults to `false`.
+/// list the bucket's keys (§17.10 Q8); it defaults to `false`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]

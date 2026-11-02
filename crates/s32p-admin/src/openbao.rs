@@ -53,7 +53,7 @@ pub enum PublicWrite {
     /// change or a prefix rotation).
     Renamed { old: String, name: String },
     /// It was already public under this name, and only another field changed
-    /// (the `listable` flag, §17.10 Q11).
+    /// (the `listable` flag, §17.10 Q8).
     Updated { name: String },
     /// It was already public under this name with these settings; nothing was
     /// written.
@@ -1826,7 +1826,7 @@ path "{kv_mount}/metadata/{prefix}/*" {{
     /// ([`Self::write_bucket`]); a name another bucket holds is refused there.
     ///
     /// `listable` is the owner's per-bucket choice whether anonymous callers
-    /// may list the keys (§17.10 Q11). `published_by` is recorded on the
+    /// may list the keys (§17.10 Q8). `published_by` is recorded on the
     /// document, as `created_by` records a registration. Re-publishing
     /// re-stamps `published_at`.
     pub async fn set_bucket_public(

@@ -164,7 +164,7 @@ async fn publish(
         Err(e) => return failed(&event, "reading the bucket failed", &e),
     };
     let suffix = suffix.unwrap_or_else(|| bucket.name.clone());
-    // Listing is the owner's choice, off by default (§17.10 Q11).
+    // Listing is the owner's choice, off by default (§17.10 Q8).
     let listable = listable.unwrap_or(false);
     // The prefix is minted here, from the CSPRNG: the public URL is a
     // capability URL because of it (§17.2).

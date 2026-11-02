@@ -164,7 +164,7 @@ impl BackgroundService for NssListenerService {
 /// Whether a classified anonymous request may be proxied at all (companion
 /// §17.4 step 4), on the classified op rather than just the path: exactly
 /// `GetObject`/`HeadObject` with a key, plus — only when the owner enabled
-/// listing (§17.10 Q11) — a bucket-level `ListObjectsV1`/`V2` with no key.
+/// listing (§17.10 Q8) — a bucket-level `ListObjectsV1`/`V2` with no key.
 /// Object sub-resources (`?acl`, `?tagging`, `?versionId=…`, list-parts, …)
 /// classify as other ops and are refused with the same uniform 403 — `?acl`
 /// would name the owner.
@@ -199,7 +199,7 @@ impl S3ProxyApp {
 
     /// The anonymous path (companion §17.4): `GET`/`HEAD` of a known object
     /// key from a published bucket — and, when the owner enabled listing
-    /// (§17.10 Q11), a bucket-level list — read-only, served by the one worker
+    /// (§17.10 Q8), a bucket-level list — read-only, served by the one worker
     /// per bucket running as the owner. Everything else is refused outright:
     /// every write verb, every object sub-resource (`?acl`, `?tagging`, … —
     /// `?acl` would name the owner, so only the exact `GetObject`/`HeadObject`

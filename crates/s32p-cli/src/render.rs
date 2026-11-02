@@ -18,6 +18,22 @@ pub fn json<T: Serialize>(response: &T) -> Result<String> {
 }
 
 /// Your buckets, then the ones a name conflict hides from you.
+/// The public name, with a `(listable)` marker when anonymous listing is on
+/// (§17.10 Q8) — empty for buckets that are not published (the field is
+/// owner-only, so a share recipient never sees it).
+fn public_cell(b: &s32p_api::BucketEntry) -> String {
+    match &b.public {
+        Some(name) => {
+            if b.public_listable == Some(true) {
+                format!("{name} (listable)")
+            } else {
+                name.clone()
+            }
+        }
+        None => String::new(),
+    }
+}
+
 pub fn buckets(response: &BucketsResponse) -> String {
     let mut out = if response.buckets.is_empty() {
         "no buckets\n".to_string()
@@ -32,10 +48,11 @@ pub fn buckets(response: &BucketsResponse) -> String {
                     owner(b.owned, b.owner.as_ref()),
                     via(&b.name_source),
                     b.data_path.clone().unwrap_or_default(),
+                    public_cell(b),
                 ]
             })
             .collect();
-        table(&["NAME", "ACCESS", "OWNER", "VIA", "PATH"], &rows)
+        table(&["NAME", "ACCESS", "OWNER", "VIA", "PATH", "PUBLIC"], &rows)
     };
     if !response.conflicts.is_empty() {
         out.push('\n');
@@ -475,6 +492,8 @@ mod tests {
         let mine = BucketEntry {
             owned: true,
             data_path: Some("/srv/alice/data".into()),
+            public: Some("k3x9v2abc012-data".into()),
+            public_listable: Some(true),
             ..entry(
                 "b-1",
                 "data",
@@ -519,13 +538,15 @@ mod tests {
 
         assert_eq!(
             lines[0].split_whitespace().collect::<Vec<_>>(),
-            ["NAME", "ACCESS", "OWNER", "VIA", "PATH"]
+            ["NAME", "ACCESS", "OWNER", "VIA", "PATH", "PUBLIC"]
         );
         assert_eq!(column(lines[0], "ACCESS"), column(lines[1], "read-write"));
         assert_eq!(column(lines[0], "OWNER"), column(lines[1], "you"));
         assert_eq!(column(lines[0], "VIA"), column(lines[2], "shared with you"));
         assert_eq!(column(lines[0], "PATH"), column(lines[1], "/srv/alice/data"));
+        assert_eq!(column(lines[0], "PUBLIC"), column(lines[1], "k3x9v2abc012-data (listable)"));
         assert_eq!(column(lines[0], "OWNER"), column(lines[2], "robert"));
+        assert!(!lines[2].contains("k3x9v2"), "a share recipient is not told of the publication");
         // The owner cell, not the hyphen in `read-only` on the same line.
         assert_eq!(column(lines[0], "OWNER"), column(lines[3], " - ") + 1);
         assert!(

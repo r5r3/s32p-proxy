@@ -198,7 +198,7 @@ def test_the_table_says_whose_each_bucket_is_and_what_is_hidden(world):
     run = s32p("--config", str(world.site), "buckets", "--access-key", KEY)
     assert run.returncode == 0, run.stderr
     assert _cells(run.stdout) == [
-        ["NAME", "ACCESS", "OWNER", "VIA", "PATH"],
+        ["NAME", "ACCESS", "OWNER", "VIA", "PATH", "PUBLIC"],
         ["data", "read-write", "you", "owner", str(world.buckets / "mine")],
         ["from-them", "read-only", f"uid {OTHER_UID}", "shared with you"],
         [""],
