@@ -61,6 +61,20 @@
 
   --color-focus: #1d6fb8;
 
+  /* --- The footer band (`SiteFooter`). By default it is the page itself, with
+   * a rule above it; a corporate theme gives it a ground of its own. Inside
+   * it, `fg-default`, `fg-muted`, `fg-accent`, `bg-default`, `bg-muted`,
+   * `border-default` and `focus` are re-pointed at these, so what sits in the
+   * band — the language choice — follows it. */
+  --color-footer-bg: var(--color-bg-inset);
+  --color-footer-fg: var(--color-fg-muted);
+  --color-footer-fg-strong: var(--color-fg-default);
+  --color-footer-link: var(--color-fg-muted);
+  --color-footer-border: var(--color-border-default);
+  --color-footer-control-bg: var(--color-bg-muted);
+  --color-footer-control-bg-chosen: var(--color-bg-default);
+  --color-footer-focus: var(--color-focus);
+
   /* Behind a modal. A surface like any other, so a theme can darken or lighten
    * it with the rest rather than being stuck with ours. */
   --color-backdrop: rgba(28, 32, 36, 0.4);
@@ -113,6 +127,25 @@
   --border-width-thick: 0.125rem;
   --focus-outline-width: 0.125rem;
   --focus-outline-offset: -0.125rem;
+  /* `solid` here; a corporate design that marks focus with a dashed ring says
+   * so in one line rather than by restyling every control. */
+  --focus-outline-style: solid;
+
+  /* The logo's height in the bar, and on the centred one-thing pages. Its
+   * width follows from the file, so a wide corporate mark and our compact one
+   * need nothing but this — the bar grows with it. */
+  --logo-height: 1.75rem;
+  --logo-height-large: 2rem;
+
+  /* The footer band's emblem, if the site has one: an image behind the footer,
+   * sized and placed as a CSS background is. The URL is absolute
+   * (`url("/theme/footer.svg")`) — a relative one in a custom property is
+   * resolved against whichever stylesheet uses it, not the theme's. A large
+   * emblem needs the band to be tall enough to show it. */
+  --footer-image: none;
+  --footer-image-position: center;
+  --footer-image-size: auto;
+  --footer-min-height: auto;
 
   /* Long German compounds need the room; prose stops being readable past it. */
   --measure: 62ch;
@@ -159,6 +192,15 @@
 
     --color-focus: #6cb3ef;
 
+    --color-footer-bg: var(--color-bg-inset);
+    --color-footer-fg: var(--color-fg-muted);
+    --color-footer-fg-strong: var(--color-fg-default);
+    --color-footer-link: var(--color-fg-muted);
+    --color-footer-border: var(--color-border-default);
+    --color-footer-control-bg: var(--color-bg-muted);
+    --color-footer-control-bg-chosen: var(--color-bg-default);
+    --color-footer-focus: var(--color-focus);
+
     --color-backdrop: rgba(0, 0, 0, 0.6);
 
     --shadow-resting-small: 0 1px 1px rgba(0, 0, 0, 0.4), 0 1px 3px rgba(0, 0, 0, 0.3);
@@ -193,6 +235,15 @@
   --color-btn-primary-bg-hover: #38927a;
 
   --color-focus: #6cb3ef;
+
+  --color-footer-bg: var(--color-bg-inset);
+  --color-footer-fg: var(--color-fg-muted);
+  --color-footer-fg-strong: var(--color-fg-default);
+  --color-footer-link: var(--color-fg-muted);
+  --color-footer-border: var(--color-border-default);
+  --color-footer-control-bg: var(--color-bg-muted);
+  --color-footer-control-bg-chosen: var(--color-bg-default);
+  --color-footer-focus: var(--color-focus);
 
   --color-backdrop: rgba(0, 0, 0, 0.6);
 

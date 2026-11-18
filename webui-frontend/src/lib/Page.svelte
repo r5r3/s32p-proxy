@@ -10,7 +10,7 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
 
-  import LanguageChoice from "./LanguageChoice.svelte";
+  import SiteFooter from "./SiteFooter.svelte";
   import { t } from "./i18n.svelte";
   import { currentPath, intercept } from "./router.svelte";
   import { endSession, session } from "./session.svelte";
@@ -38,62 +38,57 @@
   }
 </script>
 
-<header>
-  <div class="bar">
-    <a class="mark" href="/" onclick={intercept}>
-      <!-- Served from /theme/, with per-file fallback to the built-in mark, and
-           as an image: an SVG is never inlined into this document (§6.2). -->
-      <img src="/theme/logo.svg" alt={site.product_name ?? t("app.name")} height="28" />
-    </a>
+<div class="shell">
+  <header>
+    <div class="bar">
+      <a class="mark" href="/" onclick={intercept}>
+        <!-- Served from /theme/, with per-file fallback to the built-in mark, and
+             as an image: an SVG is never inlined into this document (§6.2). -->
+        <img src="/theme/logo.svg" alt={site.product_name ?? t("app.name")} />
+      </a>
 
-    <!-- The one page in this shell that is public is the issued secret (§7.4),
-         which renders in-memory state and can be reached with no session at
-         all. Neither the navigation nor a *Sign out* belongs to that visitor,
-         and an empty username beside a button would be worse than neither. -->
-    {#if session.user !== null}
-      <nav>
-        {#each links as link (link.href)}
-          <a
-            href={link.href}
-            onclick={intercept}
-            class:here={current(link.href)}
-            aria-current={current(link.href) ? "page" : undefined}
-          >
-            {link.label}
-          </a>
-        {/each}
-      </nav>
+      <!-- The one page in this shell that is public is the issued secret (§7.4),
+           which renders in-memory state and can be reached with no session at
+           all. Neither the navigation nor a *Sign out* belongs to that visitor,
+           and an empty username beside a button would be worse than neither. -->
+      {#if session.user !== null}
+        <nav>
+          {#each links as link (link.href)}
+            <a
+              href={link.href}
+              onclick={intercept}
+              class:here={current(link.href)}
+              aria-current={current(link.href) ? "page" : undefined}
+            >
+              {link.label}
+            </a>
+          {/each}
+        </nav>
 
-      <div class="who">
-        <span>{session.user.username}</span>
-        <button type="button" onclick={endSession}>{t("nav.signOut")}</button>
-      </div>
-    {/if}
-  </div>
-</header>
-
-<main>
-  {@render children()}
-</main>
-
-<footer>
-  <div class="bar">
-    {#if site.footer}
-      <p class="site">{site.footer}</p>
-    {/if}
-    <nav class="links">
-      {#if site.support_url}
-        <a href={site.support_url}>{site.support_label ?? t("site.support")}</a>
+        <div class="who">
+          <span>{session.user.username}</span>
+          <button type="button" onclick={endSession}>{t("nav.signOut")}</button>
+        </div>
       {/if}
-      {#if site.imprint_url}
-        <a href={site.imprint_url}>{site.imprint_label ?? t("site.imprint")}</a>
-      {/if}
-    </nav>
-    <LanguageChoice />
-  </div>
-</footer>
+    </div>
+  </header>
+
+  <main>
+    {@render children()}
+  </main>
+
+  <SiteFooter />
+</div>
 
 <style>
+  /* The full viewport at least, so that the footer sits at the bottom of a
+     short page instead of halfway up it. */
+  .shell {
+    display: flex;
+    flex-direction: column;
+    min-height: 100dvh;
+  }
+
   header {
     background: var(--color-bg-default);
     border-bottom: var(--border-width) solid var(--color-border-default);
@@ -114,6 +109,11 @@
 
   .mark {
     display: flex;
+  }
+
+  .mark img {
+    height: var(--logo-height);
+    width: auto;
   }
 
   nav {
@@ -166,37 +166,11 @@
   }
 
   main {
+    flex: 1;
     margin: 0 auto;
     max-width: var(--measure-wide);
     padding: var(--space-xl) var(--space-lg) var(--space-xxl);
     width: 100%;
-  }
-
-  footer {
-    border-top: var(--border-width) solid var(--color-border-default);
-  }
-
-  footer .bar {
-    align-items: center;
-    flex-wrap: wrap;
-    justify-content: space-between;
-  }
-
-  .site {
-    color: var(--color-fg-muted);
-    font-size: var(--text-size-caption);
-    margin: 0;
-  }
-
-  .links {
-    flex: 0;
-  }
-
-  .links a {
-    color: var(--color-fg-muted);
-    font-size: var(--text-size-caption);
-    font-weight: var(--text-weight-normal);
-    padding: 0;
   }
 
   /* Below Primer's `medium` breakpoint the bar stops being one line: the

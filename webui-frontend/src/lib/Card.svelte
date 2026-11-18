@@ -8,7 +8,7 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
 
-  import LanguageChoice from "./LanguageChoice.svelte";
+  import SiteFooter from "./SiteFooter.svelte";
   import { t } from "./i18n.svelte";
   import { intercept } from "./router.svelte";
   import { siteStrings } from "./site.svelte";
@@ -18,46 +18,48 @@
   const site = $derived(siteStrings());
 </script>
 
-<main>
-  <a class="mark" href="/" onclick={intercept}>
-    <!-- Served from /theme/, with per-file fallback to the built-in mark, and
-         as an image: an SVG is never inlined into this document (§6.2). -->
-    <img src="/theme/logo.svg" alt={site.product_name ?? t("app.name")} height="32" />
-  </a>
+<div class="shell">
+  <main>
+    <a class="mark" href="/" onclick={intercept}>
+      <!-- Served from /theme/, with per-file fallback to the built-in mark, and
+           as an image: an SVG is never inlined into this document (§6.2). -->
+      <img src="/theme/logo.svg" alt={site.product_name ?? t("app.name")} />
+    </a>
 
-  <div class="card">
-    {@render children()}
-  </div>
+    <div class="card">
+      {@render children()}
+    </div>
+  </main>
 
-  <footer>
-    {#if site.footer}
-      <p class="site">{site.footer}</p>
-    {/if}
-    <nav class="links">
-      {#if site.support_url}
-        <a href={site.support_url}>{site.support_label ?? t("site.support")}</a>
-      {/if}
-      {#if site.imprint_url}
-        <a href={site.imprint_url}>{site.imprint_label ?? t("site.imprint")}</a>
-      {/if}
-    </nav>
-    <LanguageChoice />
-  </footer>
-</main>
+  <SiteFooter />
+</div>
 
 <style>
+  /* The card is centred in what the footer leaves of the viewport, and the
+     footer sits at the bottom of it — the same band as on every other page. */
+  .shell {
+    display: flex;
+    flex-direction: column;
+    min-height: 100dvh;
+  }
+
   main {
     align-items: center;
     display: flex;
+    flex: 1;
     flex-direction: column;
     justify-content: center;
-    min-height: 100dvh;
     padding: var(--space-xl);
   }
 
   .mark {
     display: flex;
     padding-bottom: var(--space-xl);
+  }
+
+  .mark img {
+    height: var(--logo-height-large);
+    width: auto;
   }
 
   .card {
@@ -68,30 +70,5 @@
     max-width: var(--measure);
     padding: var(--space-xxl);
     width: 100%;
-  }
-
-  footer {
-    align-items: center;
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-sm);
-    padding-top: var(--space-lg);
-    text-align: center;
-  }
-
-  .site {
-    color: var(--color-fg-muted);
-    font-size: var(--text-size-caption);
-    margin: 0;
-  }
-
-  .links {
-    display: flex;
-    gap: var(--space-lg);
-    justify-content: center;
-  }
-
-  .links a {
-    font-size: var(--text-size-caption);
   }
 </style>

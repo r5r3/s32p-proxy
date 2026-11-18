@@ -88,6 +88,6 @@ samp {
 /* One visible focus ring for everything, because the portal is usable by
  * keyboard or it is not usable by some of the people it is for. */
 :focus-visible {
-  outline: var(--focus-outline-width) solid var(--color-focus);
+  outline: var(--focus-outline-width) var(--focus-outline-style) var(--color-focus);
   outline-offset: 2px;
 }
