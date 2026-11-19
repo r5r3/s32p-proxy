@@ -39,8 +39,10 @@ theme:
   #     logo.svg
   #     favicon.svg
   #     fonts/*.woff2  a licensed typeface belongs here, not in any repository
-  #     theme.toml     product name, footer, support and imprint links, and the
-  #                    entitlement hint, per language; read at startup, never served
+  #     footer.svg     optional emblem behind the footer (see --footer-image)
+  #     theme.toml     product name; the footer's heading, address, links and
+  #                    short line; support and imprint links; the entitlement
+  #                    hint — per language; read at startup, never served
   #
   # Served with an allow-list of extensions, a fixed content type each, the
   # path confined to this directory, and `Content-Security-Policy: sandbox`.

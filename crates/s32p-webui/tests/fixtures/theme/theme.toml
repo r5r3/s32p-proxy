@@ -3,9 +3,24 @@ product_name = "Example Object Store"
 support_url = "mailto:storage@example.org"
 imprint_url = "https://example.org/imprint"
 
+[[footer_links]]
+label = "Privacy"
+url = "https://example.org/privacy"
+
 [strings.de]
 footer = "Betrieben vom Rechenzentrum der Beispiel-Universität"
 entitlement_hint = "Mitgliedschaft in der Gruppe s3-users, die Ihre Gruppenleitung beantragen kann"
+footer_heading = """
+Beispiel-Universität
+Rechenzentrum"""
+
+[[strings.de.footer_links]]
+label = "Datenschutz"
+url = "https://example.org/datenschutz"
+
+[[strings.de.footer_links]]
+label = "Barrierefreiheit"
+url = "https://example.org/barrierefreiheit"
 
 [strings.en]
 footer = "Run by the computing centre of Example University"

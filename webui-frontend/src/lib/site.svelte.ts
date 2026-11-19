@@ -20,6 +20,9 @@ import { i18n } from "./i18n.svelte";
 export type SiteStrings = {
   product_name?: string;
   footer?: string;
+  footer_heading?: string;
+  footer_address?: string;
+  footer_links?: { label: string; url: string }[];
   support_url?: string;
   support_label?: string;
   imprint_url?: string;

@@ -86,8 +86,21 @@ pub struct Theme {
 pub struct Site {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub product_name:     Option<String>,
+    /// A short line in the footer's bottom row, beside the language choice —
+    /// who runs this, or a copyright.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub footer:           Option<String>,
+    /// The footer's heading: the institution, in bold. Line breaks are kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub footer_heading:   Option<String>,
+    /// Under the heading: an address, or any few lines. Line breaks are kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub footer_address:   Option<String>,
+    /// The footer's row of links — privacy, accessibility, a sitemap — in the
+    /// order given, before the imprint and support links. A language that
+    /// has its own list replaces the shared one; the two are not merged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub footer_links:     Option<Vec<Link>>,
     /// Where to ask for help. `https:` or `mailto:`, and nothing else.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub support_url:      Option<String>,
@@ -101,6 +114,15 @@ pub struct Site {
     /// the §7.8 page's second sentence, in the operator's own words.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entitlement_hint: Option<String>,
+}
+
+/// A link the site puts in its footer. Plain text and a URL, as everything in
+/// `theme.toml` is; the URL is `https:` or `mailto:` (see `check_links`).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Link {
+    pub label: String,
+    pub url:   String,
 }
 
 /// `theme.toml` as it is written: language-neutral values at the top, and a
@@ -264,17 +286,15 @@ fn resolve(file: &StringsFile) -> BTreeMap<String, Site> {
             .filter(|l| **l != locale)
             .filter_map(|l| file.strings.get(*l))
             .collect();
-        let pick = |get: fn(&Site) -> &Option<String>| -> Option<String> {
-            get(&own)
-                .clone()
-                .or_else(|| get(&file.shared).clone())
-                .or_else(|| other.iter().find_map(|s| get(s).clone()))
-        };
+        let pick = |get: fn(&Site) -> &Option<String>| fallback(&own, &file.shared, &other, get);
         out.insert(
             locale.to_string(),
             Site {
                 product_name:     pick(|s| &s.product_name),
                 footer:           pick(|s| &s.footer),
+                footer_heading:   pick(|s| &s.footer_heading),
+                footer_address:   pick(|s| &s.footer_address),
+                footer_links:     fallback(&own, &file.shared, &other, |s| &s.footer_links),
                 support_url:      pick(|s| &s.support_url),
                 support_label:    pick(|s| &s.support_label),
                 imprint_url:      pick(|s| &s.imprint_url),
@@ -286,6 +306,20 @@ fn resolve(file: &StringsFile) -> BTreeMap<String, Site> {
     out
 }
 
+/// One value, by the rule `resolve` describes: the locale's own, the shared
+/// one, then another locale's.
+fn fallback<T: Clone>(
+    own: &Site,
+    shared: &Site,
+    other: &[&Site],
+    get: fn(&Site) -> &Option<T>,
+) -> Option<T> {
+    get(own)
+        .clone()
+        .or_else(|| get(shared).clone())
+        .or_else(|| other.iter().find_map(|s| get(s).clone()))
+}
+
 /// A link value is `https:` or `mailto:`, or startup fails.
 ///
 /// Operator-controlled or not, a configuration file should not be a
@@ -294,10 +328,11 @@ fn resolve(file: &StringsFile) -> BTreeMap<String, Site> {
 fn check_links(file: &StringsFile) -> Result<()> {
     let everything = std::iter::once(&file.shared).chain(file.strings.values());
     for site in everything {
-        for (what, value) in
-            [("support_url", &site.support_url), ("imprint_url", &site.imprint_url)]
-        {
-            let Some(value) = value else { continue };
+        let footer = site.footer_links.iter().flatten().map(|link| ("footer_links url", &link.url));
+        let named = [("support_url", &site.support_url), ("imprint_url", &site.imprint_url)]
+            .into_iter()
+            .filter_map(|(what, value)| value.as_ref().map(|v| (what, v)));
+        for (what, value) in named.chain(footer) {
             let ok = value.starts_with("https://") || value.starts_with("mailto:");
             if !ok {
                 bail!("{what} {value:?} must start with https:// or mailto:");
@@ -445,6 +480,41 @@ mod tests {
 
         let why = Theme::load(Some(&dir)).expect_err("a config file is not a script");
         assert!(format!("{why:#}").contains("https://"), "{why:#}");
+        std::fs::remove_dir_all(dir).expect("clean up");
+    }
+
+    #[test]
+    fn the_footer_links_are_a_list_per_language_and_replace_rather_than_merge() {
+        let theme = Theme::load(Some(&fixture())).expect("loads");
+        let labels = |locale: &str| -> Vec<String> {
+            theme.strings[locale]
+                .footer_links
+                .as_ref()
+                .expect("links")
+                .iter()
+                .map(|l| l.label.clone())
+                .collect()
+        };
+        assert_eq!(labels("de"), ["Datenschutz", "Barrierefreiheit"], "in the order written");
+        // English has no list of its own: the shared one, whole — not German's.
+        assert_eq!(labels("en"), ["Privacy"]);
+        assert_eq!(
+            theme.strings["de"].footer_heading.as_deref(),
+            Some("Beispiel-Universität\nRechenzentrum"),
+            "line breaks survive"
+        );
+    }
+
+    #[test]
+    fn a_footer_link_that_is_not_https_or_mailto_stops_the_service_starting() {
+        let dir = scratch("bad-footer-link");
+        std::fs::write(
+            dir.join(STRINGS_FILE),
+            "[[strings.de.footer_links]]\nlabel = \"x\"\nurl = \"javascript:alert(1)\"\n",
+        )
+        .expect("write");
+        let why = Theme::load(Some(&dir)).expect_err("a footer link is not a script either");
+        assert!(format!("{why:#}").contains("footer_links"), "{why:#}");
         std::fs::remove_dir_all(dir).expect("clean up");
     }
 
