@@ -337,23 +337,34 @@ def test_the_publish_checkbox_gives_a_bare_prefix_name(page: Page, stocked: Stac
     prompt.get_by_role("button", name="Continue").click()
 
     # The published address is the bare 12-char prefix — no dash, no "data".
-    address = page.locator("dt", has_text="Public address").locator("+ dd code")
+    # Shown either as the full URL ending in "/" (with a public endpoint) or as
+    # "<name>/<key>" (without one); the public name is the last segment.
+    address = page.locator("#public-access code").first
     expect(address).to_be_visible()
     shown = address.text_content().strip()
-    bare = shown.split("/")[0]
+    bare = re.search(r"([^/]+)/(?:<key>)?$", shown).group(1)
     assert re.fullmatch(r"[a-z0-9]{12}", bare), f"not a bare prefix: {shown!r}"
 
-    # Unchecking the box on the bucket page saves: the empty suffix field means
-    # the bucket's own name, so the same prefix gains "-data" back.
+    # Unchecking the box on the bucket page renames: the empty suffix field
+    # means the bucket's own name, so the same prefix gains "-data" back. It
+    # breaks the old address, so it is confirmed in a dialog first.
     page.get_by_role(
         "checkbox", name="Use only the random prefix, no readable tail"
     ).uncheck()
     expect(page.get_by_label("Public name ends with")).to_be_enabled()
-    page.get_by_role("button", name="Save").click()
-    expect(address).to_have_text(f"{bare}-data/<key>")
+    page.get_by_role("button", name="Change address…").click()
+    confirm = page.get_by_role("dialog")
+    confirm.get_by_role("button", name="Change address", exact=True).click()
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    expect(address).to_contain_text(f"{bare}-data/")
+    # The field shows the suffix as it now stands.
+    expect(page.get_by_label("Public name ends with")).to_have_value("data")
 
     # Leave the fixture as it was.
-    page.get_by_role("button", name="Make it private again").click()
+    page.get_by_role("button", name="Make it private again…").click()
+    page.get_by_role("dialog").get_by_role(
+        "button", name="Make it private", exact=True
+    ).click()
     expect(page.get_by_text("This bucket is private")).to_be_visible()
 
 

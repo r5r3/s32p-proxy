@@ -20,15 +20,6 @@ export type UnpublishedResult = {
  *  `suffix: ""` strips the name down to the bare prefix (§17.2). */
 export type PublicUpdate = { suffix?: string; listable?: boolean };
 
-/** The random prefix length (§17.2); a public name of exactly this length is
- *  prefix-only. */
-export const PREFIX_LEN = 12;
-
-/** Whether a public name is the bare random prefix, with no suffix. */
-export function isPrefixOnly(publicName: string): boolean {
-  return publicName.length === PREFIX_LEN;
-}
-
 const of = (bucketId: string) => `/api/buckets/${encodeURIComponent(bucketId)}`;
 
 /** Publish `bucketId` under `<random prefix>-<suffix>`; asks for the password. */
@@ -64,14 +55,4 @@ export function rotatePublic(bucketId: string): Promise<Answer<PublicResult>> {
 /** Unpublish. No password: it only narrows. */
 export function unpublish(bucketId: string): Promise<Answer<UnpublishedResult>> {
   return deleteJson<UnpublishedResult>(`${of(bucketId)}/public`, undefined);
-}
-
-/** The public URL of a published bucket, path-style — the form that always
- *  works (design §17.10 Q3); `endpoint` is the proxy's `server.public_endpoint`
- *  when the deployment names one. */
-export function publicUrl(endpoint: string | undefined, publicName: string): string {
-  const base = endpoint !== undefined && endpoint !== "" ? endpoint.replace(/\/+$/, "") : null;
-  return base === null
-    ? `${publicName}/<key>`
-    : `${base}/${publicName}/<key>`;
 }

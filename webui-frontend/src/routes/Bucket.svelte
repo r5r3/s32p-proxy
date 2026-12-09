@@ -7,6 +7,7 @@
      types their password rather than after. -->
 <script lang="ts">
   import Button from "../lib/Button.svelte";
+  import ConfirmDialog from "../lib/ConfirmDialog.svelte";
   import Field from "../lib/Field.svelte";
   import Label from "../lib/Label.svelte";
   import Loading from "../lib/Loading.svelte";
@@ -19,14 +20,8 @@
   import { unregisterBucket } from "../lib/buckets";
   import { day } from "../lib/format";
   import { t } from "../lib/i18n.svelte";
-  import {
-    isPrefixOnly,
-    publishBucket,
-    publicUrl,
-    rotatePublic,
-    unpublish,
-    updatePublic,
-  } from "../lib/public";
+  import { publishBucket, rotatePublic, unpublish, updatePublic } from "../lib/public";
+  import { isPrefixOnly, publicBase, publicUrl, renamed, suffixOf } from "../lib/publicName";
   import { reaching } from "../lib/reach";
   import { fromWire, typed } from "../lib/recipient";
   import { intercept, routeParams } from "../lib/router.svelte";
@@ -321,13 +316,29 @@
   let listable = $state(false);
   // The suffix form's prefix-only checkbox.
   let prefixOnly = $state(false);
+  /** News and failures about public access, said in its own section rather
+   *  than at the top of the page, far from the control that caused them. */
+  let pubNotice = $state<string | null>(null);
+  let pubTrouble = $state<string | null>(null);
+  /** The act waiting for a yes: each of these breaks every link handed out. */
+  let confirming = $state<"rename" | "rotate" | "unpublish" | null>(null);
+  let confirmProblem = $state<string | null>(null);
+  let copied = $state<"idle" | "copied" | "failed">("idle");
 
-  // Whether saving the suffix form would change anything: the box flipped, or
-  // a non-empty suffix typed. (Unchecking on a bare-prefix name restores the
-  // bucket's own name as the suffix, so that alone is a change.)
+  /** The public name the suffix form would give. An empty field means the
+   *  bucket's own name — the same default as at publish. */
+  const nextName = $derived.by(() => {
+    if (bucket?.public === undefined) return null;
+    return renamed(bucket.public, prefixOnly ? "" : publicSuffix.trim() || bucket.name);
+  });
+
+  // Whether saving the suffix form would change the address at all.
   const suffixChangePending = $derived(
-    prefixOnly !== (bucket?.public !== undefined && isPrefixOnly(bucket.public)) ||
-      publicSuffix.trim() !== "",
+    nextName !== null && bucket?.public !== undefined && nextName !== bucket.public,
+  );
+
+  const pubBase = $derived(
+    bucket?.public === undefined ? null : publicBase(s3Facts().endpoint, bucket.public),
   );
 
   // The proxy's facts, asked once per session: the endpoint for printing the
@@ -335,15 +346,42 @@
   // (§17.7) — the publish controls are not offered when it has said no.
   $effect(() => {
     void loadS3();
-    if (bucket?.public !== undefined) {
-      listable = bucket.public_listable ?? false;
-      prefixOnly = isPrefixOnly(bucket.public);
+  });
+
+  // The form shows the address as it stands — the current suffix in the field,
+  // not an empty one the owner has to compare with the URL by eye. Reset each
+  // time the stored name changes, i.e. after every successful save.
+  $effect(() => {
+    const name = bucket?.public;
+    if (name !== undefined) {
+      listable = bucket?.public_listable ?? false;
+      prefixOnly = isPrefixOnly(name);
+      publicSuffix = suffixOf(name);
+    } else {
+      // Unpublished: the publish dialog starts from nothing.
+      publicSuffix = "";
     }
+    copied = "idle";
   });
 
   /** False only when the proxy has said the switch is off; absent means it
    *  has not said (no channel), and the controls are offered. */
   const publicAllowed = $derived(s3Facts().public_sharing_enabled !== false);
+
+  /** The proxy's delay, in the words of public access — not those of a share,
+   *  whose sentence is about a person seeing the bucket. */
+  function soonPublic(seconds: number): string {
+    return seconds === 0 ? t("public.nowVisible") : t("public.withinSeconds", { seconds });
+  }
+
+  async function copyAddress(text: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = "copied";
+    } catch {
+      copied = "failed";
+    }
+  }
 
   async function makePublic(password: string): Promise<void> {
     busy = true;
@@ -360,71 +398,71 @@
       return;
     }
     publishing = false;
-    publicSuffix = "";
     publishListable = false;
     publishPrefixOnly = false;
-    notice = `${t("public.published")} ${soon(answer.value.visible_within_secs)}`;
+    pubTrouble = null;
+    pubNotice = `${t("public.published")} ${soonPublic(answer.value.visible_within_secs)}`;
     await load();
   }
 
-  async function saveSuffix(event: SubmitEvent): Promise<void> {
+  function askRename(event: SubmitEvent): void {
     event.preventDefault();
+    if (suffixChangePending) confirming = "rename";
+  }
+
+  function cancelConfirm(): void {
+    confirming = null;
+    confirmProblem = null;
+  }
+
+  /** Run the confirmed act; the dialog stays open, with the failure in it,
+   *  until it succeeds or is cancelled. */
+  async function confirmed(): Promise<void> {
+    const act = confirming;
+    if (act === null) return;
     pubBusy = true;
-    trouble = null;
-    // An empty field means the bucket's own name — the same default as at
-    // publish — so unchecking "prefix only" on a bare-prefix name restores a
-    // suffix; a checked box sends "" (bare prefix, §17.2).
-    const suffix = prefixOnly ? "" : publicSuffix.trim() || bucket?.name || "";
-    const answer = await updatePublic(bucketId, { suffix });
+    confirmProblem = null;
+    let answer;
+    let said: string;
+    if (act === "rename") {
+      // A checked box sends "" (bare prefix, §17.2); an empty field the
+      // bucket's own name, as `nextName` shows it.
+      const suffix = prefixOnly ? "" : publicSuffix.trim() || bucket?.name || "";
+      answer = await updatePublic(bucketId, { suffix });
+      said = t("public.renamed");
+    } else if (act === "rotate") {
+      answer = await rotatePublic(bucketId);
+      said = t("public.rotated");
+    } else {
+      answer = await unpublish(bucketId);
+      said = t("public.unpublished");
+    }
     pubBusy = false;
     if (!answer.ok) {
-      trouble = answer.failure.message;
+      confirmProblem = answer.failure.message;
       return;
     }
-    publicSuffix = "";
-    notice = `${t("public.published")} ${soon(answer.value.visible_within_secs)}`;
+    confirming = null;
+    pubTrouble = null;
+    pubNotice = `${said} ${soonPublic(answer.value.visible_within_secs)}`;
     await load();
   }
 
   // The owner's per-bucket choice whether anonymous callers may list the keys
-  // (§17.10 Q11); flipping it replaces nothing, so no password.
+  // (§17.10 Q11); flipping it replaces nothing, so no password and no question.
   async function toggleListable(): Promise<void> {
     pubBusy = true;
-    trouble = null;
+    pubTrouble = null;
     const answer = await updatePublic(bucketId, { listable });
     pubBusy = false;
     if (!answer.ok) {
-      trouble = answer.failure.message;
+      pubTrouble = answer.failure.message;
       listable = !listable;
       return;
     }
-    notice = `${listable ? t("public.listingOn") : t("public.listingOff")} ${soon(answer.value.visible_within_secs)}`;
-    await load();
-  }
-
-  async function rotate(): Promise<void> {
-    pubBusy = true;
-    trouble = null;
-    const answer = await rotatePublic(bucketId);
-    pubBusy = false;
-    if (!answer.ok) {
-      trouble = answer.failure.message;
-      return;
-    }
-    notice = `${t("public.rotated")} ${soon(answer.value.visible_within_secs)}`;
-    await load();
-  }
-
-  async function makePrivate(): Promise<void> {
-    pubBusy = true;
-    trouble = null;
-    const answer = await unpublish(bucketId);
-    pubBusy = false;
-    if (!answer.ok) {
-      trouble = answer.failure.message;
-      return;
-    }
-    notice = `${t("public.unpublished")} ${soon(answer.value.visible_within_secs)}`;
+    const state = listable ? t("public.listingOn") : t("public.listingOff");
+    // The two states are phrased to follow a label; as news they are a sentence.
+    pubNotice = `${state.charAt(0).toUpperCase()}${state.slice(1)}. ${soonPublic(answer.value.visible_within_secs)}`;
     await load();
   }
 </script>
@@ -453,7 +491,14 @@
     <a href="/" onclick={intercept}>{t("bucket.back")}</a>
   {:else}
     {@const shown = bucket ?? conflict}
-    <h1>{shown?.name}</h1>
+    <h1>
+      {shown?.name}
+      {#if bucket?.public !== undefined}
+        <!-- The one fact about this bucket that reaches beyond the cluster, so
+             it is said where the page starts, not only in its section. -->
+        <a class="badge" href="#public-access"><Label tone="accent">{t("buckets.publicBadge")}</Label></a>
+      {/if}
+    </h1>
     <p class="muted"><code>{bucketId}</code></p>
 
     {#if notice !== null}
@@ -539,6 +584,7 @@
         {t("share.add")}
       </Button>
 
+      <section id="public-access" class="public" class:on={bucket.public !== undefined}>
       <h2>{t("public.heading")}</h2>
       {#if !publicAllowed}
         <!-- The proxy has said public sharing is off (§17.7): no controls,
@@ -555,38 +601,47 @@
           </dl>
         {/if}
       {:else if bucket.public === undefined}
+        {#if pubNotice !== null}
+          <Notice tone="success">{pubNotice}</Notice>
+        {/if}
         <p class="muted">{t("public.notPublished")}</p>
         <Button variant="primary" onclick={() => (publishing = true)}>
           {t("public.publish")}
         </Button>
       {:else}
-        <dl>
-          <dt>{t("public.url")}</dt>
-          <dd><code>{publicUrl(s3Facts().endpoint, bucket.public)}</code></dd>
-          <dt>{t("public.listing")}</dt>
-          <dd>{listable ? t("public.listingOn") : t("public.listingOff")}</dd>
-        </dl>
-        <form class="naming" onsubmit={saveSuffix}>
-          <div class="row">
-            <Field
-              id="public-suffix"
-              class="grow"
-              label={t("public.suffix")}
-              bind:value={publicSuffix}
-              disabled={prefixOnly}
-              autocapitalize="none"
-              spellcheck="false"
-            />
-            <Button type="submit" disabled={pubBusy || !suffixChangePending} busy={pubBusy}>
-              {t("alias.save")}
+        <p>{t("public.isPublic")}</p>
+        {#if pubNotice !== null}
+          <Notice tone="success">{pubNotice}</Notice>
+        {/if}
+        {#if pubTrouble !== null}
+          <Notice>{pubTrouble}</Notice>
+        {/if}
+
+        <!-- What the owner comes here for most: the address, to hand out. -->
+        <p class="caption">{t("public.url")}</p>
+        {#if pubBase !== null}
+          <div class="address">
+            <code>{pubBase}</code>
+            <Button size="small" onclick={() => void copyAddress(pubBase ?? "")}>
+              {copied === "copied" ? t("public.copied") : t("public.copy")}
             </Button>
+            {#if listable}
+              <a href={pubBase} target="_blank" rel="noopener noreferrer">
+                {t("public.openListing")}
+              </a>
+            {/if}
           </div>
-          <label>
-            <input type="checkbox" bind:checked={prefixOnly} disabled={pubBusy} />
-            {t("public.prefixOnly")}
-          </label>
-          <p class="muted hint">{t("public.suffixHint")}</p>
-        </form>
+          {#if copied === "failed"}
+            <Notice size="small">{t("public.copyFailed")}</Notice>
+          {/if}
+          <p class="muted hint">
+            {t("public.addressHint", { example: `${pubBase}bericht.pdf` })}
+          </p>
+        {:else}
+          <!-- No `server.public_endpoint`: only the path part is known. -->
+          <p><code>{publicUrl(s3Facts().endpoint, bucket.public)}</code></p>
+        {/if}
+
         <label>
           <input
             type="checkbox"
@@ -597,14 +652,51 @@
           {t("public.listable")}
         </label>
         <p class="muted hint">{t("public.listableHint")}</p>
+
+        <!-- Everything that changes the address, together and under the one
+             warning it shares: the old address stops working. -->
+        <h3>{t("public.addressHeading")}</h3>
+        <p class="muted">{t("public.addressWarning")}</p>
+        <form class="naming" onsubmit={askRename}>
+          <div class="row">
+            <Field
+              id="public-suffix"
+              class="grow"
+              label={t("public.suffix")}
+              bind:value={publicSuffix}
+              disabled={prefixOnly}
+              autocapitalize="none"
+              spellcheck="false"
+            />
+            <Button type="submit" disabled={pubBusy || !suffixChangePending}>
+              {t("public.suffixSave")}
+            </Button>
+          </div>
+          <label class="choice">
+            <input type="checkbox" bind:checked={prefixOnly} disabled={pubBusy} />
+            {t("public.prefixOnly")}
+          </label>
+          {#if suffixChangePending && nextName !== null}
+            <p class="muted hint">
+              {t("public.preview")}
+              <code>{publicBase(s3Facts().endpoint, nextName) ?? `${nextName}/`}</code>
+            </p>
+          {:else}
+            <p class="muted hint">{t("public.suffixHint")}</p>
+          {/if}
+        </form>
         <p class="muted">{t("public.rotateExplain")}</p>
-        <Button size="small" onclick={() => void rotate()} busy={pubBusy}>
+        <Button size="small" onclick={() => (confirming = "rotate")} disabled={pubBusy}>
           {t("public.rotate")}
         </Button>
-        <Button size="small" variant="danger" onclick={() => void makePrivate()} busy={pubBusy}>
+
+        <h3>{t("public.privateHeading")}</h3>
+        <p class="muted">{t("public.privateExplain")}</p>
+        <Button size="small" variant="danger" onclick={() => (confirming = "unpublish")} disabled={pubBusy}>
           {t("public.unpublish")}
         </Button>
       {/if}
+      </section>
 
       <!-- Last on the page and set apart, because it is the one act here that
            cannot be undone with another click. -->
@@ -780,6 +872,34 @@
     </label>
     <p class="muted hint">{t("public.listableHint")}</p>
   </PasswordPrompt>
+{:else if confirming !== null && bucket?.public !== undefined}
+  {@const current = publicBase(s3Facts().endpoint, bucket.public) ?? `${bucket.public}/`}
+  <ConfirmDialog
+    heading={confirming === "rename"
+      ? t("public.renameHeading")
+      : confirming === "rotate"
+        ? t("public.rotateHeading")
+        : t("public.unpublishHeading", { bucket: bucket.name })}
+    warning={confirming === "unpublish" ? t("public.unpublishWarning") : t("public.breakWarning")}
+    confirm={confirming === "rename"
+      ? t("public.renameConfirm")
+      : confirming === "rotate"
+        ? t("public.rotateConfirm")
+        : t("public.unpublishConfirm")}
+    busy={pubBusy}
+    problem={confirmProblem}
+    onconfirm={() => void confirmed()}
+    oncancel={cancelConfirm}
+  >
+    <dl>
+      <dt>{t("public.oldAddress")}</dt>
+      <dd><code>{current}</code></dd>
+      {#if confirming === "rename" && nextName !== null}
+        <dt>{t("public.newAddress")}</dt>
+        <dd><code>{publicBase(s3Facts().endpoint, nextName) ?? `${nextName}/`}</code></dd>
+      {/if}
+    </dl>
+  </ConfirmDialog>
 {/if}
 
 <style>
@@ -864,6 +984,58 @@
     border-top: var(--border-width) solid var(--color-border-default);
     margin-top: var(--space-xl);
     padding-top: var(--space-lg);
+  }
+
+  h1 {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-md);
+  }
+
+  .badge {
+    font-size: var(--text-size-body);
+    text-decoration: none;
+  }
+
+  h3 {
+    font-size: var(--text-size-body);
+    margin: var(--space-xl) 0 var(--space-sm);
+  }
+
+  /* A published bucket's section is framed in the accent colour: its state is
+     the one on this page that reaches beyond the cluster. */
+  .public.on {
+    border: var(--border-width) solid var(--color-border-default);
+    border-left: 4px solid var(--color-fg-accent);
+    border-radius: var(--radius-default);
+    margin-top: var(--space-xl);
+    padding: 0 var(--space-lg) var(--space-lg);
+  }
+
+  .public.on h2 {
+    margin-top: var(--space-lg);
+  }
+
+  .caption {
+    color: var(--color-fg-muted);
+    font-size: var(--text-size-caption);
+    margin: var(--space-lg) 0 var(--space-xs);
+  }
+
+  .address {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-md);
+  }
+
+  .address code {
+    background: var(--color-bg-muted);
+    border: var(--border-width) solid var(--color-border-default);
+    border-radius: var(--radius-default);
+    overflow-wrap: anywhere;
+    padding: var(--space-xs) var(--space-sm);
   }
 
   .naming .row {
