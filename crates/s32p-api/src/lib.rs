@@ -54,7 +54,7 @@ mod shares;
 mod site;
 mod suggest;
 
-pub use auth::{LoginRequest, LoginResponse};
+pub use auth::{Confirmation, LoginRequest, LoginResponse};
 pub use browse::{
     BrowseEntry, BrowseEntryMeta, BrowseListing, BrowseQuery, BrowseResponse, BrowseRoot, BrowseVia,
 };

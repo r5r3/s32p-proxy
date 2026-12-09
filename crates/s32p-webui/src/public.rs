@@ -8,7 +8,9 @@
 //!   in `shares.rs` — a value holding `/` or `?` would otherwise address
 //!   another route.
 //! - **The password is refused empty here**, as on every other route that
-//!   carries one: an empty password is an anonymous bind at the far end.
+//!   carries one: an empty password is an anonymous bind at the far end. An
+//!   absent one is relayed as absent: `admind` lets a recently confirmed
+//!   session leave it out (design note 2026-12-09).
 //!
 //! The publish carries a password — it widens a bucket's reach beyond the
 //! cluster — and so does turning anonymous listing on, which hands every
@@ -52,7 +54,7 @@ async fn publish(
     let Ok(Json(request)) = body else {
         return refuse(ErrorCode::MalformedRequest);
     };
-    if request.password.is_empty() {
+    if request.password.as_deref() == Some("") {
         return refuse(ErrorCode::InvalidPassword);
     }
     match state.client.publish(&session.token, &bucket_id, &request).await {

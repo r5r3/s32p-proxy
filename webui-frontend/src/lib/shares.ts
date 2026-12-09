@@ -79,13 +79,14 @@ export function shareBucket(
   to: Recipient,
   access: AccessLevel,
   shareAs: string | undefined,
-  password: string,
+  /** `null`: a password typed a moment ago stands in (design note 2026-12-09). */
+  password: string | null,
 ): Promise<Answer<ShareResult>> {
   return postJson<ShareResult>(`${of(bucketId)}/shares`, {
     to: wire(to),
     access,
     ...(shareAs === undefined || shareAs === "" ? {} : { share_as: shareAs }),
-    password,
+    ...(password === null ? {} : { password }),
   });
 }
 

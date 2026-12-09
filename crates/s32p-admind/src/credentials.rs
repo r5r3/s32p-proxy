@@ -382,16 +382,13 @@ async fn set_scope(
     // Last, once everything that could refuse it anyway has: a widening is
     // more reach for this key, so the password authorises it. A narrowing does
     // not look at a password it was sent.
-    if widens(key.scope.as_deref(), scope.as_deref()) {
-        let Some(password) = password else {
-            return event.refuse(ErrorCode::PasswordRequired, "a widening carries the password");
-        };
-        if let Err(refused) =
-            authorize::recheck(login, &who, &password, place.as_deref(), &mut event).await
-        {
-            return refused;
-        }
-        drop(password);
+    // Or a window a password opened a moment ago (design note 2026-12-09):
+    // a scope issues no secret. Creating and rotating do, and always ask.
+    if widens(key.scope.as_deref(), scope.as_deref())
+        && let Err(refused) =
+            authorize::step_up(login, &who, password, place.as_deref(), &mut event).await
+    {
+        return refused;
     }
 
     let scoped = UserDoc { scope, ..key };
@@ -887,6 +884,39 @@ mod tests {
         let request = signed("PUT", &path, &with(None, Some(PASSWORD)), &token(&service));
         assert_eq!(answer(&service, request).await.0, StatusCode::OK);
         assert_eq!(now(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_open_window_widens_a_scope_but_never_issues_a_secret() {
+        // Design note 2026-12-09: a password typed a moment ago in the web UI
+        // stands in for a widening — but creating or rotating a key always
+        // wants it typed, window or not.
+        let mut scoped = key("alice-ci", ALICE, "alice", KeyKind::LongTerm);
+        scoped.scope = Some(vec!["b-1".into()]);
+        let keys = Memory::with(&[scoped]);
+        let service = service(keys.clone());
+        let issued = service.tokens.issue_for(ALICE, "alice", true).unwrap();
+        let portal = (issued.access_key, issued.secret_key);
+        service.tokens.confirm(&portal.0).expect("a relayed token opens a window");
+
+        let path = paths::credential_scope("alice-ci");
+        let wider = serde_json::json!({ "bucket_ids": ["b-1", "b-2"] }).to_string();
+        let (status, _) = answer(&service, signed("PUT", &path, &wider, &portal)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(keys.key("alice-ci").unwrap().scope.map(|s| s.len()), Some(2));
+
+        for (method, path) in
+            [("POST", paths::CREDENTIALS.to_string()), ("POST", rotate_path("alice-ci"))]
+        {
+            let answered = answer(&service, signed(method, &path, "{}", &portal)).await;
+            assert_eq!(
+                answered,
+                code(ErrorCode::MalformedRequest),
+                "{method} {path}: no password, no secret"
+            );
+        }
+        assert_eq!(keys.names(), ["alice-ci"]);
+        assert_eq!(keys.key("alice-ci").unwrap().secret_key, "alice-ci-old-secret");
     }
 
     #[test]

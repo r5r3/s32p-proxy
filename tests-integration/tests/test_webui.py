@@ -545,6 +545,9 @@ def test_a_key_is_confined_to_a_bucket_and_given_everything_back(portal):
         listed = session.get(url(portal, "/api/keys")).json()["keys"]
         assert [k for k in listed if k["access_key"] == name][0]["scope"] == [first]
 
+        # Creating the key took the password and opened this session's window
+        # (design note 2026-12-09); locked, a widening wants it again.
+        session.delete(url(portal, "/api/confirmation"), headers=csrf_of(session))
         bare = session.put(
             url(portal, f"/api/keys/{name}/scope"),
             json={"bucket_ids": None},
@@ -620,6 +623,51 @@ def test_the_portal_answers_where_this_person_may_browse(portal):
     anonymous = browser(portal)
     refused = anonymous.get(url(portal, "/api/browse"))
     assert refused.status_code == 401 and refused.json()["error"] == "invalid_credentials"
+
+
+@pytest.mark.requires_openbao
+def test_a_password_typed_in_the_portal_stands_in_for_a_while_and_can_be_locked(portal):
+    """Design note 2026-12-09: a login the portal relayed, under its service
+    credential, opens a short window whenever the password checks out. Within
+    it a widening needs no password; locking it, or a secret being issued,
+    is the exception that always asks."""
+    session = _signed_in(portal)
+    state = session.get(url(portal, "/api/confirmation"))
+    assert state.status_code == 200, state.text
+    assert state.json()["window_secs"] > 0, "a portal login can have one"
+    assert "confirmed_until_epoch_secs" not in state.json(), "closed until a password"
+
+    name = f"{portal.me.pw_name}-window"
+    created = session.post(
+        url(portal, "/api/keys"),
+        json={"suffix": "window", "password": portal.password},
+        headers=csrf_of(session),
+    )
+    assert created.status_code == 201, created.text
+    try:
+        assert "confirmed_until_epoch_secs" in session.get(url(portal, "/api/confirmation")).json()
+        scope = url(portal, f"/api/keys/{name}/scope")
+        narrowed = session.put(scope, json={"bucket_ids": []}, headers=csrf_of(session))
+        assert narrowed.status_code == 200, narrowed.text
+
+        # Within the window: wider without the password.
+        widened = session.put(scope, json={"bucket_ids": None}, headers=csrf_of(session))
+        assert widened.status_code == 200, widened.text
+
+        # A secret is never issued on the window's word.
+        rotated = session.post(
+            url(portal, f"/api/keys/{name}/rotate"), json={}, headers=csrf_of(session)
+        )
+        assert rotated.status_code == 400, rotated.text
+
+        # Locked: it asks again.
+        locked = session.delete(url(portal, "/api/confirmation"), headers=csrf_of(session))
+        assert locked.status_code == 200 and "confirmed_until_epoch_secs" not in locked.json()
+        session.put(scope, json={"bucket_ids": []}, headers=csrf_of(session))
+        again = session.put(scope, json={"bucket_ids": None}, headers=csrf_of(session))
+        assert again.status_code == 403 and again.json()["error"] == "password_required"
+    finally:
+        session.delete(url(portal, f"/api/keys/{name}"), headers=csrf_of(session))
 
 
 @pytest.mark.requires_openbao

@@ -118,6 +118,10 @@ pub async fn recheck(
                 // The name is another account now than when the token was issued.
                 return Err(event.refuse(ErrorCode::NotEntitled, "the username is another uid"));
             }
+            event.confirmed = Some("password");
+            // A password that checked out opens the token's window — or does
+            // nothing, for a token the web UI did not relay (`crate::tokens`).
+            login.tokens.confirm(&who.access_key);
             Ok(person)
         }
         Err((ErrorCode::InvalidCredentials, reason)) => {
@@ -133,6 +137,35 @@ pub async fn recheck(
     }
 }
 
+/// For a change that widens reach but issues no secret — a share, a publish,
+/// turning listing on, widening a scope: the password if one came, and
+/// otherwise a window a password opened a moment ago on this same token
+/// (design note 2026-12-09). Neither is `password_required`, which costs no
+/// attempt: nothing was checked.
+///
+/// **Not for issuing a secret.** Creating or rotating a key calls [`recheck`]
+/// itself and always wants the password typed.
+#[expect(
+    clippy::result_large_err,
+    reason = "the refusal is the response itself, built once per refused request"
+)]
+pub async fn step_up(
+    login: &LoginState,
+    who: &Authenticated,
+    password: Option<String>,
+    place: Option<&Place>,
+    event: &mut Event,
+) -> Result<(), Response> {
+    match password {
+        Some(password) => recheck(login, who, &password, place, event).await.map(drop),
+        None if login.tokens.confirmed(&who.access_key) => {
+            event.confirmed = Some("window");
+            Ok(())
+        }
+        None => Err(event.refuse(ErrorCode::PasswordRequired, "no password and no open window")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use http::StatusCode;
@@ -145,6 +178,7 @@ mod tests {
             username: "alice".to_string(),
             uid: 1000,
             portal_token,
+            service: false,
         }
     }
 

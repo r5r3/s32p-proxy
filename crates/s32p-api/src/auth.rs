@@ -48,6 +48,24 @@ pub struct LoginResponse {
     pub expires_at_epoch_secs: u64,
 }
 
+/// `GET` and `DELETE /v1/auth/confirmation`: the signing token's *recently
+/// confirmed* window (design note 2026-12-09).
+///
+/// Within it, a change that needs the password but issues no secret — a share,
+/// a publish, turning listing on, widening a key's scope — may leave the
+/// password out. Only a login the web UI relayed ever has one; `s32p login`'s
+/// token never does, and creating or rotating a key always wants the password.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Confirmation {
+    /// Until when it is open, in seconds since the Unix epoch. Absent while it
+    /// is closed — never opened, run out, or ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_until_epoch_secs: Option<u64>,
+    /// How long a password opens it for (`confirm_window_secs`); `0` when this
+    /// token can never have one.
+    pub window_secs:                u64,
+}
+
 impl fmt::Debug for LoginResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LoginResponse")

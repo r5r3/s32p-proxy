@@ -697,6 +697,12 @@ auth:
     # Keep the portal's `session.max_per_user` equal to this.
     max_per_uid: 10
     max_active: 10000               # across everybody; at it, login is refused
+    # "Recently confirmed": after the password is typed in the web UI, a share,
+    # a publish, turning listing on or widening a key's scope needs none again
+    # for this long. Fixed, not extended by use; at most 3600; 0 turns it off.
+    # Only for logins the portal relays under its service credential: `s32p`
+    # always asks, and creating or rotating a key always asks.
+    confirm_window_secs: 600
   rate_limit:
     per_username:                   # a delay that doubles, never a lockout
       base_delay_ms: 500

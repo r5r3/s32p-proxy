@@ -23,16 +23,31 @@ pub const PUBLIC_PREFIX_LEN: usize = 12;
 ///
 /// Carries the **password**, like every change that widens a bucket's reach
 /// beyond the cluster (§8.6 measure 4): a portal token alone must not be able
-/// to publish. `suffix` is the owner-chosen tail of the public name, defaulting
-/// to the bucket's canonical name. `listable` asks that anonymous callers may
-/// list the bucket's keys (§17.10 Q8); it defaults to `false`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// to publish. Absent, a password the web UI's session confirmed a moment ago
+/// stands in (design note 2026-12-09); with neither, the answer is
+/// [`crate::ErrorCode::PasswordRequired`]. `suffix` is the owner-chosen tail
+/// of the public name, defaulting to the bucket's canonical name. `listable`
+/// asks that anonymous callers may list the bucket's keys (§17.10 Q8); it
+/// defaults to `false`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suffix:   Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listable: Option<bool>,
-    pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+impl std::fmt::Debug for PublishRequest {
+    /// Never the password, in a log line or a panic.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublishRequest")
+            .field("suffix", &self.suffix)
+            .field("listable", &self.listable)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// `PUT /v1/buckets/{id}/public`: change the settings of a published bucket.

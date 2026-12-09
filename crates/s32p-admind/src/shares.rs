@@ -326,12 +326,13 @@ async fn share(
         return event.refuse(ErrorCode::TooManyShares, "the bucket is at max_shares_per_bucket");
     }
 
+    // The password, or a window one opened a moment ago (design note
+    // 2026-12-09).
     if let Err(refused) =
-        authorize::recheck(login, &who, &password, place.as_deref(), &mut event).await
+        authorize::step_up(login, &who, password, place.as_deref(), &mut event).await
     {
         return refused;
     }
-    drop(password);
 
     let written = state
         .buckets
@@ -1120,6 +1121,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_web_ui_session_that_typed_its_password_a_moment_ago_shares_without_it() {
+        // Design note 2026-12-09: the window opens on a token the web UI
+        // relayed, when a password checks out, and stands in for the next ones.
+        let service = service();
+        let issued = service.tokens.issue_for(ALICE, "alice", true).unwrap();
+        let portal = (issued.access_key, issued.secret_key);
+        let path = paths::bucket_shares("b-mine");
+        let bare = |to: &str| format!(r#"{{"to":"{to}","access":"read_only"}}"#);
+
+        // Before any password: required, and nothing written.
+        let (status, body) =
+            answer(&service, signed("POST", &path, &bare("user:bob"), &portal)).await;
+        assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, ErrorCode::PasswordRequired));
+        assert!(service.buckets.grant("b-mine", &Principal::Uid { uid: BOB }).is_none());
+
+        // A share with the password opens the window …
+        let body = share_body("user:bob", None, PASSWORD);
+        let (status, _) = answer(&service, signed("POST", &path, &body, &portal)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert!(service.tokens.confirmed(&portal.0));
+
+        // … so changing it again needs none.
+        let rw = r#"{"to":"user:bob","access":"read_write"}"#;
+        let (status, body) = answer(&service, signed("POST", &path, rw, &portal)).await;
+        assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&body));
+
+        // Closed — the lock button — it is required again.
+        service.tokens.end_confirmation(&portal.0);
+        let (status, body) =
+            answer(&service, signed("POST", &path, &bare("user:bob"), &portal)).await;
+        assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, ErrorCode::PasswordRequired));
+    }
+
+    #[tokio::test]
+    async fn a_token_s32p_got_never_shares_without_the_password() {
+        let service = service();
+        let cli = token(&service);
+        let path = paths::bucket_shares("b-mine");
+        let body = share_body("user:bob", None, PASSWORD);
+        let (status, _) = answer(&service, signed("POST", &path, &body, &cli)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert!(!service.tokens.confirmed(&cli.0), "no window for the CLI's token");
+
+        let rw = r#"{"to":"user:bob","access":"read_write"}"#;
+        let (status, body) = answer(&service, signed("POST", &path, rw, &cli)).await;
+        assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, ErrorCode::PasswordRequired));
+    }
+
+    #[tokio::test]
     async fn a_proxy_that_did_not_confirm_is_not_claimed_to_have_the_change() {
         let service = service_with(SharingConfig {
             max_shares_per_bucket:  100,
@@ -1377,7 +1427,8 @@ mod tests {
         for body in [
             r#"{"to":"bob","access":"read_only","password":"p"}"#,
             r#"{"to":"user:bob","access":"all","password":"p"}"#,
-            r#"{"to":"user:bob","access":"read_only"}"#,
+            // A missing password is `password_required` now, not malformed.
+            r#"{"to":"user:bob","access":"read_only","password":5}"#,
             "not json",
         ] {
             let (status, answered) = answer(

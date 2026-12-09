@@ -800,27 +800,42 @@ const MAX_PORTAL_TOKEN_SECS: u64 = 30 * 24 * 3600;
 pub struct PortalTokenConfig {
     /// Unused this long, a token expires. Each authenticated request with it
     /// starts the count again.
-    pub idle_secs:         u64,
+    pub idle_secs:           u64,
     /// A token expires this long after login however much it is used: the
     /// longest a stolen token can be used.
-    pub absolute_max_secs: u64,
+    pub absolute_max_secs:   u64,
     /// Tokens one uid holds at once. A login beyond it retires that uid's oldest
     /// token rather than being refused.
-    pub max_per_uid:       usize,
+    pub max_per_uid:         usize,
     /// Tokens across every user. At the cap, login is refused.
-    pub max_active:        usize,
+    pub max_active:          usize,
+    /// How long a password typed in the web UI stands in for the next ones
+    /// (design note 2026-12-09, "recently confirmed"): within this many seconds
+    /// of a correct password, a share, a publish, turning listing on or
+    /// widening a key's scope needs none. A fixed window — use does not extend
+    /// it. Only for logins the web UI relayed; `s32p` always asks, and creating
+    /// or rotating a key always asks. `0` turns it off.
+    pub confirm_window_secs: u64,
 }
 
 impl Default for PortalTokenConfig {
     fn default() -> Self {
         Self {
-            idle_secs:         3600,
-            absolute_max_secs: 43_200,
-            max_per_uid:       10,
-            max_active:        10_000,
+            idle_secs:           3600,
+            absolute_max_secs:   43_200,
+            max_per_uid:         10,
+            max_active:          10_000,
+            confirm_window_secs: DEFAULT_CONFIRM_WINDOW_SECS,
         }
     }
 }
+
+/// `auth.portal_tokens.confirm_window_secs` unless set: ten minutes.
+pub const DEFAULT_CONFIRM_WINDOW_SECS: u64 = 600;
+
+/// The ceiling on `auth.portal_tokens.confirm_window_secs`: an hour. Longer and
+/// the window stops being "a moment ago" and becomes "this session".
+pub const MAX_CONFIRM_WINDOW_SECS: u64 = 3600;
 
 impl AdmindConfig {
     pub fn from_yaml_str(s: &str) -> Result<Self> {
@@ -887,6 +902,12 @@ impl AdmindConfig {
                 "auth.portal_tokens.idle_secs ({}) must not exceed absolute_max_secs ({})",
                 tokens.idle_secs,
                 tokens.absolute_max_secs
+            );
+        }
+        if tokens.confirm_window_secs > MAX_CONFIRM_WINDOW_SECS {
+            bail!(
+                "auth.portal_tokens.confirm_window_secs must not exceed {MAX_CONFIRM_WINDOW_SECS} \
+                 (an hour); 0 turns it off"
             );
         }
         if tokens.max_per_uid > tokens.max_active {
@@ -1143,10 +1164,11 @@ openbao:
         assert_eq!(
             cfg.auth.portal_tokens,
             PortalTokenConfig {
-                idle_secs:         3600,
-                absolute_max_secs: 43_200,
-                max_per_uid:       10,
-                max_active:        10_000,
+                idle_secs:           3600,
+                absolute_max_secs:   43_200,
+                max_per_uid:         10,
+                max_active:          10_000,
+                confirm_window_secs: DEFAULT_CONFIRM_WINDOW_SECS,
             }
         );
     }
@@ -1173,6 +1195,7 @@ openbao:
             ("absolute_max_secs: 99999999999", "absolute_max_secs must not exceed"),
             ("idle_secs: 7200\n    absolute_max_secs: 3600", "idle_secs (7200) must not exceed"),
             ("max_per_uid: 20\n    max_active: 10", "max_per_uid (20) must not exceed"),
+            ("confirm_window_secs: 3601", "confirm_window_secs must not exceed"),
         ] {
             let err = AdmindConfig::from_yaml_str(&format!(
                 "{MINIMAL}auth:\n  portal_tokens:\n    {limits}\n"

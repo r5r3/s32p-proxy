@@ -11,6 +11,7 @@
   import type { Snippet } from "svelte";
 
   import SiteFooter from "./SiteFooter.svelte";
+  import { confirmedFor, loadConfirmation, lockConfirmation, minutesLeft } from "./confirmation.svelte";
   import { t } from "./i18n.svelte";
   import { currentPath, intercept } from "./router.svelte";
   import { endSession, session } from "./session.svelte";
@@ -19,6 +20,13 @@
   let { children }: { children: Snippet } = $props();
 
   const site = $derived(siteStrings());
+
+  // Whether a password typed a moment ago still stands in (design note
+  // 2026-12-09): asked on every page entry, which is one small read, so a
+  // window opened in another tab or closed by a restart shows here too.
+  $effect(() => {
+    if (session.user !== null) void loadConfirmation();
+  });
   const here = $derived(currentPath());
 
   // *Getting started* leads, because it is where somebody who has not done any
@@ -68,6 +76,21 @@
         </nav>
 
         <div class="who">
+          {#if confirmedFor() > 0}
+            <!-- Said where the person looks for who they are signed in as,
+                 with the way to end it beside it: on a shared computer the
+                 window is the one thing worth closing before walking away. -->
+            <span
+              class="confirmed"
+              role="status"
+              title={t("confirm.indicatorHint", { minutes: minutesLeft() })}
+            >
+              {t("confirm.indicator", { minutes: minutesLeft() })}
+              <button type="button" title={t("confirm.lockHint")} onclick={() => void lockConfirmation()}>
+                {t("confirm.lock")}
+              </button>
+            </span>
+          {/if}
           <span>{session.user.username}</span>
           <button type="button" onclick={endSession}>{t("nav.signOut")}</button>
         </div>
@@ -125,6 +148,7 @@
   }
 
   nav a {
+    white-space: nowrap;
     border-radius: var(--radius-default);
     color: var(--color-fg-muted);
     font-size: var(--text-size-body);
@@ -165,6 +189,16 @@
 
   .who button:hover {
     text-decoration: underline;
+  }
+
+  .confirmed {
+    align-items: center;
+    background: var(--color-bg-accent-muted);
+    border-radius: var(--radius-full);
+    display: inline-flex;
+    gap: var(--space-sm);
+    padding: 0 var(--space-sm);
+    white-space: nowrap;
   }
 
   main {

@@ -399,7 +399,7 @@ async fn the_client_shares_checks_lists_and_withdraws_through_the_service() {
         to:       to.clone(),
         access:   s32p_api::AccessLevel::ReadOnly,
         share_as: None,
-        password: PASSWORD.into(),
+        password: Some(PASSWORD.into()),
     };
     let result = client.share(&token, "mine", &request).await.expect("POST …/shares");
     // No proxy channel here: a group waits for the proxy's cache either way.

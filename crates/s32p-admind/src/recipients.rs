@@ -199,6 +199,7 @@ mod tests {
             username: "alice".into(),
             uid: 1000,
             portal_token,
+            service: false,
         })
     }
 

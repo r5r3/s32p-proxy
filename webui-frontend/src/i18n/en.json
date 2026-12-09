@@ -365,5 +365,12 @@
     "rotateWarning": "The current address stops working — in links and scripts already handed out, too. The old prefix does not come back; this cannot be undone.",
     "listingHeading": "Let anyone list {bucket}?",
     "listingWarning": "Everyone holding the public address will see the names of every object in this bucket — including ones whose address you never handed out."
+  },
+  "confirm": {
+    "recent": "You entered your password a moment ago; it is not asked for again for the next {minutes} min.",
+    "indicator": "Confirmed · {minutes} min",
+    "lock": "Lock",
+    "lockHint": "Ask for the password again from now on",
+    "indicatorHint": "Your password is not asked for again for the next {minutes} min."
   }
 }

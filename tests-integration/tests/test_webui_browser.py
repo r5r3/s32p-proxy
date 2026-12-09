@@ -365,28 +365,34 @@ def test_the_publish_checkbox_gives_a_bare_prefix_name(page: Page, stocked: Stac
     # The field shows the suffix as it now stands.
     expect(page.get_by_label("Public name ends with")).to_have_value("data")
 
-    # Letting anyone list the names is more reach: the box opens a password
-    # prompt rather than flipping, and a cancel leaves it off (design note
-    # 2026-12-09).
+    # The publish took the password, so for a few minutes it stands in for the
+    # next one (design note 2026-12-09): the header says so, and letting
+    # anyone list the names — more reach — asks for a yes without a field.
+    expect(page.get_by_text("Confirmed ·")).to_be_visible()
     listing = page.get_by_role("checkbox", name="Let anyone list the object names")
+    listing.click()
+    asked = page.get_by_role("dialog")
+    expect(asked.get_by_text("You entered your password a moment ago")).to_be_visible()
+    expect(asked.get_by_label("Password")).to_have_count(0)
+    asked.get_by_role("button", name="Continue").click()
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    expect(listing).to_be_checked()
+
+    # Off again narrows: no prompt at all.
+    listing.uncheck()
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    expect(page.get_by_text("Only the direct address of a known object works.")).to_be_visible()
+
+    # Locked from the header, the password is asked for again; a cancel
+    # leaves the box off.
+    page.get_by_role("button", name="Lock").click()
+    expect(page.get_by_text("Confirmed ·")).to_have_count(0)
     listing.click()
     asked = page.get_by_role("dialog")
     expect(asked.get_by_label("Password")).to_be_visible()
     asked.get_by_role("button", name="Cancel").click()
     expect(page.get_by_role("dialog")).to_have_count(0)
     expect(listing).not_to_be_checked()
-
-    listing.click()
-    asked = page.get_by_role("dialog")
-    asked.get_by_label("Password").fill(stocked.password)
-    asked.get_by_role("button", name="Continue").click()
-    expect(page.get_by_role("dialog")).to_have_count(0)
-    expect(listing).to_be_checked()
-
-    # Off again narrows: no prompt.
-    listing.uncheck()
-    expect(page.get_by_role("dialog")).to_have_count(0)
-    expect(page.get_by_text("Only the direct address of a known object works.")).to_be_visible()
 
     # Leave the fixture as it was.
     page.get_by_role("button", name="Make it private again…").click()
@@ -551,13 +557,13 @@ def test_a_share_is_changed_in_place_rather_than_withdrawn_and_made_again(
     expect(prompt.locator("#share-to")).to_have_count(0)
     expect(prompt.get_by_label("Read", exact=True)).to_be_checked()
     expect(prompt.locator("#share-as")).not_to_have_value("")
-    expect(
-        prompt.get_by_text("Changing a share asks for your password again")
-    ).to_be_visible()
+    # The share a moment ago took the password, so it stands in for this one
+    # (design note 2026-12-09): no field, a sentence saying why.
+    expect(prompt.get_by_label("Password")).to_have_count(0)
+    expect(prompt.get_by_text("You entered your password a moment ago")).to_be_visible()
 
     prompt.get_by_label("Read and write").check()
     prompt.locator("#share-as").fill("browser-edited")
-    prompt.get_by_label("Password").fill(stocked.password)
     prompt.get_by_role("button", name="Continue").click()
 
     expect(page.get_by_role("status").filter(has_text="Changed.")).to_be_visible()

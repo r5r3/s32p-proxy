@@ -210,7 +210,7 @@
     note={first ? t("profile.createFirstExplain") : t("profile.createExplain")}
     {busy}
     {problem}
-    onconfirm={create}
+    onconfirm={(password) => create(password ?? "")}
     oncancel={close}
   >
     <Field
@@ -235,7 +235,7 @@
     warning={t("profile.rotateWarning")}
     {busy}
     {problem}
-    onconfirm={(password) => rotate(key, password)}
+    onconfirm={(password) => rotate(key, password ?? "")}
     oncancel={close}
   />
 {:else if asking?.what === "delete"}

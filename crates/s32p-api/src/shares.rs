@@ -137,8 +137,12 @@ pub struct ShareRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_as: Option<String>,
     /// Sharing is how a bucket's reach widens, so it is authorised as a change
-    /// to a credential is (companion §8.6 measure 4).
-    pub password: String,
+    /// to a credential is (companion §8.6 measure 4). Absent, a password the
+    /// web UI's session confirmed a moment ago stands in (design note
+    /// 2026-12-09); with neither, the answer is
+    /// [`crate::ErrorCode::PasswordRequired`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
 }
 
 impl fmt::Debug for ShareRequest {
@@ -277,7 +281,7 @@ mod tests {
             to:       Recipient::User("bob".into()),
             access:   AccessLevel::ReadOnly,
             share_as: None,
-            password: "hunter2".into(),
+            password: Some("hunter2".into()),
         };
         assert!(!format!("{r:?}").contains("hunter2"));
         // And a field it does not know is refused, not ignored.

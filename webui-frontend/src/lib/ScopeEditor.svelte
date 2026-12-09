@@ -14,6 +14,7 @@
   import Field from "./Field.svelte";
   import Notice from "./Notice.svelte";
   import type { BucketEntry } from "./buckets";
+  import { confirmedFor, minutesLeft } from "./confirmation.svelte";
   import { t } from "./i18n.svelte";
   import { widens } from "./scope";
 
@@ -48,6 +49,9 @@
 
   const next = $derived(all ? null : [...chosen]);
   const widening = $derived(widens(scope, next));
+  /** A widening asks for the password — unless one was typed in this session
+   *  a moment ago (design note 2026-12-09). */
+  const asking = $derived(widening && confirmedFor() <= 0);
 
   $effect(() => {
     if (dialog !== undefined && !dialog.open) dialog.showModal();
@@ -63,7 +67,7 @@
 
   function submit(event: SubmitEvent): void {
     event.preventDefault();
-    const typed = widening ? password : null;
+    const typed = asking ? password : null;
     // Not kept for the next render. The request is the only copy.
     password = "";
     onsave(next, typed);
@@ -104,7 +108,9 @@
       </ul>
     {/if}
 
-    {#if widening}
+    {#if widening && !asking}
+      <p class="hint">{t("confirm.recent", { minutes: minutesLeft() })}</p>
+    {:else if asking}
       <!-- Only while the choice would let the key reach more. -->
       <div class="password">
         <Field

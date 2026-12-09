@@ -70,6 +70,7 @@ pub fn routes(state: WebState) -> Router {
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .route("/api/session", get(whoami))
+        .route("/api/confirmation", get(confirmation).delete(end_confirmation))
         .route("/api/site", get(site))
         .route("/theme/{*path}", get(theme_file))
         .merge(keys::routes())
@@ -432,6 +433,34 @@ async fn whoami(State(state): State<WebState>, headers: HeaderMap) -> Response {
             }
             response
         }
+    }
+}
+
+/// `GET /api/confirmation` — whether a password typed a moment ago still stands
+/// in for the next one (design note 2026-12-09). `admind` holds the window, on
+/// the session's token; this only asks, so a page knows whether to show a
+/// password field at all.
+async fn confirmation(State(state): State<WebState>, headers: HeaderMap) -> Response {
+    let session = match session_for(&state, &headers, Intent::Read) {
+        Ok(session) => session,
+        Err(why) => return refuse(why),
+    };
+    match state.client.confirmation(&session.token).await {
+        Ok(confirmation) => Json(confirmation).into_response(),
+        Err(e) => relayed(&state, &session, e),
+    }
+}
+
+/// `DELETE /api/confirmation` — the *lock* button: the next change that needs
+/// the password asks for it again.
+async fn end_confirmation(State(state): State<WebState>, headers: HeaderMap) -> Response {
+    let session = match session_for(&state, &headers, Intent::Change) {
+        Ok(session) => session,
+        Err(why) => return refuse(why),
+    };
+    match state.client.end_confirmation(&session.token).await {
+        Ok(confirmation) => Json(confirmation).into_response(),
+        Err(e) => relayed(&state, &session, e),
     }
 }
 

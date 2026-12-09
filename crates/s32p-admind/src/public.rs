@@ -181,12 +181,13 @@ async fn publish(
         return event.refuse(ErrorCode::InvalidBucketName, "the name cannot be a bucket's");
     };
 
+    // The password, or a window one opened a moment ago (design note
+    // 2026-12-09).
     if let Err(refused) =
-        authorize::recheck(login, &who, &password, place.as_deref(), &mut event).await
+        authorize::step_up(login, &who, password, place.as_deref(), &mut event).await
     {
         return refused;
     }
-    drop(password);
 
     match state
         .buckets
@@ -265,16 +266,12 @@ async fn update(
     // more reach, so the password, as at publish (§8.6 measure 4). Last, once
     // everything that could refuse it anyway has. A suffix change and turning
     // listing off do not look at a password they were sent.
-    if listable && !current.listable {
-        let Some(password) = password else {
-            return event.refuse(ErrorCode::PasswordRequired, "listing on carries the password");
-        };
-        if let Err(refused) =
-            authorize::recheck(login, &who, &password, place.as_deref(), &mut event).await
-        {
-            return refused;
-        }
-        drop(password);
+    if listable
+        && !current.listable
+        && let Err(refused) =
+            authorize::step_up(login, &who, password, place.as_deref(), &mut event).await
+    {
+        return refused;
     }
 
     match state
@@ -1094,7 +1091,9 @@ mod tests {
     #[tokio::test]
     async fn a_malformed_body_or_an_impossible_name_is_refused_before_anything() {
         let service = service(Some(true));
-        for body in ["not json", r#"{"suffix":"x"}"#, r#"{"password":5}"#] {
+        // A missing password is not malformed any more: it is `password_required`,
+        // unless a window stands in (design note 2026-12-09).
+        for body in ["not json", r#"{"suffix":5}"#, r#"{"password":5}"#] {
             let (status, answered) = answer(
                 &service,
                 signed("POST", &paths::bucket_public("b-mine"), body, &token(&service)),

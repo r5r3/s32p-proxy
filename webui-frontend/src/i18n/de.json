@@ -365,5 +365,12 @@
     "rotateWarning": "Die bisherige Adresse funktioniert danach nicht mehr — auch in Links und Skripten, die schon verteilt sind. Das alte Präfix kommt nicht zurück; das lässt sich nicht rückgängig machen.",
     "listingHeading": "Auflisten für {bucket} erlauben?",
     "listingWarning": "Jede Person mit der öffentlichen Adresse sieht dann die Namen aller Objekte in diesem Bucket — auch solcher, deren Adresse Sie nie weitergegeben haben."
+  },
+  "confirm": {
+    "recent": "Sie haben Ihr Passwort vor Kurzem eingegeben; für die nächsten {minutes} Min. wird es nicht erneut abgefragt.",
+    "indicator": "Bestätigt · {minutes} Min.",
+    "lock": "Sperren",
+    "lockHint": "Ab sofort wieder nach dem Passwort fragen",
+    "indicatorHint": "Ihr Passwort wird in den nächsten {minutes} Min. nicht erneut abgefragt."
   }
 }

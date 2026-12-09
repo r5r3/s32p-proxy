@@ -14,22 +14,26 @@ use s32p_api::ErrorCode;
 use crate::auth::{self, Authenticated};
 
 pub struct Event {
-    pub action:   &'static str,
-    pub peer:     Option<SocketAddr>,
+    pub action:    &'static str,
+    pub peer:      Option<SocketAddr>,
     /// A long-term key that signed: a login's relaying agent, or a caller not
     /// using a portal token.
-    pub agent:    Option<String>,
+    pub agent:     Option<String>,
     /// A login's username as typed, before anything checked it.
-    pub typed:    Option<String>,
+    pub typed:     Option<String>,
     /// The canonical username.
-    pub username: Option<String>,
-    pub uid:      Option<u32>,
+    pub username:  Option<String>,
+    pub uid:       Option<u32>,
     /// The portal token issued, ended, or signing the request.
-    pub token:    Option<String>,
+    pub token:     Option<String>,
     /// The key a change is for, as the caller named it.
-    pub target:   Option<String>,
+    pub target:    Option<String>,
     /// How long the username's delay held the request.
-    pub waited:   Option<Duration>,
+    pub waited:    Option<Duration>,
+    /// What authorised a change that needs the password: `password`, typed
+    /// with it, or `window`, a password typed a moment before (design note
+    /// 2026-12-09). Absent for everything else.
+    pub confirmed: Option<&'static str>,
 }
 
 impl Event {
@@ -44,6 +48,7 @@ impl Event {
             token: None,
             target: None,
             waited: None,
+            confirmed: None,
         }
     }
 
@@ -92,6 +97,7 @@ impl Event {
             token = %shown(self.token.clone()),
             target = %shown(quoted(&self.target)),
             waited_ms = %shown(self.waited.map(|w| w.as_millis().to_string())),
+            confirmed = %self.confirmed.unwrap_or("-"),
             agent = %shown(self.agent.clone()),
             peer = %shown(self.peer.map(|p| p.to_string())),
             "{}",

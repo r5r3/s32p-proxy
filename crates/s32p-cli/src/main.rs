@@ -383,7 +383,7 @@ fn change_bucket(
             }
             let password = password_for(&format!("to share {bucket_name} with {to}"))?;
             let access = if write { AccessLevel::ReadWrite } else { AccessLevel::ReadOnly };
-            let request = ShareRequest { to, access, share_as: name, password };
+            let request = ShareRequest { to, access, share_as: name, password: Some(password) };
             let result = runtime
                 .block_on(client.share(&credentials, bucket_id, &request))
                 .map_err(refused)?;
@@ -424,7 +424,8 @@ fn change_bucket(
             // An empty suffix on the wire means "bare prefix only" (§17.2).
             let suffix = if prefix_only { Some(String::new()) } else { suffix.clone() };
             let password = password_for(&format!("to publish {bucket_name} on the internet"))?;
-            let request = PublishRequest { suffix, listable: Some(listable), password };
+            let request =
+                PublishRequest { suffix, listable: Some(listable), password: Some(password) };
             let result = runtime
                 .block_on(client.publish(&credentials, bucket_id, &request))
                 .map_err(refused)?;

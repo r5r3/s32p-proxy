@@ -96,7 +96,7 @@ use axum::{
 };
 use http::{HeaderValue, header::RETRY_AFTER, request::Parts};
 use s32p_api::{ApiError, ErrorCode};
-use s32p_directory::Directory;
+use s32p_directory::{Directory, KeyKind};
 use s32p_support::{
     HEADER_SIGV4_MAX_SKEW, RequestTimeSkewed, SignedPayloadError, check_signed_payload_header,
     ephemeral::is_temporary_access_key, parse_authorization, verify_payload_matches,
@@ -179,6 +179,11 @@ pub struct Authenticated {
     /// Whether a portal token signed, rather than a long-term key. Logout ends
     /// only a portal token.
     pub portal_token: bool,
+    /// Whether a **service** credential signed (`kind: Service`) — the web
+    /// UI's own. Only a login relayed under one may open a confirmation window
+    /// (`crate::tokens`); a person signing their own login with a long-term
+    /// key gets a token like `s32p login`'s.
+    pub service:      bool,
 }
 
 #[derive(Clone)]
@@ -287,6 +292,7 @@ pub async fn verify(
                 username:     token.meta.username.clone(),
                 uid:          token.owner,
                 portal_token: true,
+                service:      false,
             };
             (Some(caller), token.secret_key.clone())
         }
@@ -337,6 +343,7 @@ pub async fn verify(
                 }
                 Some(user) => {
                     let caller = Authenticated {
+                        service:      user.kind == KeyKind::Service,
                         access_key:   user.access_key,
                         username:     user.username,
                         uid:          user.uid,

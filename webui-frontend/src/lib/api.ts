@@ -27,7 +27,44 @@ export type Answer<T> = { ok: true; value: T } | { ok: false; failure: Failure }
  * Every mutating call echoes the CSRF cookie in a header, and a `204` answers
  * with `null` — the callers that expect nothing ignore the value.
  */
+/** What `send` reports about a request that needed — or might have needed —
+ *  the password, for `confirmation.svelte.ts`. */
+export type PasswordOutcome = { carriedPassword: boolean; ok: boolean; code: string | null };
+
+let observer: ((outcome: PasswordOutcome) => void) | null = null;
+
+/**
+ * Be told about every request that carried a password, and every refusal
+ * that asked for one (design note 2026-12-09).
+ *
+ * A hook rather than an import: the confirmation store asks the backend
+ * through this module, and this module must not depend on it in turn. Every
+ * page then keeps the window right without each having to remember to.
+ */
+export function onPasswordOutcome(observe: (outcome: PasswordOutcome) => void): void {
+  observer = observe;
+}
+
+function carriesPassword(body: unknown): boolean {
+  return (
+    typeof body === "object" &&
+    body !== null &&
+    "password" in body &&
+    typeof (body as { password: unknown }).password === "string"
+  );
+}
+
 export async function send<T>(method: string, path: string, body?: unknown): Promise<Answer<T>> {
+  const answer = await request<T>(method, path, body);
+  const carriedPassword = carriesPassword(body);
+  const code = answer.ok ? null : answer.failure.code;
+  if (observer !== null && (carriedPassword || code === "password_required")) {
+    observer({ carriedPassword, ok: answer.ok, code });
+  }
+  return answer;
+}
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<Answer<T>> {
   let answer: Response;
   try {
     answer = await fetch(path, {

@@ -100,7 +100,7 @@ async fn share(
     let Ok(Json(request)) = body else {
         return refuse(ErrorCode::MalformedRequest);
     };
-    if request.password.is_empty() {
+    if request.password.as_deref() == Some("") {
         return refuse(ErrorCode::InvalidPassword);
     }
     match state.client.share(&session.token, &bucket_id, &request).await {

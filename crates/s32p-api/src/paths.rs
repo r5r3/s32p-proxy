@@ -83,6 +83,11 @@ pub const LOGIN: &str = "/v1/auth/login";
 /// `POST`, signed with a portal token — ends that token.
 pub const LOGOUT: &str = "/v1/auth/logout";
 
+/// `GET`, signed with a portal token — whether a password typed a moment ago
+/// still stands in for the next one, and until when; `DELETE` ends that at
+/// once ([`crate::Confirmation`], design note 2026-12-09).
+pub const CONFIRMATION: &str = "/v1/auth/confirmation";
+
 /// `GET` — the caller's long-term keys, never a secret (companion §10.6).
 pub const CREDENTIALS_SELF: &str = "/v1/credentials/self";
 
@@ -122,6 +127,7 @@ pub const ALL: &[&str] = &[
     BROWSE,
     LOGIN,
     LOGOUT,
+    CONFIRMATION,
     CREDENTIALS_SELF,
     CREDENTIALS,
     CREDENTIAL,

@@ -262,6 +262,34 @@ def test_a_name_another_uid_holds_is_taken(world):
         ), path
 
 
+def test_a_login_nobody_relayed_never_gets_a_confirmation_window(world):
+    """Design note 2026-12-09: the window is the web UI's. An unsigned login —
+    what `s32p login` sends — gets a token that never has one, however often
+    the password is typed again with it."""
+    w = world
+    token = _token(w)
+    r = _send(w, "GET", "/v1/auth/confirmation", token)
+    assert r.status_code == 200, r.text
+    assert r.json() == {"window_secs": 0}
+
+    scope = f"/v1/credentials/{SEED[0]}/scope"
+    r = _send(w, "PUT", scope, token, {"bucket_ids": ["bkt-one"]})
+    assert r.status_code == 200, r.text
+    r = _send(w, "PUT", scope, token, {"bucket_ids": None, "password": PASSWORD})
+    assert r.status_code == 200, r.text
+    assert _send(w, "GET", "/v1/auth/confirmation", token).json() == {"window_secs": 0}
+    # So the next widening still wants the password.
+    r = _send(w, "PUT", scope, token, {"bucket_ids": ["bkt-one"]})
+    assert r.status_code == 200, r.text
+    r = _send(w, "PUT", scope, token, {"bucket_ids": None})
+    assert _error(r) == (403, {"error": "password_required"})
+    r = _send(w, "PUT", scope, token, {"bucket_ids": None, "password": PASSWORD})
+    assert r.status_code == 200, r.text
+
+    # And a long-term key has no window to ask about.
+    assert _send(w, "GET", "/v1/auth/confirmation", SEED).status_code == 404
+
+
 def test_a_wrong_password_changes_nothing_and_ends_no_login(world):
     w = world
     token = _token(w)

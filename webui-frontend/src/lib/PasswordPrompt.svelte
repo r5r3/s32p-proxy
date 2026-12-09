@@ -9,6 +9,7 @@
   import Button from "./Button.svelte";
   import Notice from "./Notice.svelte";
   import Field from "./Field.svelte";
+  import { confirmedFor, minutesLeft } from "./confirmation.svelte";
   import { t } from "./i18n.svelte";
 
   let {
@@ -18,6 +19,7 @@
     note = null,
     busy = false,
     problem = null,
+    step = "always",
     children,
     onconfirm,
     oncancel,
@@ -37,12 +39,22 @@
     problem?: string | null;
     /** Anything the act needs besides the password — a name for a new key. */
     children?: Snippet;
-    onconfirm: (password: string) => void;
+    /** `window`: a password typed in this session a moment ago may stand in
+     *  for this one (design note 2026-12-09) — sharing, publishing, turning
+     *  listing on. `always`: it is asked for every time — issuing a secret. */
+    step?: "always" | "window";
+    /** `null` when the recent confirmation stood in for the password. */
+    onconfirm: (password: string | null) => void;
     oncancel: () => void;
   } = $props();
 
   let password = $state("");
   let dialog = $state<HTMLDialogElement | undefined>();
+  /** Whether this dialog asks for no password: allowed here, and confirmed a
+   *  moment ago. If the window closes at the far end first, the request is
+   *  refused `password_required`, the window closes here too, and the field
+   *  appears — with that refusal as the problem. */
+  const skip = $derived(step === "window" && confirmedFor() > 0);
 
   // `showModal` rather than an `open` attribute: the focus trap, the escape
   // key and the inert background are the browser's to get right, not ours.
@@ -54,7 +66,7 @@
 
   function submit(event: SubmitEvent): void {
     event.preventDefault();
-    const typed = password;
+    const typed = skip ? null : password;
     // Not kept for the next render. The request below is the only copy.
     password = "";
     onconfirm(typed);
@@ -78,16 +90,20 @@
          of the dialog: up there it sat between the heading and the fields and
          was read past. Here it is where the eye is when the question is asked,
          and `aria-describedby` reads it out with the field on opening. -->
-    <Field
-      id="prompt-password"
-      label={t("keys.prompt.password")}
-      hint={why}
-      type="password"
-      autocomplete="current-password"
-      required
-      autofocus
-      bind:value={password}
-    />
+    {#if skip}
+      <p class="recent">{t("confirm.recent", { minutes: minutesLeft() })}</p>
+    {:else}
+      <Field
+        id="prompt-password"
+        label={t("keys.prompt.password")}
+        hint={why}
+        type="password"
+        autocomplete="current-password"
+        required
+        autofocus
+        bind:value={password}
+      />
+    {/if}
 
     {#if problem !== null}
       <Notice>{problem}</Notice>
@@ -128,6 +144,11 @@
      the room a paragraph would otherwise have given it. */
   form :global(.lead) {
     margin-bottom: var(--space-lg);
+  }
+
+  .recent {
+    color: var(--color-fg-muted);
+    font-size: var(--text-size-caption);
   }
 
   .actions {

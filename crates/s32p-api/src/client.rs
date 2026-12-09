@@ -21,8 +21,8 @@ use http::{HeaderValue, Method, Request, StatusCode, Uri};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
-    ApiError, BrowseQuery, BrowseResponse, BucketsResponse, ConflictsResponse, LoginRequest,
-    LoginResponse, RegisterRequest, RegisteredBucket, S3Facts, UnregisteredBucket,
+    ApiError, BrowseQuery, BrowseResponse, BucketsResponse, Confirmation, ConflictsResponse,
+    LoginRequest, LoginResponse, RegisterRequest, RegisteredBucket, S3Facts, UnregisteredBucket,
     credentials::{
         CreateKeyRequest, IssuedKey, KeyView, KeysResponse, PasswordRequest, ScopeRequest,
     },
@@ -445,6 +445,20 @@ impl Client {
         let request = self.signed(token, Method::POST, paths::LOGOUT, Vec::new())?;
         let (status, body) = self.send(request).await?;
         decode_no_content(status, &body)
+    }
+
+    /// `GET /v1/auth/confirmation`: whether the token's *recently confirmed*
+    /// window is open, and until when.
+    pub async fn confirmation(&self, token: &Credentials) -> Result<Confirmation, ClientError> {
+        self.get(token, paths::CONFIRMATION).await
+    }
+
+    /// `DELETE /v1/auth/confirmation`: close the window now — the next change
+    /// that needs the password asks for it again.
+    pub async fn end_confirmation(&self, token: &Credentials) -> Result<Confirmation, ClientError> {
+        let request = self.signed(token, Method::DELETE, paths::CONFIRMATION, Vec::new())?;
+        let (status, body) = self.send(request).await?;
+        decode(status, &body)
     }
 
     /// `GET /v1/browse`: where the caller may look, and what is in the

@@ -74,13 +74,13 @@ use axum::{
     Extension, Json, Router,
     extract::{Request, State},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use http::{
     HeaderValue, StatusCode,
     header::{AUTHORIZATION, RETRY_AFTER},
 };
-use s32p_api::{ErrorCode, LoginRequest, LoginResponse, paths};
+use s32p_api::{Confirmation, ErrorCode, LoginRequest, LoginResponse, paths};
 use s32p_directory::directory::{
     layout::validate_access_key, posix_groups::groups_for_user, posix_users::account_for_username,
 };
@@ -155,10 +155,12 @@ pub fn login_routes(state: LoginState) -> Router {
         .with_state(state)
 }
 
-/// `POST /v1/auth/logout`, for behind authentication.
+/// `POST /v1/auth/logout` and `/v1/auth/confirmation`, for behind
+/// authentication.
 pub fn logout_routes(tokens: Arc<PortalTokens>) -> Router {
     Router::new()
         .route(paths::LOGOUT, post(logout))
+        .route(paths::CONFIRMATION, get(confirmation).delete(end_confirmation))
         .method_not_allowed_fallback(not_found)
         .with_state(tokens)
 }
@@ -243,7 +245,10 @@ async fn login(State(state): State<LoginState>, request: Request) -> Response {
     drop(password);
 
     // 9. The token.
-    let Ok(token) = state.tokens.issue(person.uid, &person.username) else {
+    // Relayed by the web UI — signed with its service credential — or not: only
+    // the first may open a confirmation window later (design note 2026-12-09).
+    let relayed = agent.as_ref().is_some_and(|a| a.service);
+    let Ok(token) = state.tokens.issue_for(person.uid, &person.username, relayed) else {
         // `error`, and not the `debug` a refusal usually gets: nobody can log
         // in until a token times out, and the person who met it is told to try
         // later and nothing else. This line is the only way an operator finds
@@ -394,6 +399,42 @@ async fn logout(
     tokens.revoke(&who.access_key);
     event.succeed(StatusCode::NO_CONTENT);
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// `GET /v1/auth/confirmation`: the signing token's *recently confirmed*
+/// window, so the web UI knows whether to show a password field at all.
+async fn confirmation(
+    State(tokens): State<Arc<PortalTokens>>,
+    Extension(who): Extension<Authenticated>,
+) -> Response {
+    if !who.portal_token {
+        return auth::reply(ErrorCode::NotFound);
+    }
+    Json(confirmation_of(&tokens, &who.access_key)).into_response()
+}
+
+/// `DELETE /v1/auth/confirmation`: the person's *lock* button. The next change
+/// that needs the password asks for it again.
+async fn end_confirmation(
+    State(tokens): State<Arc<PortalTokens>>,
+    Extension(who): Extension<Authenticated>,
+    peer: Option<Extension<PeerAddr>>,
+) -> Response {
+    let event = Event::for_caller("confirmation.end", peer.map(|p| p.0.0), &who);
+    if !who.portal_token {
+        return event.refuse(ErrorCode::NotFound, "signed with a long-term key");
+    }
+    tokens.end_confirmation(&who.access_key);
+    event.succeed(StatusCode::OK);
+    Json(confirmation_of(&tokens, &who.access_key)).into_response()
+}
+
+fn confirmation_of(tokens: &PortalTokens, access_key: &str) -> Confirmation {
+    let relayed = tokens.get(access_key).is_some_and(|t| t.meta.relayed);
+    Confirmation {
+        confirmed_until_epoch_secs: tokens.confirmed_until(access_key).map(epoch_secs),
+        window_secs:                if relayed { tokens.window().as_secs() } else { 0 },
+    }
 }
 
 fn epoch_secs(t: SystemTime) -> u64 {

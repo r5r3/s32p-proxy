@@ -341,6 +341,7 @@ mod tests {
             username: "someone".into(),
             uid,
             portal_token: false,
+            service: false,
         };
         routes(state).layer(Extension(who))
     }

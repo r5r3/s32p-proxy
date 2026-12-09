@@ -230,7 +230,7 @@
     }
   }
 
-  async function makeShare(password: string): Promise<void> {
+  async function makeShare(password: string | null): Promise<void> {
     const recipient = typed(to);
     if (recipient === null) {
       problem = t("share.notARecipient");
@@ -405,7 +405,7 @@
     }
   }
 
-  async function makePublic(password: string): Promise<void> {
+  async function makePublic(password: string | null): Promise<void> {
     busy = true;
     problem = null;
     // An empty suffix on the wire means "bare random prefix only" (§17.2).
@@ -817,6 +817,7 @@
     why={editing === null ? t("keys.prompt.why.share") : t("keys.prompt.why.shareChange")}
     {busy}
     {problem}
+    step="window"
     onconfirm={makeShare}
     oncancel={cancelShare}
   >
@@ -921,6 +922,7 @@
     warning={t("public.listingWarning")}
     busy={pubBusy}
     problem={listingProblem}
+    step="window"
     onconfirm={(password) => void setListable(true, password)}
     oncancel={() => {
       askingListing = false;
@@ -936,6 +938,7 @@
     warning={t("public.publishWarning")}
     {busy}
     {problem}
+    step="window"
     onconfirm={makePublic}
     oncancel={() => {
       publishing = false;

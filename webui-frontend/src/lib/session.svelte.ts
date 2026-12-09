@@ -5,6 +5,7 @@
 // opaque `HttpOnly` cookie. So this is not a token store — it is the answer to
 // "is there a session, and whose", which the backend gives at `/api/session`.
 
+import { forgetConfirmation } from "./confirmation.svelte";
 import { CSRF_HEADER, csrfToken } from "./csrf";
 import { forget } from "./issued.svelte";
 import { forgetS3 } from "./s3.svelte";
@@ -56,6 +57,8 @@ export async function endSession(): Promise<void> {
     // Not the person's, but the *attempt* was theirs: a second person signing
     // in on this tab must ask again rather than inherit a failed one.
     forgetS3();
+    // A recent confirmation is the session's, and ended with it at `admind`.
+    forgetConfirmation();
     // And then ask, rather than assert. It costs one request and it is how the
     // page stops guessing: if the logout did not happen, the login form is not
     // what this browser should be looking at.

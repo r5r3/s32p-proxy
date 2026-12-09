@@ -29,14 +29,15 @@ export function publishBucket(
   bucketId: string,
   suffix: string | undefined,
   listable: boolean,
-  password: string,
+  /** `null`: a password typed a moment ago stands in (design note 2026-12-09). */
+  password: string | null,
 ): Promise<Answer<PublicResult>> {
   return postJson<PublicResult>(`${of(bucketId)}/public`, {
     // `suffix: ""` is meaningful — it asks for the bare prefix (§17.2) — so it
     // is sent as-is; only an absent suffix is left out.
     ...(suffix === undefined ? {} : { suffix }),
     listable,
-    password,
+    ...(password === null ? {} : { password }),
   });
 }
 
