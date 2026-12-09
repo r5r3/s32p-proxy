@@ -105,12 +105,23 @@ pub enum ErrorCode {
     MisdirectedRequest,
     /// The password a key operation carried is wrong.
     ///
-    /// Creating, rotating and deleting a key check the password again (companion
-    /// §8.6 measure 4). Not [`Self::InvalidCredentials`]: that says the request's
+    /// The changes that widen reach check the password again (companion §8.6
+    /// measure 4): creating and rotating a key, sharing, publishing, turning
+    /// anonymous listing on and widening a key's scope. Not [`Self::InvalidCredentials`]: that says the request's
     /// signature was refused, which a client reads as "the login has ended" —
     /// and a typo must not log anyone out. It counts towards the username's
     /// login delay all the same.
     InvalidPassword,
+    /// The change widens what somebody can reach, and the request carried no
+    /// password for it.
+    ///
+    /// For the routes where the password is needed only sometimes: enabling
+    /// anonymous listing of a public bucket, and widening a key's scope. The
+    /// narrowing direction of the same route needs none, so the field is
+    /// optional on the wire and this says which case the request was —
+    /// a client asks for the password and sends the request again. Never
+    /// counts as a failed attempt: nothing was checked.
+    PasswordRequired,
     /// A key operation was signed with a long-term key; it needs a portal token.
     ///
     /// Only a login can create, rotate or delete a key, so that a credential that
@@ -249,6 +260,7 @@ impl ErrorCode {
         ErrorCode::TooManyAttempts,
         ErrorCode::MisdirectedRequest,
         ErrorCode::InvalidPassword,
+        ErrorCode::PasswordRequired,
         ErrorCode::PortalTokenRequired,
         ErrorCode::KeyNameTaken,
         ErrorCode::InvalidKeyName,
@@ -289,6 +301,7 @@ impl ErrorCode {
             ErrorCode::TooManyAttempts => "too_many_attempts",
             ErrorCode::MisdirectedRequest => "misdirected_request",
             ErrorCode::InvalidPassword => "invalid_password",
+            ErrorCode::PasswordRequired => "password_required",
             ErrorCode::PortalTokenRequired => "portal_token_required",
             ErrorCode::KeyNameTaken => "key_name_taken",
             ErrorCode::InvalidKeyName => "invalid_key_name",
@@ -339,7 +352,9 @@ impl ErrorCode {
                 StatusCode::TOO_MANY_REQUESTS
             }
             ErrorCode::MisdirectedRequest => StatusCode::MISDIRECTED_REQUEST,
-            ErrorCode::InvalidPassword | ErrorCode::PortalTokenRequired => StatusCode::FORBIDDEN,
+            ErrorCode::InvalidPassword
+            | ErrorCode::PasswordRequired
+            | ErrorCode::PortalTokenRequired => StatusCode::FORBIDDEN,
             ErrorCode::NotTheOwner | ErrorCode::NotRegisterable => StatusCode::FORBIDDEN,
             ErrorCode::InvalidBucketName => StatusCode::BAD_REQUEST,
             ErrorCode::BucketNameTaken | ErrorCode::TooManyBuckets => StatusCode::CONFLICT,
@@ -470,6 +485,7 @@ mod tests {
                 | ErrorCode::TooManyAttempts
                 | ErrorCode::MisdirectedRequest
                 | ErrorCode::InvalidPassword
+                | ErrorCode::PasswordRequired
                 | ErrorCode::PortalTokenRequired
                 | ErrorCode::KeyNameTaken
                 | ErrorCode::InvalidKeyName
@@ -493,7 +509,7 @@ mod tests {
                 | ErrorCode::PublicNameTaken => {}
             }
         }
-        assert_eq!(ErrorCode::ALL.len(), 34, "a new variant belongs in ALL too");
+        assert_eq!(ErrorCode::ALL.len(), 35, "a new variant belongs in ALL too");
 
         // No duplicates, and no two variants sharing a wire form.
         let mut seen: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();

@@ -23,12 +23,14 @@
 
   // *Getting started* leads, because it is where somebody who has not done any
   // of this yet has to begin — and the first item is the one place a menu is
-  // read without being searched.
+  // read without being searched. The rest follow the order of its steps
+  // (`start.ts`): a key first, then a directory registered from *Browse*, then
+  // the buckets that registration made — where sharing and publishing happen.
   const links = $derived([
     { href: "/getting-started", label: t("nav.start") },
-    { href: "/", label: t("nav.buckets") },
-    { href: "/browse", label: t("nav.browse") },
     { href: "/profile", label: t("nav.keys") },
+    { href: "/browse", label: t("nav.browse") },
+    { href: "/", label: t("nav.buckets") },
   ]);
 
   /** A bucket's own page belongs under *My buckets*: that is where you came

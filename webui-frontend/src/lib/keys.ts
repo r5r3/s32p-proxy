@@ -41,23 +41,26 @@ export function rotateKey(accessKey: string, password: string): Promise<Answer<I
   return postJson<IssuedKey>(`/api/keys/${encodeURIComponent(accessKey)}/rotate`, { password });
 }
 
-export function deleteKey(accessKey: string, password: string): Promise<Answer<null>> {
-  return deleteJson<null>(`/api/keys/${encodeURIComponent(accessKey)}`, { password });
+/** No password: deleting only takes reach away (design note 2026-12-09). */
+export function deleteKey(accessKey: string): Promise<Answer<null>> {
+  return deleteJson<null>(`/api/keys/${encodeURIComponent(accessKey)}`, undefined);
 }
 
 /**
  * Confine a key to `bucketIds`, or give it everything back with `null`.
  *
- * No password: narrowing a key somebody already holds gains them nothing
- * (design §3.6). The field must be sent either way — a body that forgot it
- * must not unscope a key, which is why this takes `null` rather than
- * `undefined`.
+ * The password only for a widening (`scope.ts`): narrowing a key somebody
+ * already holds gains them nothing (design §3.6). `bucket_ids` must be sent
+ * either way — a body that forgot it must not unscope a key, which is why
+ * this takes `null` rather than `undefined`.
  */
 export function setScope(
   accessKey: string,
   bucketIds: string[] | null,
+  password: string | null = null,
 ): Promise<Answer<KeyView>> {
   return putJson<KeyView>(`/api/keys/${encodeURIComponent(accessKey)}/scope`, {
     bucket_ids: bucketIds,
+    ...(password === null ? {} : { password }),
   });
 }

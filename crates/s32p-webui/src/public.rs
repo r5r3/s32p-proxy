@@ -10,9 +10,11 @@
 //! - **The password is refused empty here**, as on every other route that
 //!   carries one: an empty password is an anonymous bind at the far end.
 //!
-//! Only the publish carries a password — it widens a bucket's reach beyond the
-//! cluster. Suffix change, rotation and unpublish only replace or remove a
-//! name, so they are signed with the session alone, like a revoke.
+//! The publish carries a password — it widens a bucket's reach beyond the
+//! cluster — and so does turning anonymous listing on, which hands every
+//! holder of the URL the key list. Suffix change, rotation, turning listing
+//! off and unpublish only replace or remove, so they are signed with the
+//! session alone, like a revoke.
 
 use axum::{
     Json, Router,
@@ -67,9 +69,9 @@ async fn publish(
     }
 }
 
-/// `PUT /api/buckets/{id}/public {suffix?, listable?}` — change the suffix
-/// and/or the listing flag of the public name. No password: it replaces a
-/// name or flips a flag on an already-published bucket, it cannot mint one.
+/// `PUT /api/buckets/{id}/public {suffix?, listable?, password?}` — change the
+/// suffix and/or the listing flag of the public name. The password only for
+/// turning listing on; `admind` answers that without one `password_required`.
 async fn update(
     State(state): State<WebState>,
     Path(bucket_id): Path<String>,
@@ -88,6 +90,9 @@ async fn update(
     };
     if request.suffix.is_none() && request.listable.is_none() {
         return refuse(ErrorCode::MalformedRequest);
+    }
+    if request.password.as_deref() == Some("") {
+        return refuse(ErrorCode::InvalidPassword);
     }
     match state.client.update_public(&session.token, &bucket_id, &request).await {
         Ok(changed) => Json(changed).into_response(),

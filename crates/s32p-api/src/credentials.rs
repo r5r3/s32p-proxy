@@ -1,8 +1,10 @@
 //! `/v1/credentials`: a person's long-term keys (companion §10.6).
 //!
 //! Listing is a read any of the caller's credentials may sign, and never carries
-//! a secret. Creating, rotating and deleting a key each carry the password again
-//! and must be signed with a portal token (§8.6 measure 4). The responses to
+//! a secret. Creating and rotating a key carry the password again, and so does
+//! widening a key's scope; every change must be signed with a portal token
+//! (§8.6 measure 4). Deleting a key only takes reach away, and needs no
+//! password. The responses to
 //! creating and rotating are the only ones on this API that carry a long-term
 //! key's secret, and they carry it once.
 
@@ -87,8 +89,7 @@ impl fmt::Debug for CreateKeyRequest {
     }
 }
 
-/// `POST /v1/credentials/{access_key}/rotate` and
-/// `DELETE /v1/credentials/{access_key}`: the password, and nothing else.
+/// `POST /v1/credentials/{access_key}/rotate`: the password, and nothing else.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PasswordRequest {
@@ -105,11 +106,30 @@ impl fmt::Debug for PasswordRequest {
 /// caller's keys may see, or `null` for every bucket its person can see
 /// (companion §10.1). The field must be there, `null` or not: a body that
 /// forgot it must not unscope a key.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// **The password only when the change widens the key** — `null` for a key
+/// that has a scope, or a bucket its scope does not name yet — because a
+/// wider scope is more reach for a credential that may already be out of the
+/// person's hands (§8.6 measure 4). Without one, such a change is answered
+/// [`crate::ErrorCode::PasswordRequired`]; a narrowing needs none, and a
+/// password sent with it is not checked.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScopeRequest {
     #[serde(deserialize_with = "present")]
     pub bucket_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password:   Option<String>,
+}
+
+impl fmt::Debug for ScopeRequest {
+    /// Never the password, in a log line or a panic.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScopeRequest")
+            .field("bucket_ids", &self.bucket_ids)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// An `Option` that must be present: with `deserialize_with` and no `default`,

@@ -28,7 +28,7 @@ use axum::{
     routing::{delete, get},
 };
 use http::{HeaderMap, StatusCode};
-use s32p_api::{BrowseQuery, ErrorCode, PasswordRequest, RegisterRequest};
+use s32p_api::{BrowseQuery, ErrorCode, RegisterRequest};
 
 use crate::api::{self, Intent, WebState, bucket_in_path, refuse};
 
@@ -75,11 +75,12 @@ async fn browse(
     }
 }
 
-/// `POST /api/buckets {data_path, name, password}` — a directory of this
-/// person's own, served over S3 (§7.1).
+/// `POST /api/buckets {data_path, name}` — a directory of this person's own,
+/// served over S3 (§7.1).
 ///
-/// The password again, as every act that changes what a credential can reach
-/// does (§3.6). **Nothing about the directory is checked here**: whether it
+/// No password (design note 2026-12-09): the new bucket is reachable by its
+/// owner's own keys and nobody else's. **Nothing about the directory is
+/// checked here**: whether it
 /// exists, whether it is theirs, and whether it is under a root they may
 /// register in are the proxy's and `admind`'s answers, and a second opinion
 /// from this service would be one that could disagree with them.
@@ -95,11 +96,6 @@ async fn register(
     let Ok(Json(register)) = body else {
         return refuse(ErrorCode::MalformedRequest);
     };
-    if register.password.is_empty() {
-        // An empty password is an anonymous bind at the far end. `admind`
-        // closes that; this one does not leave the building.
-        return refuse(ErrorCode::InvalidPassword);
-    }
     match state.client.register(&session.token, &register).await {
         Ok(made) => {
             tracing::info!(
@@ -114,19 +110,16 @@ async fn register(
     }
 }
 
-/// `DELETE /api/buckets/{id} {password}` — a bucket removed from the service,
-/// and nothing removed from the disk (§7.2, §12 Q4).
+/// `DELETE /api/buckets/{id}` — a bucket removed from the service, and nothing
+/// removed from the disk (§7.2, §12 Q4).
 ///
-/// The password, as every act that changes what a credential reaches does
-/// (§3.6) — and this one changes what *everybody's* credentials reach, since
-/// the shares go with the bucket. Withdrawing a single share carries none,
-/// which is not an inconsistency: that narrows one grant and this ends them
-/// all, the owner's included.
+/// No password (design note 2026-12-09): it only takes reach away — the
+/// owner's and everyone they shared with — like withdrawing a share. The page
+/// asks for a yes instead. Any body is not read.
 async fn unregister(
     State(state): State<WebState>,
     Path(bucket_id): Path<String>,
     headers: HeaderMap,
-    body: Result<Json<PasswordRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let session = match api::session_for(&state, &headers, Intent::Change) {
         Ok(session) => session,
@@ -135,13 +128,7 @@ async fn unregister(
     if let Err(why) = bucket_in_path(&bucket_id) {
         return refuse(why);
     }
-    let Ok(Json(password)) = body else {
-        return refuse(ErrorCode::MalformedRequest);
-    };
-    if password.password.is_empty() {
-        return refuse(ErrorCode::InvalidPassword);
-    }
-    match state.client.unregister(&session.token, &bucket_id, &password).await {
+    match state.client.unregister(&session.token, &bucket_id).await {
         Ok(gone) => {
             tracing::info!(
                 user = %session.username,
@@ -218,7 +205,8 @@ mod tests {
         builder.body(Body::from(body.to_owned())).expect("a request")
     }
 
-    const PASSWORD: &str = r#"{"password":"a password"}"#;
+    /// No body: an unregistration carries nothing.
+    const NO_BODY: &str = "";
 
     #[tokio::test]
     async fn unregistering_without_a_session_is_told_to_sign_in() {
@@ -229,7 +217,7 @@ mod tests {
                 .method("DELETE")
                 .uri("/api/buckets/b-1234")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(PASSWORD))
+                .body(Body::from(NO_BODY))
                 .expect("a request"),
         )
         .await;
@@ -242,13 +230,13 @@ mod tests {
         let (router, session, csrf) = signed_in();
         for header in [None, Some("not the token")] {
             let (status, body) =
-                answer(&router, unregistering("/api/buckets/b-1234", &session, header, PASSWORD))
+                answer(&router, unregistering("/api/buckets/b-1234", &session, header, NO_BODY))
                     .await;
             assert_eq!(status, 400, "{body}");
             assert!(body.contains("malformed_request"), "{body}");
         }
         let (status, _) =
-            answer(&router, unregistering("/api/buckets/b-1234", &session, Some(&csrf), PASSWORD))
+            answer(&router, unregistering("/api/buckets/b-1234", &session, Some(&csrf), NO_BODY))
                 .await;
         assert_eq!(status, 500, "with the token, the request is relayed");
     }
@@ -263,37 +251,13 @@ mod tests {
         for id in ["..", "..%2Fcredentials%2Fself", "a%2Fb", "a%20b", "a%00b", "b-1234%3Fx%3D1"] {
             let (status, _) = answer(
                 &router,
-                unregistering(&format!("/api/buckets/{id}"), &session, Some(&csrf), PASSWORD),
+                unregistering(&format!("/api/buckets/{id}"), &session, Some(&csrf), NO_BODY),
             )
             .await;
             assert!(
                 matches!(status, 404 | 405),
                 "/api/buckets/{id} answered {status}, so it was relayed"
             );
-        }
-    }
-
-    #[tokio::test]
-    async fn an_empty_password_never_leaves_the_building() {
-        let (router, session, csrf) = signed_in();
-        let (status, body) = answer(
-            &router,
-            unregistering("/api/buckets/b-1234", &session, Some(&csrf), r#"{"password":""}"#),
-        )
-        .await;
-        assert_eq!(status, 403, "{body}");
-        assert!(body.contains("invalid_password"), "{body}");
-    }
-
-    #[tokio::test]
-    async fn a_body_that_is_not_a_password_request_is_refused() {
-        let (router, session, csrf) = signed_in();
-        for body in ["{}", r#"{"passwort":"a password"}"#, "not json"] {
-            let (status, answered) =
-                answer(&router, unregistering("/api/buckets/b-1234", &session, Some(&csrf), body))
-                    .await;
-            assert_eq!(status, 400, "{body}: {answered}");
-            assert!(answered.contains("malformed_request"), "{answered}");
         }
     }
 }

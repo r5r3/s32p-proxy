@@ -51,6 +51,7 @@
     "too_many_attempts": "Too many attempts. Please wait {seconds, plural, one {# second} other {# seconds}} and try again.",
     "misdirected_request": "This portal cannot reach the storage service. Please try again in a little while.",
     "invalid_password": "That password is not correct.",
+    "password_required": "This change needs your password, because it gives more access.",
     "portal_token_required": "This can only be done while you are signed in here.",
     "key_name_taken": "You already have a key with that name.",
     "invalid_key_name": "That cannot be a key name. Use letters, digits, dots and hyphens.",
@@ -79,12 +80,11 @@
       "createHeading": "Create an access key",
       "why": {
         "issue": "Issuing a secret asks for your password again, so that a credential is never handed out to a screen somebody walked away from.",
-        "delete": "Deleting a key asks for your password again, because every client using it stops working.",
-        "register": "Registering asks for your password again, because it makes this directory reachable over S3 with your keys.",
         "share": "Sharing asks for your password again, because it gives somebody else access to your files.",
         "publish": "Publishing asks for your password again, because it makes this bucket readable by anyone on the internet.",
         "shareChange": "Changing a share asks for your password again, because it can give somebody more access to your files.",
-        "unregister": "Unregistering asks for your password again, because everybody using this bucket loses access to it, you included."
+        "listing": "Listing asks for your password again, because everyone holding the address will then see every object name.",
+        "scope": "Your password is asked for again, because the key will then reach more buckets than it does now."
       },
       "password": "Password",
       "confirm": "Continue",
@@ -230,7 +230,6 @@
     "unreadable": "cannot be read",
     "uid": "uid {uid}",
     "why": {
-      "notYours": "not yours",
       "alreadyRegistered": "already registered"
     },
     "via": {
@@ -238,7 +237,11 @@
       "group": "available to the group {group}",
       "you": "available to you alone"
     },
-    "looking": "Looking…"
+    "looking": "Looking…",
+    "owner": "owned by {owner}",
+    "bucketLink": "Bucket: {name}",
+    "viewOnly": "view only",
+    "registerHint": "Register this directory as a bucket"
   },
   "register": {
     "heading": "Register {directory} as a bucket",
@@ -251,7 +254,9 @@
       "characters": "Only lower case letters, digits, dots and dashes.",
       "ends": "It has to begin and end with a letter or a digit.",
       "dots": "Two dots in a row are not allowed."
-    }
+    },
+    "previewBefore": "S3 clients will address the bucket as",
+    "previewAfter": "."
   },
   "bucket": {
     "notFound": "No such bucket",
@@ -357,6 +362,8 @@
     "unpublishConfirm": "Make it private",
     "isPublic": "Anyone on the internet can read the objects in this bucket without logging in.",
     "renameWarning": "The current address stops working — in links and scripts already handed out, too. The prefix stays: change the name back and the old address works again.",
-    "rotateWarning": "The current address stops working — in links and scripts already handed out, too. The old prefix does not come back; this cannot be undone."
+    "rotateWarning": "The current address stops working — in links and scripts already handed out, too. The old prefix does not come back; this cannot be undone.",
+    "listingHeading": "Let anyone list {bucket}?",
+    "listingWarning": "Everyone holding the public address will see the names of every object in this bucket — including ones whose address you never handed out."
   }
 }

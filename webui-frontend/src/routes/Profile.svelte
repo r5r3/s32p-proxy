@@ -9,6 +9,7 @@
      only place one is ever shown. -->
 <script lang="ts">
   import Button from "../lib/Button.svelte";
+  import ConfirmDialog from "../lib/ConfirmDialog.svelte";
   import Field from "../lib/Field.svelte";
   import Label from "../lib/Label.svelte";
   import Loading from "../lib/Loading.svelte";
@@ -95,10 +96,10 @@
     issued(answer.value.access_key, true, answer.value.secret_key);
   }
 
-  async function remove(key: KeyView, password: string): Promise<void> {
+  async function remove(key: KeyView): Promise<void> {
     busy = true;
     problem = null;
-    const answer = await deleteKey(key.access_key, password);
+    const answer = await deleteKey(key.access_key);
     busy = false;
     if (!answer.ok) {
       problem = answer.failure.message;
@@ -110,10 +111,14 @@
     keyGone(key.access_key);
   }
 
-  async function saveScope(key: KeyView, bucketIds: string[] | null): Promise<void> {
+  async function saveScope(
+    key: KeyView,
+    bucketIds: string[] | null,
+    password: string | null,
+  ): Promise<void> {
     busy = true;
     problem = null;
-    const answer = await setScope(key.access_key, bucketIds);
+    const answer = await setScope(key.access_key, bucketIds, password);
     busy = false;
     if (!answer.ok) {
       problem = answer.failure.message;
@@ -235,13 +240,15 @@
   />
 {:else if asking?.what === "delete"}
   {@const key = asking.key}
-  <PasswordPrompt
+  <!-- A yes, not the password: deleting only takes reach away (design note
+       2026-12-09). The warning says what it breaks before the button does. -->
+  <ConfirmDialog
     heading={t("profile.deleteHeading", { key: key.access_key })}
-    why={t("keys.prompt.why.delete")}
     warning={t("profile.deleteWarning")}
+    confirm={t("profile.delete")}
     {busy}
     {problem}
-    onconfirm={(password) => remove(key, password)}
+    onconfirm={() => void remove(key)}
     oncancel={close}
   />
 {:else if asking?.what === "scope"}
@@ -252,7 +259,7 @@
     scope={key.scope ?? null}
     {busy}
     {problem}
-    onsave={(ids) => saveScope(key, ids)}
+    onsave={(ids, password) => saveScope(key, ids, password)}
     oncancel={close}
   />
 {/if}

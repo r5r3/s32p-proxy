@@ -22,6 +22,10 @@ export type Reason =
   /** One of this person's buckets already serves it. */
   | "alreadyRegistered";
 
+/** One of this person's buckets, by the path it serves: what an
+ *  already-registered row links to. */
+export type Served = { bucket_id: string; name: string };
+
 export type Verdict = { path: string } & ({ can: true } | { can: false; why: Reason });
 
 /** The absolute path of `name` inside the listed directory. */
@@ -35,8 +39,9 @@ export function registerable(
   entry: BrowseEntry,
   listing: BrowseListing,
   username: string,
-  /** The `data_path` of every bucket this person owns. */
-  registered: ReadonlySet<string>,
+  /** The `data_path` of every bucket this person owns — a set, or a map from
+   *  path to the bucket, which the page uses to link to it. */
+  registered: { has(path: string): boolean },
 ): Verdict {
   const path = childPath(listing, entry.name);
   if (entry.meta === undefined || !entry.meta.is_dir) {

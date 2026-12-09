@@ -1,9 +1,12 @@
-<!-- A question before an act that cannot be taken back with another click, but
-     that does not widen anybody's reach — so it asks for a yes, not for the
-     password (that is PasswordPrompt's job). Breaking every link to a public
-     bucket is the case it was made for: nothing is lost on the server, but the
-     addresses already handed out stop working — for good after a new prefix,
-     until the name is changed back after a rename. -->
+<!-- A question before an act that does not widen anybody's reach — so it asks
+     for a yes, not for the password (that is PasswordPrompt's job, design note
+     2026-12-09).
+
+     Two kinds of act use it. One that cannot be taken back with another click
+     — unregistering, deleting a key, breaking every link to a public bucket —
+     gets a `warning` and a danger button, and the focus starts on *Cancel*.
+     One that only needs its details settled — registering a directory under a
+     name — gets a neutral `note`, a primary button, and its own fields. -->
 <script lang="ts">
   import type { Snippet } from "svelte";
 
@@ -13,8 +16,10 @@
 
   let {
     heading,
-    warning,
+    warning = null,
+    note = null,
     confirm,
+    variant = "danger",
     busy = false,
     problem = null,
     children,
@@ -23,9 +28,14 @@
   }: {
     heading: string;
     /** What the act costs, said before the button does anything (§3.6). */
-    warning: string;
+    warning?: string | null;
+    /** What the act is, in a neutral box — for an act that costs nothing. A
+     *  dialog has a `warning` or a `note`, not both. */
+    note?: string | null;
     /** The confirm button's label: the act itself, not "OK". */
     confirm: string;
+    /** `danger` for an act that takes something away, `primary` otherwise. */
+    variant?: "danger" | "primary";
     busy?: boolean;
     problem?: string | null;
     /** Anything worth seeing before deciding — the old and the new address. */
@@ -49,7 +59,11 @@
 <dialog bind:this={dialog} oncancel={oncancel} aria-labelledby="confirm-heading">
   <form onsubmit={submit}>
     <h2 id="confirm-heading">{heading}</h2>
-    <Notice live="off" class="lead">{warning}</Notice>
+    {#if warning !== null}
+      <Notice live="off" class="lead">{warning}</Notice>
+    {:else if note !== null}
+      <Notice tone="neutral" live="off" class="lead">{note}</Notice>
+    {/if}
 
     {#if children}{@render children()}{/if}
 
@@ -58,9 +72,12 @@
     {/if}
 
     <div class="actions">
-      <!-- Cancel takes the focus: the safe answer is the one Enter gives. -->
-      <Button onclick={oncancel} disabled={busy} autofocus>{t("keys.prompt.cancel")}</Button>
-      <Button type="submit" variant="danger" disabled={busy} {busy}>
+      <!-- For a dangerous act Cancel takes the focus: the safe answer is the
+           one Enter gives. Otherwise the dialog's own first field has it. -->
+      <Button onclick={oncancel} disabled={busy} autofocus={variant === "danger"}>
+        {t("keys.prompt.cancel")}
+      </Button>
+      <Button type="submit" {variant} disabled={busy} {busy}>
         {busy ? t("keys.prompt.working") : confirm}
       </Button>
     </div>

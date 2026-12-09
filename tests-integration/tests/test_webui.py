@@ -399,7 +399,7 @@ def test_a_key_is_created_listed_rotated_scoped_and_deleted_through_the_portal(p
     assert rotated.json()["secret_key"] not in ("", secret), "a rotation is a new secret"
     assert rotated.headers["cache-control"] == "no-store"
 
-    # Scope carries no password: narrowing a key you hold gains you nothing.
+    # Narrowing a key you hold carries no password: it gains you nothing.
     buckets = session.get(url(portal, "/api/keys")).json()["keys"]
     assert [k for k in buckets if k["access_key"] == name][0].get("scope") is None
 
@@ -411,17 +411,18 @@ def test_a_key_is_created_listed_rotated_scoped_and_deleted_through_the_portal(p
     assert narrowed.status_code == 200, narrowed.text
     assert narrowed.json()["scope"] == []
 
+    # Widening it again does (design note 2026-12-09).
     widened = session.put(
         url(portal, f"/api/keys/{name}/scope"),
-        json={"bucket_ids": None},
+        json={"bucket_ids": None, "password": portal.password},
         headers=csrf_of(session),
     )
     assert widened.status_code == 200, widened.text
     assert "scope" not in widened.json()
 
+    # Deleting only takes reach away: no password.
     deleted = session.delete(
         url(portal, f"/api/keys/{name}"),
-        json={"password": portal.password},
         headers=csrf_of(session),
     )
     assert deleted.status_code == 204, deleted.text
@@ -513,8 +514,9 @@ def test_the_portal_lists_the_buckets_a_scope_is_chosen_from(portal):
 
 @pytest.mark.requires_openbao
 def test_a_key_is_confined_to_a_bucket_and_given_everything_back(portal):
-    """Scope carries no password — narrowing a key you already hold gains you
-    nothing — but it is still a portal-token route, because `null` widens."""
+    """Narrowing a key you already hold carries no password — it gains you
+    nothing — and widening it again does, because that is more reach for a
+    credential that may already be out of your hands."""
     session = _signed_in(portal)
     name = f"{portal.me.pw_name}-scoped"
     created = session.post(
@@ -543,18 +545,27 @@ def test_a_key_is_confined_to_a_bucket_and_given_everything_back(portal):
         listed = session.get(url(portal, "/api/keys")).json()["keys"]
         assert [k for k in listed if k["access_key"] == name][0]["scope"] == [first]
 
-        widened = session.put(
+        bare = session.put(
             url(portal, f"/api/keys/{name}/scope"),
             json={"bucket_ids": None},
             headers=csrf_of(session),
         )
-        assert widened.status_code == 200 and "scope" not in widened.json()
-    finally:
-        session.delete(
-            url(portal, f"/api/keys/{name}"),
-            json={"password": portal.password},
+        assert bare.status_code == 403 and bare.json()["error"] == "password_required"
+        empty = session.put(
+            url(portal, f"/api/keys/{name}/scope"),
+            json={"bucket_ids": None, "password": ""},
             headers=csrf_of(session),
         )
+        assert empty.status_code == 403 and empty.json()["error"] == "invalid_password"
+
+        widened = session.put(
+            url(portal, f"/api/keys/{name}/scope"),
+            json={"bucket_ids": None, "password": portal.password},
+            headers=csrf_of(session),
+        )
+        assert widened.status_code == 200 and "scope" not in widened.json()
+    finally:
+        session.delete(url(portal, f"/api/keys/{name}"), headers=csrf_of(session))
 
 
 @pytest.mark.requires_openbao
@@ -617,19 +628,19 @@ def test_what_registering_refuses_before_it_relays_anything(portal):
     this stack runs none — so what is checked here is what the portal itself
     refuses, which is the part that must not depend on a proxy being up."""
     session = _signed_in(portal)
-    body = {
-        "data_path": str(portal.root / "browse" / "archive"),
-        "name": "archive",
-        "password": portal.password,
-    }
+    body = {"data_path": str(portal.root / "browse" / "archive"), "name": "archive"}
 
     forged = session.post(url(portal, "/api/buckets"), json=body)
     assert forged.status_code == 400 and forged.json()["error"] == "malformed_request"
 
-    empty = session.post(
-        url(portal, "/api/buckets"), json={**body, "password": ""}, headers=csrf_of(session)
+    # No password any more (design note 2026-12-09): a body that still carries
+    # one is not a registration request.
+    stale = session.post(
+        url(portal, "/api/buckets"),
+        json={**body, "password": portal.password},
+        headers=csrf_of(session),
     )
-    assert empty.status_code == 403 and empty.json()["error"] == "invalid_password"
+    assert stale.status_code == 400 and stale.json()["error"] == "malformed_request"
 
     anonymous = browser(portal)
     out = anonymous.post(url(portal, "/api/buckets"), json=body)
@@ -825,29 +836,20 @@ def test_a_bucket_is_unregistered_through_the_portal_and_its_files_are_not(porta
 @pytest.mark.requires_openbao
 def test_what_unregistering_refuses_before_it_relays_anything(portal):
     """None of these reaches `admind`, which is the point: a bucket id goes
-    into a **signed path** by substitution, and the password is what authorises
-    the act at the far end."""
+    into a **signed path** by substitution, and with no password on this route
+    (design note 2026-12-09) the session and its CSRF token are all that
+    authorise the act."""
     session = _signed_in(portal)
-    body = {"password": portal.password}
 
     for aimed in ["..", "..%2Fcredentials%2Fself", "a%2Fb", "bkt-data%3Fx%3D1"]:
-        answer = session.delete(
-            url(portal, f"/api/buckets/{aimed}"), json=body, headers=csrf_of(session)
-        )
+        answer = session.delete(url(portal, f"/api/buckets/{aimed}"), headers=csrf_of(session))
         assert answer.status_code in (404, 405), f"{aimed}: {answer.status_code} {answer.text}"
 
-    empty = session.delete(
-        url(portal, "/api/buckets/bkt-data"),
-        json={"password": ""},
-        headers=csrf_of(session),
-    )
-    assert empty.status_code == 403 and empty.json()["error"] == "invalid_password", empty.text
-
-    forged = session.delete(url(portal, "/api/buckets/bkt-data"), json=body)
+    forged = session.delete(url(portal, "/api/buckets/bkt-data"))
     assert forged.status_code == 400 and forged.json()["error"] == "malformed_request", forged.text
 
     anonymous = browser(portal)
-    out = anonymous.delete(url(portal, "/api/buckets/bkt-data"), json=body)
+    out = anonymous.delete(url(portal, "/api/buckets/bkt-data"))
     assert out.status_code == 401 and out.json()["error"] == "invalid_credentials", out.text
 
     # None of that removed it.

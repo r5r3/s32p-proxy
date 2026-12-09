@@ -3,11 +3,12 @@
 //! - `POST /v1/buckets/{id}/public` — publish. A portal token **and the
 //!   password**: publishing widens a bucket's reach beyond the cluster, so a
 //!   web UI holding its users' tokens must not be able to do it for them
-//!   (§8.6 measure 4, the same rule as a share and a registration).
+//!   (§8.6 measure 4, the same rule as a share).
 //! - `PUT /v1/buckets/{id}/public` — change the owner-chosen suffix and/or the
-//!   listing flag. Token
-//!   only: it replaces a name or flips a flag on an already-published bucket,
-//!   it cannot mint or widen one.
+//!   listing flag. A portal token, and **the password only for turning listing
+//!   on**: that hands every holder of the URL the whole key list, which is more
+//!   reach. A suffix change and turning listing off need none; turning it on
+//!   without one is `password_required`.
 //! - `POST /v1/buckets/{id}/public/rotate` — mint a new random prefix, which
 //!   kills every URL under the old one (§17.2). Token only.
 //! - `DELETE /v1/buckets/{id}/public` — unpublish. Token only: it only
@@ -201,25 +202,27 @@ async fn publish(
 }
 
 /// `PUT /v1/buckets/{id}/public` — change the suffix and/or the listing flag,
-/// keeping the prefix. At least one field must be set. No password: it
-/// replaces a name or flips a flag on an already-published bucket, it cannot
-/// mint or widen one.
+/// keeping the prefix. At least one field must be set. The password only for
+/// turning listing on (see the module docs).
 async fn update(
     State(state): State<PublicState>,
     Extension(who): Extension<Authenticated>,
     UrlPath(bucket_id): UrlPath<String>,
     peer: Option<Extension<PeerAddr>>,
+    place: Option<Extension<Place>>,
     body: Bytes,
 ) -> Response {
     let mut event = Event::for_caller("bucket.public_update", peer.map(|p| p.0.0), &who);
     event.target = Some(bucket_id.clone());
-    if let Err(refused) = authorize::provider(state.login.as_ref(), &who, &event) {
-        return refused;
-    }
+    let login = match authorize::provider(state.login.as_ref(), &who, &event) {
+        Ok(login) => login,
+        Err(refused) => return refused,
+    };
     if let Err(refused) = enabled(&state, &event).await {
         return refused;
     }
-    let Ok(PublicUpdateRequest { suffix, listable }) = serde_json::from_slice(&body) else {
+    let Ok(PublicUpdateRequest { suffix, listable, password }) = serde_json::from_slice(&body)
+    else {
         return event.refuse(ErrorCode::MalformedRequest, "not a public update request");
     };
     if suffix.is_none() && listable.is_none() {
@@ -257,6 +260,22 @@ async fn update(
         None => current.name.clone(),
     };
     let listable = listable.unwrap_or(current.listable);
+
+    // Turning listing on hands every holder of the URL the whole key list:
+    // more reach, so the password, as at publish (§8.6 measure 4). Last, once
+    // everything that could refuse it anyway has. A suffix change and turning
+    // listing off do not look at a password they were sent.
+    if listable && !current.listable {
+        let Some(password) = password else {
+            return event.refuse(ErrorCode::PasswordRequired, "listing on carries the password");
+        };
+        if let Err(refused) =
+            authorize::recheck(login, &who, &password, place.as_deref(), &mut event).await
+        {
+            return refused;
+        }
+        drop(password);
+    }
 
     match state
         .buckets
@@ -895,24 +914,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_listable_change_is_token_only_keeps_the_name_and_reaches_the_proxy() {
+    async fn listing_on_takes_the_password_keeps_the_name_and_reaches_the_proxy() {
         let service = service(Some(true));
         let (_, body) = publish(&service, "b-mine", None, PASSWORD, &token(&service)).await;
         let first: PublicResult = serde_json::from_slice(&body).unwrap();
         assert!(!first.listable);
         service.told.0.lock().unwrap().clear();
+        let put =
+            |body: &str| signed("PUT", &paths::bucket_public("b-mine"), body, &token(&service));
 
-        // Token only, no password; the name is unchanged.
-        let (status, body) = answer(
-            &service,
-            signed(
-                "PUT",
-                &paths::bucket_public("b-mine"),
-                r#"{"listable":true}"#,
-                &token(&service),
-            ),
-        )
-        .await;
+        // Turning listing on is more reach: without the password, or with a
+        // wrong one, nothing changes and the proxy is told nothing.
+        let (status, body) = answer(&service, put(r#"{"listable":true}"#)).await;
+        assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, ErrorCode::PasswordRequired));
+        let (status, body) = answer(&service, put(r#"{"listable":true,"password":"wrong"}"#)).await;
+        assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, ErrorCode::InvalidPassword));
+        assert!(!service.buckets.doc("b-mine").public.unwrap().listable);
+        assert!(service.told.0.lock().unwrap().is_empty());
+
+        // With it: on, and the name is unchanged.
+        let with_password = format!(r#"{{"listable":true,"password":"{PASSWORD}"}}"#);
+        let (status, body) = answer(&service, put(&with_password)).await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         let updated: PublicResult = serde_json::from_slice(&body).unwrap();
         assert_eq!(updated.public_name, first.public_name, "only the flag changed");
@@ -925,23 +947,11 @@ mod tests {
             "the (unchanged) name was still told to the proxy, so its cache re-reads the flag"
         );
 
-        // An empty update is malformed; repeating the flag is a harmless no-op.
-        let (status, body) = answer(
-            &service,
-            signed("PUT", &paths::bucket_public("b-mine"), "{}", &token(&service)),
-        )
-        .await;
+        // An empty update is malformed; repeating the flag is a harmless no-op
+        // and, being no wider, needs no password.
+        let (status, body) = answer(&service, put("{}")).await;
         assert_eq!((status, code(&body)), (StatusCode::BAD_REQUEST, ErrorCode::MalformedRequest));
-        let (status, body) = answer(
-            &service,
-            signed(
-                "PUT",
-                &paths::bucket_public("b-mine"),
-                r#"{"listable":true}"#,
-                &token(&service),
-            ),
-        )
-        .await;
+        let (status, body) = answer(&service, put(r#"{"listable":true}"#)).await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
 
         // A rotation keeps the flag.
@@ -954,6 +964,11 @@ mod tests {
         let rotated: PublicResult = serde_json::from_slice(&body).unwrap();
         assert!(rotated.listable, "the listing flag survives a rotation");
         assert_ne!(rotated.public_name, first.public_name);
+
+        // Off again narrows: no password.
+        let (status, body) = answer(&service, put(r#"{"listable":false}"#)).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert!(!service.buckets.doc("b-mine").public.unwrap().listable);
     }
 
     #[tokio::test]

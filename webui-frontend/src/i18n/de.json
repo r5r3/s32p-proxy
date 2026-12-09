@@ -51,6 +51,7 @@
     "too_many_attempts": "Zu viele Versuche. Bitte warten Sie {seconds, plural, one {# Sekunde} other {# Sekunden}} und versuchen Sie es dann erneut.",
     "misdirected_request": "Dieses Portal erreicht den Speicherdienst nicht. Bitte versuchen Sie es in Kürze erneut.",
     "invalid_password": "Dieses Passwort ist nicht richtig.",
+    "password_required": "Für diese Änderung wird Ihr Passwort benötigt, weil sie mehr Zugriff gibt.",
     "portal_token_required": "Das ist nur möglich, solange Sie hier angemeldet sind.",
     "key_name_taken": "Sie haben bereits einen Schlüssel mit diesem Namen.",
     "invalid_key_name": "Das kann kein Schlüsselname sein. Erlaubt sind Buchstaben, Ziffern, Punkte und Bindestriche.",
@@ -79,12 +80,11 @@
       "createHeading": "Zugangsschlüssel erstellen",
       "why": {
         "issue": "Für die Ausgabe eines Geheimnisses wird Ihr Passwort erneut abgefragt, damit eine Zugangsberechtigung nie an einen unbeaufsichtigten Bildschirm geht.",
-        "delete": "Für das Löschen eines Schlüssels wird Ihr Passwort erneut abgefragt, weil jeder Client, der ihn nutzt, danach nicht mehr funktioniert.",
-        "register": "Für das Registrieren wird Ihr Passwort erneut abgefragt, weil es dieses Verzeichnis mit Ihren Schlüsseln über S3 erreichbar macht.",
         "share": "Für das Teilen wird Ihr Passwort erneut abgefragt, weil es jemand anderem Zugriff auf Ihre Dateien gibt.",
         "publish": "Für das Veröffentlichen wird Ihr Passwort erneut abgefragt, weil es diesen Bucket für jeden im Internet lesbar macht.",
         "shareChange": "Für das Ändern einer Freigabe wird Ihr Passwort erneut abgefragt, weil es jemandem mehr Zugriff auf Ihre Dateien geben kann.",
-        "unregister": "Für das Abmelden wird Ihr Passwort erneut abgefragt, weil alle, die diesen Bucket nutzen, den Zugriff verlieren — auch Sie."
+        "listing": "Für das Auflisten wird Ihr Passwort erneut abgefragt, weil dann jede Person mit der Adresse alle Objektnamen sieht.",
+        "scope": "Ihr Passwort wird erneut abgefragt, weil der Schlüssel danach mehr Buckets erreicht als jetzt."
       },
       "password": "Passwort",
       "confirm": "Weiter",
@@ -230,7 +230,6 @@
     "unreadable": "nicht lesbar",
     "uid": "uid {uid}",
     "why": {
-      "notYours": "gehört Ihnen nicht",
       "alreadyRegistered": "bereits registriert"
     },
     "via": {
@@ -238,7 +237,11 @@
       "group": "für die Gruppe {group} verfügbar",
       "you": "nur für Sie verfügbar"
     },
-    "looking": "Einen Moment …"
+    "looking": "Einen Moment …",
+    "owner": "gehört {owner}",
+    "bucketLink": "Bucket: {name}",
+    "viewOnly": "nur ansehen",
+    "registerHint": "Diesen Ordner als Bucket registrieren"
   },
   "register": {
     "heading": "{directory} als Bucket registrieren",
@@ -251,7 +254,9 @@
       "characters": "Nur Kleinbuchstaben, Ziffern, Punkte und Bindestriche.",
       "ends": "Er muss mit einem Buchstaben oder einer Ziffer beginnen und enden.",
       "dots": "Zwei Punkte hintereinander sind nicht erlaubt."
-    }
+    },
+    "previewBefore": "S3-Clients sprechen den Bucket als",
+    "previewAfter": " an."
   },
   "bucket": {
     "notFound": "Kein solcher Bucket",
@@ -357,6 +362,8 @@
     "unpublishConfirm": "Wieder privat machen",
     "isPublic": "Jede Person im Internet kann die Objekte dieses Buckets lesen, ohne sich anzumelden.",
     "renameWarning": "Die bisherige Adresse funktioniert danach nicht mehr — auch in Links und Skripten, die schon verteilt sind. Das Präfix bleibt: Ändern Sie den Namen zurück, gilt die alte Adresse wieder.",
-    "rotateWarning": "Die bisherige Adresse funktioniert danach nicht mehr — auch in Links und Skripten, die schon verteilt sind. Das alte Präfix kommt nicht zurück; das lässt sich nicht rückgängig machen."
+    "rotateWarning": "Die bisherige Adresse funktioniert danach nicht mehr — auch in Links und Skripten, die schon verteilt sind. Das alte Präfix kommt nicht zurück; das lässt sich nicht rückgängig machen.",
+    "listingHeading": "Auflisten für {bucket} erlauben?",
+    "listingWarning": "Jede Person mit der öffentlichen Adresse sieht dann die Namen aller Objekte in diesem Bucket — auch solcher, deren Adresse Sie nie weitergegeben haben."
   }
 }

@@ -833,8 +833,11 @@ def test_publish_lifecycle_through_the_api(pub_world):
     r = _anon(proxy, "GET", f"/{name}/hello.txt?acl")
     assert r.status_code == 403, r.text
 
-    # The owner-chosen flag flips with the token alone.
+    # Turning listing on is more reach: it takes the password, as the publish
+    # did (design note 2026-12-09).
     r = _send(pub_world, "PUT", path, {"listable": True})
+    assert r.status_code == 403 and r.json() == {"error": "password_required"}, r.text
+    r = _send(pub_world, "PUT", path, {"listable": True, "password": PASSWORD})
     assert r.status_code == 200, r.text
     assert r.json()["listable"] is True and r.json()["public_name"] == name
 

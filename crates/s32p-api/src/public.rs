@@ -36,16 +36,35 @@ pub struct PublishRequest {
 }
 
 /// `PUT /v1/buckets/{id}/public`: change the settings of a published bucket.
-/// At least one field must be set. The prefix — the capability — is never
-/// touched here, so outstanding URLs keep working unless the suffix changes.
-/// Token only: it replaces a name or flips a flag on an already-published
-/// bucket, it cannot mint or widen one.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// At least one of `suffix` and `listable` must be set. The prefix — the
+/// capability — is never touched here, so outstanding URLs keep working unless
+/// the suffix changes.
+///
+/// Signed with a portal token. **The password only when the change widens**:
+/// turning anonymous listing *on* hands every holder of the URL the whole key
+/// list, so it carries `password` like a publish does (§8.6 measure 4);
+/// without one the answer is [`crate::ErrorCode::PasswordRequired`]. A suffix
+/// change and turning listing off need none, and a password sent with them is
+/// not checked.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicUpdateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suffix:   Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+impl std::fmt::Debug for PublicUpdateRequest {
+    /// Never the password, in a log line or a panic.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublicUpdateRequest")
+            .field("suffix", &self.suffix)
+            .field("listable", &self.listable)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// `POST /v1/buckets/{id}/public/rotate`: mint a new random prefix, keeping the

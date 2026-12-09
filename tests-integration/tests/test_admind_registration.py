@@ -1,7 +1,7 @@
 """`POST /v1/buckets` and `DELETE /v1/buckets/{id}`: registering a directory.
 
 The whole chain, with nothing faked: OpenBao holds the browse roots and the
-caller's key, `s32p-admind` checks the password against the static login
+caller's key, `s32p-admind` signs the caller in against the static login
 provider, the proxy starts the caller's own browse worker under
 `restricted-exec --list`, that worker answers what the path *is*, and only then
 is the bucket written — and it then resolves for the person like any other.
@@ -19,7 +19,8 @@ Covered:
   person recognises and the bucket stores the one the proxy resolved;
 * a directory reached *through* a link, which a listing shows and the ownership
   check refuses to follow;
-* only a portal token with the password may register, or unregister;
+* only a portal token may register, or unregister — and neither carries the
+  password (design note 2026-12-09); a body that still does is refused;
 * unregistering removes the entry and leaves the directory alone.
 
 The quota is `admind`'s own arithmetic and is covered by its unit tests; what
@@ -94,7 +95,7 @@ def _tree(base: Path) -> dict[str, Path]:
 @pytest.fixture(scope="module")
 def world(openbao_server, tmp_path_factory, tls_material):
     """OpenBao, a proxy with browse workers and its channel, and `admind` with
-    both the channel and a login provider — a registration needs the password
+    both the channel and a login provider — a registration needs a portal token
     and a worker, so it needs all of it."""
     _skip_without_landlock()
     cert, key = tls_material
@@ -214,8 +215,8 @@ def _send(world, method: str, path: str, signer, body: dict | None = None):
     )
 
 
-def _register(world, signer, data_path: Path | str, name: str, password: str = PASSWORD):
-    body = {"data_path": str(data_path), "name": name, "password": password}
+def _register(world, signer, data_path: Path | str, name: str, **extra):
+    body = {"data_path": str(data_path), "name": name, **extra}
     r = _send(world, "POST", "/v1/buckets", signer, body)
     return r.status_code, r.json() if r.content else {}
 
@@ -287,9 +288,9 @@ def test_where_a_registration_may_not_go(world, login):
     status, answer = _register(world, login, paths["data"] / "file.txt", "afile")
     assert (status, answer) == (409, {"error": "not_a_directory"}), answer
 
-    # And a name that cannot be a bucket's, refused before the password: the
-    # wrong one here would otherwise be the answer.
-    status, answer = _register(world, login, paths["data"] / "a", "A", password="wrong")
+    # And a name that cannot be a bucket's, refused before anything is asked
+    # of the person's worker.
+    status, answer = _register(world, login, paths["data"] / "a", "A")
     assert (status, answer) == (400, {"error": "invalid_bucket_name"}), answer
 
 
@@ -337,16 +338,18 @@ def test_a_directory_reached_through_a_link_is_not_registerable(world, login):
     assert "vialink" not in _buckets(world, login)
 
 
-def test_only_a_portal_token_with_the_password_may_register(world, login):
+def test_only_a_portal_token_may_register_and_without_a_password(world, login):
     _, _, _, paths = world
     # The long-term key that browses cannot register: a bucket is how data
     # becomes readable over S3, so a credential that leaked must not make one.
     status, answer = _register(world, SEED, paths["data"] / "a", "bykey")
     assert (status, answer) == (403, {"error": "portal_token_required"}), answer
 
-    status, answer = _register(world, login, paths["data"] / "a", "bypass", password="nope")
-    assert (status, answer) == (403, {"error": "invalid_password"}), answer
-    assert "bypass" not in _buckets(world, login)
+    # A client from before, still sending the password, is told its request is
+    # not one rather than having a field silently dropped.
+    status, answer = _register(world, login, paths["data"] / "a", "stale", password=PASSWORD)
+    assert (status, answer) == (400, {"error": "malformed_request"}), answer
+    assert "stale" not in _buckets(world, login)
 
 
 def test_unregistering_removes_the_entry_and_leaves_the_directory(world, login):
@@ -356,16 +359,15 @@ def test_unregistering_removes_the_entry_and_leaves_the_directory(world, login):
     assert status == 201, made
 
     # A long-term key may not unregister either.
-    r = _send(world, "DELETE", f"/v1/buckets/{made['bucket_id']}", SEED, {"password": PASSWORD})
+    r = _send(world, "DELETE", f"/v1/buckets/{made['bucket_id']}", SEED)
     assert (r.status_code, r.json()) == (403, {"error": "portal_token_required"}), r.text
 
     # A bucket that is not the caller's, and one that never existed: one answer.
-    r = _send(world, "DELETE", "/v1/buckets/b-nothing", login, {"password": PASSWORD})
+    r = _send(world, "DELETE", "/v1/buckets/b-nothing", login)
     assert (r.status_code, r.json()) == (404, {"error": "not_found"}), r.text
 
-    r = _send(
-        world, "DELETE", f"/v1/buckets/{made['bucket_id']}", login, {"password": PASSWORD}
-    )
+    # No password: unregistering only takes reach away.
+    r = _send(world, "DELETE", f"/v1/buckets/{made['bucket_id']}", login)
     assert r.status_code == 200, r.text
     # It says when the people it was shared with stop being served (5.6); this
     # one was shared with nobody, and this `admind` has a channel.

@@ -90,7 +90,7 @@ enum Command {
 /// A change to your buckets: made with your login, never with an access key.
 #[derive(Subcommand, Debug)]
 enum BucketChange {
-    /// Make a directory you own a bucket. Asks for your password
+    /// Make a directory you own a bucket
     Register {
         /// The directory, as `ls` would name it
         path: PathBuf,
@@ -98,7 +98,7 @@ enum BucketChange {
         name: String,
     },
     /// Stop serving one of your buckets over S3, and end every share of it; the
-    /// directory and its files are untouched. Asks for your password
+    /// directory and its files are untouched
     Unregister {
         /// Your bucket, by the name `s32p buckets` shows
         bucket: String,
@@ -150,7 +150,8 @@ enum BucketChange {
         listable:    bool,
     },
     /// Change the settings of a published bucket: the tail of its public name
-    /// and/or whether anonymous callers may list its keys
+    /// and/or whether anonymous callers may list its keys. Asks for your
+    /// password to turn listing on
     PublicSet {
         /// Your bucket, by the name `s32p buckets` shows
         bucket:      String,
@@ -190,9 +191,10 @@ enum KeyChange {
     },
     /// Give a key a new secret and print it, once. Asks for your password
     Rotate { key: String },
-    /// Delete a key. Asks for your password
+    /// Delete a key
     Rm { key: String },
-    /// Confine a key to some of your buckets, or give it every one back
+    /// Confine a key to some of your buckets, or give it every one back. Asks
+    /// for your password when the key would reach more than it does now
     Scope {
         key:     String,
         /// Buckets by the names `s32p buckets` shows; one a name conflict hides,
@@ -349,19 +351,15 @@ fn change_bucket(
                 .to_str()
                 .ok_or_else(|| anyhow!("{} is not valid UTF-8", data_path.display()))?
                 .to_string();
-            let password = password_for(&format!("to register {name}"))?;
-            let request = RegisterRequest { data_path, name, password };
+            let request = RegisterRequest { data_path, name };
             let made =
                 runtime.block_on(client.register(&credentials, &request)).map_err(refused)?;
             if json { render::json(&made)? } else { render::registered(&made) }
         }
         BucketChange::Unregister { bucket } => {
-            let (bucket_id, name) = buckets::owned(&bucket, &seen)?;
-            let password =
-                PasswordRequest { password: password_for(&format!("to unregister {name}"))? };
-            let gone = runtime
-                .block_on(client.unregister(&credentials, bucket_id, &password))
-                .map_err(refused)?;
+            let (bucket_id, _) = buckets::owned(&bucket, &seen)?;
+            let gone =
+                runtime.block_on(client.unregister(&credentials, bucket_id)).map_err(refused)?;
             if json { render::json(&gone)? } else { render::unregistered(&gone) }
         }
         BucketChange::Share { bucket, to, name, write } => {
@@ -457,9 +455,19 @@ fn change_bucket(
                     "nothing to change: give --as SUFFIX, --prefix-only, --listable or --no-listable"
                 );
             }
-            let request = PublicUpdateRequest { suffix, listable };
-            let result = runtime
-                .block_on(client.update_public(&credentials, bucket_id, &request))
+            // Asked without the password first: only turning listing on needs
+            // it, and only the service knows whether it is on already.
+            let mut request = PublicUpdateRequest { suffix, listable, password: None };
+            let result =
+                match runtime.block_on(client.update_public(&credentials, bucket_id, &request)) {
+                    Err(e) if needs_password(&e) => {
+                        request.password = Some(password_for(&format!(
+                            "to let anyone list the keys of {bucket_name}"
+                        ))?);
+                        runtime.block_on(client.update_public(&credentials, bucket_id, &request))
+                    }
+                    answered => answered,
+                }
                 .map_err(refused)?;
             if json { render::json(&result)? } else { render::public_updated(bucket_name, &result) }
         }
@@ -529,24 +537,38 @@ fn change_key(
         }
         KeyChange::Rm { key } => {
             let key = own_key(client, runtime, &signer, &key)?;
-            let password = PasswordRequest { password: password_for(&format!("to delete {key}"))? };
-            runtime
-                .block_on(client.delete_key(&credentials, key, &password))
-                .map_err(refused)?;
+            runtime.block_on(client.delete_key(&credentials, key)).map_err(refused)?;
             render::deleted(key)
         }
         KeyChange::Scope { key, buckets, all } => {
             let key = keys::key_name(&key)?;
             let seen = runtime.block_on(client.buckets(&credentials)).map_err(refused)?;
             let bucket_ids = if all { None } else { Some(keys::bucket_ids(&buckets, &seen)?) };
-            let scoped = runtime
-                .block_on(client.set_key_scope(&credentials, key, &ScopeRequest { bucket_ids }))
+            // Asked without the password first: a narrowing needs none, and the
+            // service is what knows the key's scope now.
+            let mut request = ScopeRequest { bucket_ids, password: None };
+            let scoped =
+                match runtime.block_on(client.set_key_scope(&credentials, key, &request)) {
+                    Err(e) if needs_password(&e) => {
+                        request.password =
+                            Some(password_for(&format!("to let {key} reach more buckets"))?);
+                        runtime.block_on(client.set_key_scope(&credentials, key, &request))
+                    }
+                    answered => answered,
+                }
                 .map_err(refused)?;
             if json { render::json(&scoped)? } else { render::scoped(&scoped, &seen) }
         }
     };
     print!("{output}");
     Ok(())
+}
+
+/// Whether the service answered that the change widens reach and needs the
+/// password: the one refusal a command answers by asking for it and sending
+/// the request again.
+fn needs_password(error: &ClientError) -> bool {
+    matches!(error, ClientError::Api(api) if api.error == ErrorCode::PasswordRequired)
 }
 
 /// `key`, once the service lists it as one of yours: any other name is refused
@@ -837,6 +859,7 @@ fn explain(error: ClientError, call: Call) -> anyhow::Error {
         }
         (ErrorCode::Internal, _) => "the service failed; its log has the details",
         (ErrorCode::InvalidPassword, _) => "the password is wrong",
+        (ErrorCode::PasswordRequired, _) => "this change needs your password",
         (ErrorCode::PortalTokenRequired, _) => {
             "a change needs a login, not an access key: run `s32p login` and try again"
         }

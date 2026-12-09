@@ -4,10 +4,13 @@
 //! # What a registration is
 //!
 //! A bucket is how a directory becomes readable over S3 at all, and its owner is
-//! the party who decides who else sees it. So a registration is authorised like
-//! a change to a credential — a **portal token** signs it and the **password**
-//! comes with it ([`crate::authorize`]) — and the ownership of the directory is
-//! proved by a process running as the person, never by this service
+//! the party who decides who else sees it. So only a **portal token** signs a
+//! registration ([`crate::authorize`]): a long-term key that leaked must not be
+//! able to make one. **No password** (design note 2026-12-09): a new bucket is
+//! reachable by its owner's own keys and nobody else's, and the steps that
+//! reach further — sharing, publishing — are the ones that ask for it. The
+//! ownership of the directory is proved by a process running as the person,
+//! never by this service
 //! (§7.1): `POST /_ctl/stat` through the proxy's channel, which also enforces
 //! the `browse_register` grant on its own read of the directory (phase 4.0).
 //!
@@ -19,26 +22,21 @@
 //!
 //! # Order
 //!
-//! Cheapest refusal first, and nothing that could be refused anyway costs a
-//! password attempt or waits out a username's login delay: no login provider,
-//! a long-term key signing, a malformed body, a name that cannot be a bucket's,
-//! a path that is not absolute, a path under no root of the caller's, a path
-//! where they may browse but not register, a path the site denies. **Then** the
-//! password. Then what only a caller holding it may learn: whether they own the
+//! Cheapest refusal first: no login provider, a long-term key signing, a
+//! malformed body, a name that cannot be a bucket's, a path that is not
+//! absolute, a path under no root of the caller's, a path where they may browse
+//! but not register, a path the site denies. Then whether they own the
 //! directory, whether the name is already theirs, whether they hold too many
 //! buckets — in that order, since a name they already hold is not a quota
 //! problem and "you registered that already" is the answer that helps.
 //!
-//! An unregistration answers **whether the bucket is the caller's before the
-//! password** (5.6). It is `not_found` whether the bucket is somebody else's or
-//! does not exist, and the caller reads their own bucket ids from
-//! `GET /v1/buckets` anyway, so the order discloses nothing — while the other
-//! order let anyone holding a portal token spend that person's password
-//! allowance on invented bucket ids, and with it their ability to register,
-//! share or change a key.
+//! An unregistration carries **no password** either: it only takes reach away —
+//! from the owner and everyone they shared with — and the files stay where they
+//! are. A bucket that is somebody else's, and one that does not exist, are
+//! `not_found` alike.
 //!
-//! [`denied`] is asked twice: once on the path the request named, before the
-//! password, and once on the path the proof answered with. The two differ
+//! [`denied`] is asked twice: once on the path the request named, and once on
+//! the path the proof answered with. The two differ
 //! whenever a browse root is reached through a symbolic link, and `deny_paths`
 //! is the only rule that subtracts from what the grants allow — so which
 //! spelling an operator happened to write must not decide whether it applies.
@@ -76,9 +74,7 @@ use axum::{
     routing::{delete, post},
 };
 use http::StatusCode;
-use s32p_api::{
-    ErrorCode, PasswordRequest, RegisterRequest, RegisteredBucket, UnregisteredBucket, paths,
-};
+use s32p_api::{ErrorCode, RegisterRequest, RegisteredBucket, UnregisteredBucket, paths};
 use s32p_directory::{
     AccessLevel, AclEntry, BrowseGrant, BrowseRootDirectory, BrowseRootView, BucketDoc, Principal,
     validate_bucket_name,
@@ -96,7 +92,6 @@ use crate::{
     config::{RegistrationConfig, SharingConfig},
     login::LoginState,
     proxy_channel::{InvalidatePerson, Stat},
-    ratelimit::Place,
     server::PeerAddr,
 };
 
@@ -203,15 +198,16 @@ async fn register(
     State(state): State<RegistrationState>,
     Extension(who): Extension<Authenticated>,
     peer: Option<Extension<PeerAddr>>,
-    place: Option<Extension<Place>>,
     body: Bytes,
 ) -> Response {
     let mut event = Event::for_caller("bucket.register", peer.map(|p| p.0.0), &who);
-    let login = match authorize::provider(state.login.as_ref(), &who, &event) {
-        Ok(login) => login,
-        Err(refused) => return refused,
-    };
-    let Ok(RegisterRequest { data_path, name, password }) = serde_json::from_slice(&body) else {
+    // A portal token, and no password (design note 2026-12-09): a bucket makes
+    // a directory its owner owns reachable by that owner's own keys and nobody
+    // else's. The steps that reach further — a share, a publish — ask for it.
+    if let Err(refused) = authorize::provider(state.login.as_ref(), &who, &event) {
+        return refused;
+    }
+    let Ok(RegisterRequest { data_path, name }) = serde_json::from_slice(&body) else {
         return event.refuse(ErrorCode::MalformedRequest, "not a registration request");
     };
     event.target = Some(name.clone());
@@ -219,20 +215,10 @@ async fn register(
         return event.refuse(ErrorCode::InvalidBucketName, "the name cannot be a bucket's");
     }
 
-    // Where it may be registered, before the password: none of this depends on
-    // holding it, and a person pasting a path they may not use should not spend
-    // an attempt on finding out.
     let (root, path) = match where_to_register(&state, &who, &data_path, &event).await {
         Ok(found) => found,
         Err(refused) => return refused,
     };
-
-    let person =
-        match authorize::recheck(login, &who, &password, place.as_deref(), &mut event).await {
-            Ok(person) => person,
-            Err(refused) => return refused,
-        };
-    drop(password);
 
     // Only a process running as the person may say whether they own it (§7.1).
     let proof = match ownership_proof(&state, &who, &root, &path, &event).await {
@@ -249,9 +235,9 @@ async fn register(
     if !proof.stat.is_dir {
         return event.refuse(ErrorCode::NotADirectory, "the path is not a directory");
     }
-    if state.cfg.require_owner && proof.stat.uid != person.uid {
+    if state.cfg.require_owner && proof.stat.uid != who.uid {
         tracing::info!(
-            uid = person.uid,
+            uid = who.uid,
             owner = proof.stat.uid,
             data_path = %proof.data_path,
             "refusing a registration of a directory the caller does not own"
@@ -263,7 +249,7 @@ async fn register(
     // resolved the root, so this is the spelling every later check uses (phase
     // 4.1).
     let acl = vec![AclEntry {
-        principal:  Principal::Uid { uid: person.uid },
+        principal:  Principal::Uid { uid: who.uid },
         access:     AccessLevel::ReadWrite,
         // The owner's own grant: nothing is proposed to anyone else, and
         // sharing is a call of its own.
@@ -272,7 +258,7 @@ async fn register(
     }];
 
     let _writing = state.writing.lock().await;
-    let owned = match state.buckets.owned_names(person.uid).await {
+    let owned = match state.buckets.owned_names(who.uid).await {
         Ok(owned) => owned,
         Err(e) => return failed(&event, "counting the caller's buckets failed", &e),
     };
@@ -285,12 +271,12 @@ async fn register(
     if owned.len() >= state.cfg.max_buckets_per_user as usize {
         return event.refuse(ErrorCode::TooManyBuckets, "the caller is at max_buckets_per_user");
     }
-    match state.buckets.create_owned(person.uid, &name, &proof.data_path, acl).await {
+    match state.buckets.create_owned(who.uid, &name, &proof.data_path, acl).await {
         Ok(Some(bucket_id)) => {
             event.target = Some(bucket_id.clone());
             event.succeed(StatusCode::CREATED);
             tracing::info!(
-                uid = person.uid,
+                uid = who.uid,
                 bucket_id = %bucket_id,
                 name = %name,
                 data_path = %proof.data_path,
@@ -331,41 +317,26 @@ async fn unregister(
     Extension(who): Extension<Authenticated>,
     UrlPath(bucket_id): UrlPath<String>,
     peer: Option<Extension<PeerAddr>>,
-    place: Option<Extension<Place>>,
-    body: Bytes,
 ) -> Response {
     let mut event = Event::for_caller("bucket.unregister", peer.map(|p| p.0.0), &who);
     event.target = Some(bucket_id.clone());
-    let login = match authorize::provider(state.login.as_ref(), &who, &event) {
-        Ok(login) => login,
-        Err(refused) => return refused,
-    };
-    let Ok(PasswordRequest { password }) = serde_json::from_slice(&body) else {
-        return event.refuse(ErrorCode::MalformedRequest, "not a password request");
-    };
+    // A portal token, and no password: this only takes reach away. Any body —
+    // a client from before that sent `{password}` included — is not read.
+    if let Err(refused) = authorize::provider(state.login.as_ref(), &who, &event) {
+        return refused;
+    }
 
-    // Before the password, as every other refusal a route would make anyway
-    // (`authorize`): a bucket that is not theirs, and one that does not exist,
-    // are `not_found` alike, so answering it first discloses nothing — the
-    // caller reads their own bucket ids from `GET /v1/buckets` in any case.
-    // Answering it *after* the password let anyone holding a portal token spend
-    // that person's whole password allowance on bucket ids that do not exist,
-    // and with it their ability to register, share or change a key.
+    // A bucket that is not theirs, and one that does not exist, are `not_found`
+    // alike: the caller reads their own bucket ids from `GET /v1/buckets`.
     let bucket = match state.buckets.get(&bucket_id).await {
         Ok(Some(bucket)) if bucket.owner_uid == Some(who.uid) => bucket,
         Ok(_) => return event.refuse(ErrorCode::NotFound, "no such bucket of the caller's"),
         Err(e) => return failed(&event, "reading the bucket failed", &e),
     };
 
-    let person =
-        match authorize::recheck(login, &who, &password, place.as_deref(), &mut event).await {
-            Ok(person) => person,
-            Err(refused) => return refused,
-        };
-    drop(password);
     // Owned again at the removal itself: a bucket handed to somebody else
     // since the read above is theirs now, and answered like any other.
-    let removed = match state.buckets.delete_owned(&bucket.id, person.uid).await {
+    let removed = match state.buckets.delete_owned(&bucket.id, who.uid).await {
         Ok(Some(removed)) => removed,
         Ok(None) => return event.refuse(ErrorCode::NotFound, "no such bucket of the caller's"),
         Err(e) => return failed(&event, "removing the bucket failed", &e),
@@ -373,7 +344,7 @@ async fn unregister(
     let ends_within_secs = withdraw_from_people(&state, &removed).await;
     event.succeed(StatusCode::OK);
     tracing::info!(
-        uid = person.uid,
+        uid = who.uid,
         bucket_id = %bucket.id,
         name = %bucket.name,
         ends_within_secs,
@@ -880,8 +851,8 @@ mod tests {
         serde_json::from_slice::<ApiError>(body).expect("an error body").error
     }
 
-    fn register_body(data_path: &str, name: &str, password: &str) -> String {
-        format!(r#"{{"data_path":"{data_path}","name":"{name}","password":"{password}"}}"#)
+    fn register_body(data_path: &str, name: &str) -> String {
+        format!(r#"{{"data_path":"{data_path}","name":"{name}"}}"#)
     }
 
     async fn register_as(
@@ -889,9 +860,8 @@ mod tests {
         credentials: &(String, String),
         data_path: &str,
         name: &str,
-        password: &str,
     ) -> (StatusCode, Vec<u8>) {
-        let body = register_body(data_path, name, password);
+        let body = register_body(data_path, name);
         answer(service, signed("POST", paths::BUCKETS, &body, credentials)).await
     }
 
@@ -905,14 +875,9 @@ mod tests {
         let service =
             service_with(buckets.clone(), Some(proxy.clone()), RegistrationConfig::default());
 
-        let (status, body) = register_as(
-            &service,
-            &token(&service),
-            "/scratch/users/alice/shared/runs",
-            "runs",
-            PASSWORD,
-        )
-        .await;
+        let (status, body) =
+            register_as(&service, &token(&service), "/scratch/users/alice/shared/runs", "runs")
+                .await;
         assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&body));
         let made: RegisteredBucket = serde_json::from_slice(&body).unwrap();
         assert_eq!(
@@ -944,26 +909,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_long_term_key_and_a_wrong_password_register_nothing() {
+    async fn a_long_term_key_and_a_body_with_a_password_register_nothing() {
         let buckets: Arc<Memory> = Memory::default().into();
         let proxy = FakeProxy::owned_by(ALICE, "/scratch/users/alice/runs");
         let service =
             service_with(buckets.clone(), Some(proxy.clone()), RegistrationConfig::default());
         let long_term = (KEY.to_string(), KEY_SECRET.to_string());
 
+        // No password, but still only a login may register: a leaked key must
+        // not be able to make a bucket.
         let (status, body) =
-            register_as(&service, &long_term, "/scratch/users/alice/runs", "runs", PASSWORD).await;
+            register_as(&service, &long_term, "/scratch/users/alice/runs", "runs").await;
         assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, ErrorCode::PortalTokenRequired));
 
-        let (status, body) = register_as(
-            &service,
-            &token(&service),
-            "/scratch/users/alice/runs",
-            "runs",
-            "not the password",
-        )
-        .await;
-        assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, ErrorCode::InvalidPassword));
+        // A client from before, still sending the password, is told its request
+        // is not one rather than having it silently ignored.
+        let stale = r#"{"data_path":"/scratch/users/alice/runs","name":"runs","password":"pw"}"#;
+        let (status, body) =
+            answer(&service, signed("POST", paths::BUCKETS, stale, &token(&service))).await;
+        assert_eq!((status, code(&body)), (StatusCode::BAD_REQUEST, ErrorCode::MalformedRequest));
 
         assert!(buckets.owned_by(ALICE).is_empty());
         assert!(proxy.asked().is_empty(), "nothing was asked of the person's worker");
@@ -992,14 +956,14 @@ mod tests {
             // Inside a root they may register in, and denied by the site.
             ("/scratch/users/restricted/x", ErrorCode::NotRegisterable),
         ] {
-            let (_, body) = register_as(&service, &credentials, path, "runs", PASSWORD).await;
+            let (_, body) = register_as(&service, &credentials, path, "runs").await;
             assert_eq!(code(&body), want, "{path}");
         }
 
-        // A name that cannot be a bucket's, refused before the password: the
-        // wrong one here would otherwise have been the answer.
+        // A name that cannot be a bucket's, refused before anything is asked of
+        // the person's worker.
         let (status, body) =
-            register_as(&service, &credentials, "/scratch/users/alice/x", "X", "wrong").await;
+            register_as(&service, &credentials, "/scratch/users/alice/x", "X").await;
         assert_eq!((status, code(&body)), (StatusCode::BAD_REQUEST, ErrorCode::InvalidBucketName));
 
         assert!(buckets.owned_by(ALICE).is_empty());
@@ -1022,8 +986,7 @@ mod tests {
         };
         let service = service_with(buckets.clone(), Some(proxy.clone()), cfg);
         let (status, body) =
-            register_as(&service, &token(&service), "/scratch/users/alice/runs", "runs", PASSWORD)
-                .await;
+            register_as(&service, &token(&service), "/scratch/users/alice/runs", "runs").await;
         assert_eq!(
             (status, code(&body)),
             (StatusCode::FORBIDDEN, ErrorCode::NotRegisterable),
@@ -1046,14 +1009,8 @@ mod tests {
             service_with(buckets.clone(), Some(proxy.clone()), RegistrationConfig::default());
         for refusal in [CtlErrorCode::Symlink, CtlErrorCode::OutsideRoot] {
             *proxy.answer.lock().unwrap() = Err(refusal);
-            let (status, body) = register_as(
-                &service,
-                &token(&service),
-                "/scratch/users/alice/link",
-                "runs",
-                PASSWORD,
-            )
-            .await;
+            let (status, body) =
+                register_as(&service, &token(&service), "/scratch/users/alice/link", "runs").await;
             assert_eq!(
                 (status, code(&body)),
                 (StatusCode::FORBIDDEN, ErrorCode::NotRegisterable),
@@ -1069,14 +1026,8 @@ mod tests {
         let proxy = FakeProxy::owned_by(BOB, "/scratch/users/bob/shared");
         let service =
             service_with(buckets.clone(), Some(proxy.clone()), RegistrationConfig::default());
-        let (status, body) = register_as(
-            &service,
-            &token(&service),
-            "/scratch/users/bob/shared",
-            "theirs",
-            PASSWORD,
-        )
-        .await;
+        let (status, body) =
+            register_as(&service, &token(&service), "/scratch/users/bob/shared", "theirs").await;
         assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, ErrorCode::NotTheOwner));
         assert!(buckets.owned_by(ALICE).is_empty());
 
@@ -1085,14 +1036,8 @@ mod tests {
         // site may turn it off, and then this is accepted.
         let permissive = RegistrationConfig { require_owner: false, ..Default::default() };
         let service = service_with(buckets.clone(), Some(proxy), permissive);
-        let (status, _) = register_as(
-            &service,
-            &token(&service),
-            "/scratch/users/bob/shared",
-            "theirs",
-            PASSWORD,
-        )
-        .await;
+        let (status, _) =
+            register_as(&service, &token(&service), "/scratch/users/bob/shared", "theirs").await;
         assert_eq!(status, StatusCode::CREATED);
     }
 
@@ -1103,14 +1048,8 @@ mod tests {
         proxy.answer.lock().unwrap().as_mut().unwrap().stat.is_dir = false;
         let service =
             service_with(buckets.clone(), Some(proxy.clone()), RegistrationConfig::default());
-        let (status, body) = register_as(
-            &service,
-            &token(&service),
-            "/scratch/users/alice/file.txt",
-            "runs",
-            PASSWORD,
-        )
-        .await;
+        let (status, body) =
+            register_as(&service, &token(&service), "/scratch/users/alice/file.txt", "runs").await;
         assert_eq!((status, code(&body)), (StatusCode::CONFLICT, ErrorCode::NotADirectory));
 
         // And what the proxy refuses is what the caller is told: the grant it
@@ -1122,15 +1061,14 @@ mod tests {
         ] {
             *proxy.answer.lock().unwrap() = Err(refusal);
             let (_, body) =
-                register_as(&service, &token(&service), "/scratch/users/alice/x", "runs", PASSWORD)
-                    .await;
+                register_as(&service, &token(&service), "/scratch/users/alice/x", "runs").await;
             assert_eq!(code(&body), want, "{refusal:?}");
         }
         assert!(buckets.owned_by(ALICE).is_empty());
     }
 
     #[tokio::test]
-    async fn the_name_and_the_quota_are_answered_once_the_password_has_been() {
+    async fn the_name_and_the_quota_are_answered_once_ownership_is_proved() {
         let buckets: Arc<Memory> = Memory::default().into();
         let proxy = FakeProxy::owned_by(ALICE, "/scratch/users/alice/runs");
         let cfg = RegistrationConfig { max_buckets_per_user: 2, ..Default::default() };
@@ -1139,19 +1077,16 @@ mod tests {
         let mine = |n| format!("/scratch/users/alice/{n}");
 
         for name in ["one", "two"] {
-            let (status, body) =
-                register_as(&service, &credentials, &mine(name), name, PASSWORD).await;
+            let (status, body) = register_as(&service, &credentials, &mine(name), name).await;
             assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&body));
         }
 
         // The same name again is the caller's own, which only the store can
         // answer definitely.
-        let (status, body) =
-            register_as(&service, &credentials, &mine("one"), "one", PASSWORD).await;
+        let (status, body) = register_as(&service, &credentials, &mine("one"), "one").await;
         assert_eq!((status, code(&body)), (StatusCode::CONFLICT, ErrorCode::BucketNameTaken));
 
-        let (status, body) =
-            register_as(&service, &credentials, &mine("three"), "three", PASSWORD).await;
+        let (status, body) = register_as(&service, &credentials, &mine("three"), "three").await;
         assert_eq!((status, code(&body)), (StatusCode::CONFLICT, ErrorCode::TooManyBuckets));
         assert_eq!(buckets.owned_by(ALICE).len(), 2);
     }
@@ -1161,8 +1096,7 @@ mod tests {
         let buckets: Arc<Memory> = Memory::default().into();
         let service = service_with(buckets.clone(), None, RegistrationConfig::default());
         let (status, body) =
-            register_as(&service, &token(&service), "/scratch/users/alice/runs", "runs", PASSWORD)
-                .await;
+            register_as(&service, &token(&service), "/scratch/users/alice/runs", "runs").await;
         assert_eq!(
             (status, code(&body)),
             (StatusCode::SERVICE_UNAVAILABLE, ErrorCode::BrowseUnavailable)
@@ -1171,11 +1105,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unregistering_what_is_not_the_callers_costs_no_password_attempt() {
-        // A portal token without the password could otherwise spend the whole
-        // per-uid password allowance on invented bucket ids, and with it the
-        // person's ability to register, share or change a key. The answer is the
-        // same `not_found` either way, so deciding it first discloses nothing.
+    async fn unregistering_what_is_not_the_callers_is_not_found_either_way() {
+        // Somebody else's bucket and no bucket at all answer alike, so the
+        // answer discloses nothing about buckets the caller cannot see.
         let buckets = Memory::with(vec![BucketDoc {
             id:         "b-theirs".into(),
             name:       "theirs".into(),
@@ -1186,16 +1118,10 @@ mod tests {
             public:     None,
         }]);
         let service = service_with(buckets, None, RegistrationConfig::default());
-        let wrong = r#"{"password":"not the password"}"#;
         for id in ["b-theirs", "b-nothing"] {
             let (status, body) =
-                answer(&service, signed("DELETE", &paths::bucket(id), wrong, &token(&service)))
-                    .await;
-            assert_eq!(
-                (status, code(&body)),
-                (StatusCode::NOT_FOUND, ErrorCode::NotFound),
-                "{id}: answered after the password rather than before it"
-            );
+                answer(&service, signed("DELETE", &paths::bucket(id), "", &token(&service))).await;
+            assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, ErrorCode::NotFound), "{id}");
         }
     }
 
@@ -1222,12 +1148,10 @@ mod tests {
         };
         let buckets = Memory::with(vec![shared]);
         let service = service_with(buckets.clone(), None, RegistrationConfig::default());
-        let password = format!(r#"{{"password":"{PASSWORD}"}}"#);
-        let (status, body) = answer(
-            &service,
-            signed("DELETE", &paths::bucket("b-shared"), &password, &token(&service)),
-        )
-        .await;
+        let empty = "";
+        let (status, body) =
+            answer(&service, signed("DELETE", &paths::bucket("b-shared"), empty, &token(&service)))
+                .await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         // A group held a grant, and this service cannot name its members, so
         // the answer is the configured bound rather than "now" (5.6).
@@ -1260,14 +1184,13 @@ mod tests {
         let proxy = FakeProxy::owned_by(ALICE, "/scratch/users/alice/runs");
         let service = service_with(buckets.clone(), Some(proxy), RegistrationConfig::default());
         let credentials = token(&service);
-        let password = format!(r#"{{"password":"{PASSWORD}"}}"#);
+        let empty = "";
 
         // Somebody else's, an operator's, and one that never existed: one
         // answer, so nothing confirms another person's bucket id.
         for id in ["b-theirs", "b-op", "b-nothing"] {
             let (status, body) =
-                answer(&service, signed("DELETE", &paths::bucket(id), &password, &credentials))
-                    .await;
+                answer(&service, signed("DELETE", &paths::bucket(id), empty, &credentials)).await;
             assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, ErrorCode::NotFound), "{id}");
         }
         assert_eq!(buckets.docs.lock().unwrap().len(), 3);
@@ -1275,15 +1198,13 @@ mod tests {
         // A long-term key may not, as it may not register.
         let long_term = (KEY.to_string(), KEY_SECRET.to_string());
         let (_, body) =
-            answer(&service, signed("DELETE", &paths::bucket("b-mine"), &password, &long_term))
-                .await;
+            answer(&service, signed("DELETE", &paths::bucket("b-mine"), empty, &long_term)).await;
         assert_eq!(code(&body), ErrorCode::PortalTokenRequired);
 
-        // Their own, with the password: gone from the directory, and the
+        // Their own: gone from the directory, and the
         // filesystem is not this service's to touch.
         let (status, body) =
-            answer(&service, signed("DELETE", &paths::bucket("b-mine"), &password, &credentials))
-                .await;
+            answer(&service, signed("DELETE", &paths::bucket("b-mine"), empty, &credentials)).await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         // Nobody but its owner held a grant, and the proxy confirmed them.
         let gone: UnregisteredBucket = serde_json::from_slice(&body).unwrap();

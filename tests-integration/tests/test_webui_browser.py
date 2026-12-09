@@ -365,6 +365,29 @@ def test_the_publish_checkbox_gives_a_bare_prefix_name(page: Page, stocked: Stac
     # The field shows the suffix as it now stands.
     expect(page.get_by_label("Public name ends with")).to_have_value("data")
 
+    # Letting anyone list the names is more reach: the box opens a password
+    # prompt rather than flipping, and a cancel leaves it off (design note
+    # 2026-12-09).
+    listing = page.get_by_role("checkbox", name="Let anyone list the object names")
+    listing.click()
+    asked = page.get_by_role("dialog")
+    expect(asked.get_by_label("Password")).to_be_visible()
+    asked.get_by_role("button", name="Cancel").click()
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    expect(listing).not_to_be_checked()
+
+    listing.click()
+    asked = page.get_by_role("dialog")
+    asked.get_by_label("Password").fill(stocked.password)
+    asked.get_by_role("button", name="Continue").click()
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    expect(listing).to_be_checked()
+
+    # Off again narrows: no prompt.
+    listing.uncheck()
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    expect(page.get_by_text("Only the direct address of a known object works.")).to_be_visible()
+
     # Leave the fixture as it was.
     page.get_by_role("button", name="Make it private again…").click()
     page.get_by_role("dialog").get_by_role(
@@ -455,8 +478,10 @@ def test_a_bucket_is_unregistered_through_the_pages_and_says_what_stayed(
     expect(
         prompt.get_by_text("The directory and its contents are untouched")
     ).to_be_visible()
-    prompt.get_by_label("Password").fill(stocked.password)
-    prompt.get_by_role("button", name="Continue").click()
+    # A yes, not the password: it only takes reach away (design note
+    # 2026-12-09). The confirm button names the act.
+    expect(prompt.get_by_label("Password")).to_have_count(0)
+    prompt.get_by_role("button", name="Unregister", exact=True).click()
 
     expect(
         page.get_by_role("heading", name="browser-leaving is no longer a bucket")

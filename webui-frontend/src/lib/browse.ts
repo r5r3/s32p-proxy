@@ -85,14 +85,8 @@ export type RegisteredBucket = {
   root: string;
 };
 
-export function register(
-  dataPath: string,
-  name: string,
-  password: string,
-): Promise<Answer<RegisteredBucket>> {
-  return postJson<RegisteredBucket>("/api/buckets", {
-    data_path: dataPath,
-    name,
-    password,
-  });
+/** No password (design note 2026-12-09): the new bucket is reachable by its
+ *  owner's own keys and nobody else's. */
+export function register(dataPath: string, name: string): Promise<Answer<RegisteredBucket>> {
+  return postJson<RegisteredBucket>("/api/buckets", { data_path: dataPath, name });
 }

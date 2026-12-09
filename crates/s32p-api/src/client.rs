@@ -234,32 +234,31 @@ impl Client {
         self.get(credentials, paths::CONFLICTS).await
     }
 
-    /// `POST /v1/buckets`: make a directory the caller owns a bucket, if the
-    /// password is right. Like [`Self::create_key`], but allowed
-    /// [`REGISTER_TIMEOUT`]: the service asks the caller's own worker about the
-    /// directory, which on a cold start takes a while.
+    /// `POST /v1/buckets`: make a directory the caller owns a bucket. Signed
+    /// with a portal token, no password; allowed [`REGISTER_TIMEOUT`]: the
+    /// service asks the caller's own worker about the directory, which on a
+    /// cold start takes a while.
     pub async fn register(
         &self,
         token: &Credentials,
         register: &RegisterRequest,
     ) -> Result<RegisteredBucket, ClientError> {
-        let mut request = self.with_password(token, Method::POST, paths::BUCKETS, register)?;
+        let mut request = self.signed_json(token, Method::POST, paths::BUCKETS, register)?;
         *request.timeout_mut() = Some(REGISTER_TIMEOUT);
         let (status, body) = self.send(request).await?;
         decode(status, &body)
     }
 
     /// `DELETE /v1/buckets/{id}`: one of the caller's buckets unregistered, and
-    /// when its recipients stop being served. The filesystem is untouched. Like
-    /// [`Self::create_key`].
+    /// when its recipients stop being served. The filesystem is untouched.
+    /// Signed with a portal token, no password: it only takes reach away.
     pub async fn unregister(
         &self,
         token: &Credentials,
         bucket_id: &str,
-        password: &PasswordRequest,
     ) -> Result<UnregisteredBucket, ClientError> {
         let path = paths::bucket(bucket_id);
-        let request = self.with_password(token, Method::DELETE, &path, password)?;
+        let request = self.signed(token, Method::DELETE, &path, Vec::new())?;
         let (status, body) = self.send(request).await?;
         decode(status, &body)
     }
@@ -355,17 +354,21 @@ impl Client {
     }
 
     /// `PUT /v1/buckets/{id}/public`: change the suffix and/or the listing flag
-    /// of a published bucket. Signed with a portal token; no password — it
-    /// replaces a name or flips a flag on an already-published bucket, it
-    /// cannot mint or widen one.
+    /// of a published bucket. Signed with a portal token; the password only
+    /// for turning listing on (see [`PublicUpdateRequest`]), and with it the
+    /// longer timeout its check needs.
     pub async fn update_public(
         &self,
         token: &Credentials,
         bucket_id: &str,
         update: &PublicUpdateRequest,
     ) -> Result<PublicResult, ClientError> {
-        let request =
-            self.signed_json(token, Method::PUT, &paths::bucket_public(bucket_id), update)?;
+        let path = paths::bucket_public(bucket_id);
+        let request = if update.password.is_some() {
+            self.with_password(token, Method::PUT, &path, update)?
+        } else {
+            self.signed_json(token, Method::PUT, &path, update)?
+        };
         let (status, body) = self.send(request).await?;
         decode(status, &body)
     }
@@ -493,23 +496,23 @@ impl Client {
         decode(status, &body)
     }
 
-    /// `DELETE /v1/credentials/{access_key}`: one of the caller's keys gone. Like
-    /// [`Self::create_key`].
+    /// `DELETE /v1/credentials/{access_key}`: one of the caller's keys gone.
+    /// Signed with a portal token, no password: it only takes reach away.
     pub async fn delete_key(
         &self,
         token: &Credentials,
         access_key: &str,
-        password: &PasswordRequest,
     ) -> Result<(), ClientError> {
         let path = paths::credential(access_key);
-        let request = self.with_password(token, Method::DELETE, &path, password)?;
+        let request = self.signed(token, Method::DELETE, &path, Vec::new())?;
         let (status, body) = self.send(request).await?;
         decode_no_content(status, &body)
     }
 
     /// `PUT /v1/credentials/{access_key}/scope`: one of the caller's keys
     /// confined to some of their buckets, or given all of them back. Signed with
-    /// a portal token; no password.
+    /// a portal token; the password only for a widening (see [`ScopeRequest`]),
+    /// and with it the longer timeout its check needs.
     pub async fn set_key_scope(
         &self,
         token: &Credentials,
@@ -517,7 +520,11 @@ impl Client {
         scope: &ScopeRequest,
     ) -> Result<KeyView, ClientError> {
         let path = paths::credential_scope(access_key);
-        let request = self.signed_json(token, Method::PUT, &path, scope)?;
+        let request = if scope.password.is_some() {
+            self.with_password(token, Method::PUT, &path, scope)?
+        } else {
+            self.signed_json(token, Method::PUT, &path, scope)?
+        };
         let (status, body) = self.send(request).await?;
         decode(status, &body)
     }
@@ -851,18 +858,18 @@ mod tests {
         };
 
         let password = PasswordRequest { password: "pw".into() };
-        let delete = client
-            .with_password(&token, Method::DELETE, &paths::credential("alice-ci"), &password)
+        let rotate = client
+            .with_password(&token, Method::POST, &paths::credential_rotate("alice-ci"), &password)
             .unwrap();
-        assert_eq!(delete.method(), Method::DELETE);
-        assert_eq!(delete.url().as_str(), "https://admind.example/v1/credentials/alice-ci");
-        let authorization = delete.headers()["authorization"].to_str().unwrap();
+        assert_eq!(rotate.method(), Method::POST);
+        assert_eq!(rotate.url().as_str(), "https://admind.example/v1/credentials/alice-ci/rotate");
+        let authorization = rotate.headers()["authorization"].to_str().unwrap();
         assert!(authorization.contains("Credential=ASIATOKEN/"), "{authorization}");
-        assert_eq!(delete.headers()["content-type"], "application/json");
-        assert_eq!(delete.timeout(), Some(&LOGIN_TIMEOUT));
-        assert_eq!(serde_json::from_slice::<PasswordRequest>(&sent(&delete)).unwrap(), password);
+        assert_eq!(rotate.headers()["content-type"], "application/json");
+        assert_eq!(rotate.timeout(), Some(&LOGIN_TIMEOUT));
+        assert_eq!(serde_json::from_slice::<PasswordRequest>(&sent(&rotate)).unwrap(), password);
 
-        let unscope = ScopeRequest { bucket_ids: None };
+        let unscope = ScopeRequest { bucket_ids: None, password: None };
         let path = paths::credential_scope("alice-ci");
         let scope = client.signed_json(&token, Method::PUT, &path, &unscope).unwrap();
         assert_eq!(scope.method(), Method::PUT);

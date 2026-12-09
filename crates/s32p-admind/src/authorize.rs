@@ -12,16 +12,26 @@
 //! `invalid_password`, never `invalid_credentials`, which a client reads as an
 //! ended login.
 //!
-//! Two kinds of route are held to this:
+//! **The rule (design note 2026-12-09): the password for every change that
+//! widens reach, and only for those.** Every change still needs a portal
+//! token, so a long-term key that leaked can make none of them.
 //!
-//! - **A change to a credential** (`crate::credentials`): creating, rotating or
-//!   deleting a key mints or reveals a secret, so nothing that leaks may do it.
-//! - **A registration** (companion §7.2, phase 4): registering a directory
-//!   makes the caller the party who decides who else sees it, and it widens what
-//!   the person's credentials can reach — a bucket is how data on the filesystem
-//!   becomes readable over S3 at all. A credential that leaked must be able to
-//!   widen neither its own reach nor its holder's exposure, which is the same
-//!   reason it may not mint another credential.
+//! - **Issuing a secret** (`crate::credentials`): creating a key and giving one
+//!   a new secret. A permanent credential is the one thing a session must
+//!   never be able to turn itself into.
+//! - **Giving someone else access**: a share, or a change to one
+//!   (`crate::shares`), and publishing (`crate::public`).
+//! - **Widening what already reaches**: turning a public bucket's anonymous
+//!   listing on (`crate::public`), and widening a key's scope
+//!   (`crate::credentials`). The same routes narrow without one, so the field
+//!   is optional there and its absence on a widening is `password_required`.
+//!
+//! Not held to it, because they only take reach away or keep it with the
+//! person: registering a directory (reachable by its owner's own keys alone),
+//! unregistering, deleting a key, withdrawing a share, unpublishing, renaming
+//! or rotating a public name, narrowing a scope. A stolen session can do
+//! damage with these — cut collaborators off, break a pipeline — but it can
+//! read nothing it could not read before.
 //!
 //! **Order.** A route calls [`provider`] before it reads a password and
 //! [`recheck`] after everything it could refuse anyway — a malformed body, a
@@ -29,10 +39,6 @@
 //! route would have made regardless costs a password attempt, and none of them
 //! waits out a username's login delay. There is deliberately no helper that
 //! does both in one call: it would invite that order to be lost.
-//!
-//! Setting a scope is the one change that carries no password: it can only
-//! narrow a key, and the token alone stops a leaked key unscoping itself. See
-//! `crate::credentials`.
 
 use axum::response::Response;
 use http::{HeaderValue, header::RETRY_AFTER};

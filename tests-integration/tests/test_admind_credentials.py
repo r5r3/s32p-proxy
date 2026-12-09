@@ -174,17 +174,25 @@ def test_a_key_is_scoped_to_buckets_its_person_sees_and_unscoped_again(world):
         r = _send(w, "PUT", path, token, {"bucket_ids": ids})
         assert _error(r) == (400, {"error": "invalid_scope"}), ids
     # A long-term key cannot widen itself, even to what its person sees.
-    r = _send(w, "PUT", path, SEED, {"bucket_ids": None})
+    r = _send(w, "PUT", path, SEED, {"bucket_ids": None, "password": PASSWORD})
     assert _error(r) == (403, {"error": "portal_token_required"})
-    assert _kv_doc(w, f"users/{SEED[0]}")["scope"] == ["bkt-one", "bkt-two"]
+    # Narrower needs no password; wider needs it (design note 2026-12-09).
+    r = _send(w, "PUT", path, token, {"bucket_ids": ["bkt-one"]})
+    assert r.status_code == 200, r.text
+    for wider in [["bkt-one", "bkt-two"], None]:
+        r = _send(w, "PUT", path, token, {"bucket_ids": wider})
+        assert _error(r) == (403, {"error": "password_required"}), wider
+        r = _send(w, "PUT", path, token, {"bucket_ids": wider, "password": WRONG})
+        assert _error(r) == (403, {"error": "invalid_password"}), wider
+    assert _kv_doc(w, f"users/{SEED[0]}")["scope"] == ["bkt-one"]
 
-    r = _send(w, "PUT", path, token, {"bucket_ids": None})
+    r = _send(w, "PUT", path, token, {"bucket_ids": None, "password": PASSWORD})
     assert r.status_code == 200, r.text
     assert "scope" not in r.json()
     assert "scope" not in _kv_doc(w, f"users/{SEED[0]}")
 
 
-def test_a_key_is_created_rotated_and_deleted_with_the_password(world):
+def test_a_key_is_created_and_rotated_with_the_password_and_deleted_without(world):
     w = world
     token = _token(w)
     assert _keys(w, token) == [SEED[0]]
@@ -209,7 +217,8 @@ def test_a_key_is_created_rotated_and_deleted_with_the_password(world):
     ), "the rotated-away secret"
     assert ME.pw_name in _keys(w, rotated)
 
-    r = _send(w, "DELETE", f"/v1/credentials/{ME.pw_name}", token, {"password": PASSWORD})
+    # Deleting only takes reach away: no password (design note 2026-12-09).
+    r = _send(w, "DELETE", f"/v1/credentials/{ME.pw_name}", token)
     assert r.status_code == 204, r.text
     assert _error(_send(w, "GET", "/v1/credentials/self", rotated)) == (
         401, {"error": "invalid_credentials"}
@@ -259,7 +268,6 @@ def test_a_wrong_password_changes_nothing_and_ends_no_login(world):
     for method, path in [
         ("POST", "/v1/credentials"),
         ("POST", f"/v1/credentials/{SEED[0]}/rotate"),
-        ("DELETE", f"/v1/credentials/{SEED[0]}"),
     ]:
         r = _send(w, method, path, token, {"password": WRONG})
         assert _error(r) == (403, {"error": "invalid_password"}), path

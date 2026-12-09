@@ -1,6 +1,7 @@
 // Publishing a bucket for anonymous read (design §17): the calls to our own
-// backend, which signs them with the session's portal token. Only the publish
-// carries a password — it widens the bucket's reach beyond the cluster.
+// backend, which signs them with the session's portal token. The publish
+// carries a password — it widens the bucket's reach beyond the cluster — and
+// so does turning anonymous listing on.
 
 import { type Answer, deleteJson, postJson, putJson } from "./api";
 
@@ -17,8 +18,9 @@ export type UnpublishedResult = {
 };
 
 /** `PUT /api/buckets/{id}/public`: at least one of `suffix` / `listable`.
- *  `suffix: ""` strips the name down to the bare prefix (§17.2). */
-export type PublicUpdate = { suffix?: string; listable?: boolean };
+ *  `suffix: ""` strips the name down to the bare prefix (§17.2). `password`
+ *  only for `listable: true` on a bucket that does not list yet. */
+export type PublicUpdate = { suffix?: string; listable?: boolean; password?: string };
 
 const of = (bucketId: string) => `/api/buckets/${encodeURIComponent(bucketId)}`;
 
@@ -39,7 +41,7 @@ export function publishBucket(
 }
 
 /** Change the owner-chosen suffix and/or the listing flag of a published
- *  bucket. No password. */
+ *  bucket. The password only for turning listing on. */
 export function updatePublic(
   bucketId: string,
   update: PublicUpdate,

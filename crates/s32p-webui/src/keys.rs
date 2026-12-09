@@ -7,9 +7,10 @@
 //!
 //! Three things make this module different from a plain relay:
 //!
-//! - **The password comes back.** Creating, rotating and deleting a key each
-//!   carry it again (§3.6, companion §8.6 measure 4): the token says who is
-//!   asking, the fresh bind authorises the act. So the login's rules apply here
+//! - **The password comes back.** Creating and rotating a key carry it again,
+//!   and so does widening a key's scope (§3.6, companion §8.6 measure 4): the
+//!   token says who is asking, the fresh bind authorises the act. Deleting a
+//!   key only takes reach away and carries none (design note 2026-12-09). So the login's rules apply here
 //!   too — no `Debug` that could print one, no body in any log line, and the
 //!   copy this process holds dies with the request.
 //! - **Two answers carry a secret**, and each carries it once (§3.5). They are
@@ -112,18 +113,21 @@ async fn rotate(
     }
 }
 
-/// `DELETE /api/keys/{access_key} {password}` — the key gone.
+/// `DELETE /api/keys/{access_key}` — the key gone. No password: it only takes
+/// reach away; the page asks for a yes instead. Any body is not read.
 async fn remove(
     State(state): State<WebState>,
     Path(access_key): Path<String>,
     headers: HeaderMap,
-    body: Result<Json<PasswordRequest>, JsonRejection>,
 ) -> Response {
-    let (session, password) = match change(&state, &headers, &access_key, body) {
-        Ok(both) => both,
+    let session = match api::session_for(&state, &headers, Intent::Change) {
+        Ok(session) => session,
         Err(why) => return refuse(why),
     };
-    match state.client.delete_key(&session.token, &access_key, &password).await {
+    if validate_access_key(&access_key).is_err() {
+        return refuse(ErrorCode::NotFound);
+    }
+    match state.client.delete_key(&session.token, &access_key).await {
         Ok(()) => {
             tracing::info!(user = %session.username, key = %access_key, "deleted a key");
             StatusCode::NO_CONTENT.into_response()
@@ -132,12 +136,13 @@ async fn remove(
     }
 }
 
-/// `PUT /api/keys/{access_key}/scope {bucket_ids}` — which of this person's
-/// buckets the key may see, or `null` for all of them.
+/// `PUT /api/keys/{access_key}/scope {bucket_ids, password?}` — which of this
+/// person's buckets the key may see, or `null` for all of them.
 ///
-/// **No password** (§3.6): narrowing a key somebody already holds gains them
-/// nothing. `null` widens it again, which is why this is still a portal-token
-/// route — a leaked long-term key must not be able to unscope itself.
+/// **The password only for a widening** (§3.6): narrowing a key somebody
+/// already holds gains them nothing, while `null` or a bucket the scope does
+/// not name yet is more reach. `admind` decides which a request is, and
+/// answers a widening without one `password_required`.
 async fn scope(
     State(state): State<WebState>,
     Path(access_key): Path<String>,
@@ -154,6 +159,11 @@ async fn scope(
     let Ok(Json(scope)) = body else {
         return refuse(ErrorCode::MalformedRequest);
     };
+    if scope.password.as_deref() == Some("") {
+        // An empty password is an anonymous bind at the far end. `admind`
+        // closes that; this one does not leave the building.
+        return refuse(ErrorCode::InvalidPassword);
+    }
     match state.client.set_key_scope(&session.token, &access_key, &scope).await {
         Ok(key) => {
             tracing::info!(
@@ -168,7 +178,7 @@ async fn scope(
     }
 }
 
-/// What the three password-carrying routes all have to establish first.
+/// What the two routes that always carry a password have to establish first.
 ///
 /// In this order, and the order is the point: a request that cannot prove it
 /// came from our own page, or that names a key that cannot exist, is refused
@@ -328,24 +338,24 @@ mod tests {
     #[tokio::test]
     async fn an_empty_password_never_leaves_the_building() {
         let (router, session, csrf) = signed_in();
-        let empty = |method: &str, path: &str| {
+        let empty = |method: &str, path: &str, body: &'static str| {
             Request::builder()
                 .method(method)
                 .uri(path)
                 .header(header::COOKIE, format!("{SESSION_COOKIE}={session}"))
                 .header(CSRF_HEADER, csrf.clone())
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"password":""}"#))
+                .body(Body::from(body))
                 .expect("a request")
         };
-        for (method, path) in [
-            ("POST", "/api/keys"),
-            ("POST", "/api/keys/robert-ci/rotate"),
-            ("DELETE", "/api/keys/robert-ci"),
+        for (method, path, body) in [
+            ("POST", "/api/keys", r#"{"password":""}"#),
+            ("POST", "/api/keys/robert-ci/rotate", r#"{"password":""}"#),
+            ("PUT", "/api/keys/robert-ci/scope", r#"{"bucket_ids":null,"password":""}"#),
         ] {
-            let (status, body) = answer(&router, empty(method, path)).await;
-            assert_eq!(status, 403, "{method} {path}: {body}");
-            assert!(body.contains("invalid_password"), "{body}");
+            let (status, answered) = answer(&router, empty(method, path, body)).await;
+            assert_eq!(status, 403, "{method} {path}: {answered}");
+            assert!(answered.contains("invalid_password"), "{answered}");
         }
     }
 

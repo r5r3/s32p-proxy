@@ -6,25 +6,31 @@
 //!   username or `<username>-<suffix>` (§10.1). `201`, with the secret.
 //! - `POST /v1/credentials/{access_key}/rotate {password}` — a new secret for one
 //!   of the caller's keys. `200`, with the secret.
-//! - `DELETE /v1/credentials/{access_key} {password}` — `204`.
-//! - `PUT /v1/credentials/{access_key}/scope {bucket_ids}` — the buckets one of
-//!   the caller's keys may see, or `null` for all of the person's. `200`.
+//! - `DELETE /v1/credentials/{access_key}` — `204`. No password: it only takes
+//!   reach away (design note 2026-12-09).
+//! - `PUT /v1/credentials/{access_key}/scope {bucket_ids, password?}` — the
+//!   buckets one of the caller's keys may see, or `null` for all of the
+//!   person's. `200`.
 //!
 //! # Scope
 //!
-//! Setting a scope carries no password: narrowing a key gains nothing. It is
-//! still signed with a portal token only, because `null` widens a key, and a
-//! leaked scoped key must not unscope itself or its siblings. Every id must be
+//! Narrowing a key carries no password: it gains nothing. **Widening one does**
+//! — `null` for a key that has a scope, or a bucket its scope does not name yet
+//! ([`widens`]) — because it is more reach for a credential that may already be
+//! out of its person's hands; without one the answer is `password_required`.
+//! Either way only a portal token signs it, so a leaked scoped key cannot
+//! unscope itself or its siblings. Every id must be
 //! a bucket the person sees now, named or hidden by a name collision; any other
 //! is `invalid_scope`, whether it exists or not. The proxy applies the scope
 //! after resolution (`Resolved::scoped`), so it confines the key's worker too.
 //!
 //! # Who may change a key
 //!
-//! Only a **portal token** signs a change, and the **password** comes with it:
-//! [`crate::authorize`] holds that rule, and its reasons, for every route held
-//! to it. The token says who; the password authorises. So neither a web UI
-//! holding a user's token nor a leaked long-term key can mint a credential.
+//! Only a **portal token** signs a change, and the **password** comes with
+//! every one that issues a secret or widens a key: [`crate::authorize`] holds
+//! that rule, and its reasons, for every route held to it. The token says who;
+//! the password authorises. So neither a web UI holding a user's token nor a
+//! leaked long-term key can mint a credential.
 //!
 //! A key is the caller's when its document names the caller's uid **and**
 //! username and is a person's key, not a service's (§10.1). Any other key, and a
@@ -296,13 +302,15 @@ async fn remove(
     Extension(who): Extension<Authenticated>,
     Path(access_key): Path<String>,
     peer: Option<Extension<PeerAddr>>,
-    place: Option<Extension<Place>>,
-    body: Bytes,
 ) -> Response {
     let mut event = Event::for_caller("credential.delete", peer.map(|p| p.0.0), &who);
     event.target = Some(access_key.clone());
-    let checked = checked_key(&state, &who, &access_key, &body, place.as_deref(), &mut event);
-    let (key, version) = match checked.await {
+    // A portal token, and no password: a deletion only takes reach away. Any
+    // body — a client from before that sent `{password}` included — is not read.
+    if let Err(refused) = authorize::provider(state.login.as_ref(), &who, &event) {
+        return refused;
+    }
+    let (key, version) = match owned_key(&state, &who, &access_key, &event).await {
         Ok(found) => found,
         Err(refused) => return refused,
     };
@@ -327,14 +335,16 @@ async fn set_scope(
     Extension(who): Extension<Authenticated>,
     Path(access_key): Path<String>,
     peer: Option<Extension<PeerAddr>>,
+    place: Option<Extension<Place>>,
     body: Bytes,
 ) -> Response {
     let mut event = Event::for_caller("credential.scope", peer.map(|p| p.0.0), &who);
     event.target = Some(access_key.clone());
-    if let Err(refused) = authorize::provider(state.login.as_ref(), &who, &event) {
-        return refused;
-    }
-    let Ok(ScopeRequest { bucket_ids }) = serde_json::from_slice(&body) else {
+    let login = match authorize::provider(state.login.as_ref(), &who, &event) {
+        Ok(login) => login,
+        Err(refused) => return refused,
+    };
+    let Ok(ScopeRequest { bucket_ids, password }) = serde_json::from_slice(&body) else {
         return event.refuse(ErrorCode::MalformedRequest, "not a scope request");
     };
     let scope = bucket_ids.map(|mut ids| {
@@ -369,6 +379,21 @@ async fn set_scope(
         }
     }
 
+    // Last, once everything that could refuse it anyway has: a widening is
+    // more reach for this key, so the password authorises it. A narrowing does
+    // not look at a password it was sent.
+    if widens(key.scope.as_deref(), scope.as_deref()) {
+        let Some(password) = password else {
+            return event.refuse(ErrorCode::PasswordRequired, "a widening carries the password");
+        };
+        if let Err(refused) =
+            authorize::recheck(login, &who, &password, place.as_deref(), &mut event).await
+        {
+            return refused;
+        }
+        drop(password);
+    }
+
     let scoped = UserDoc { scope, ..key };
     match state.keys.replace(&scoped, version).await {
         Ok(true) => {}
@@ -382,11 +407,22 @@ async fn set_scope(
     no_store(Json(KeyView::from(&scoped)).into_response())
 }
 
+/// Whether replacing a key's scope `from` with `to` lets it reach a bucket it
+/// could not before. `None` is every bucket the person sees: nothing is wider,
+/// and anything is narrower or the same.
+fn widens(from: Option<&[String]>, to: Option<&[String]>) -> bool {
+    match (from, to) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(from), Some(to)) => to.iter().any(|id| !from.contains(id)),
+    }
+}
+
 /// Why a key that is not the caller's, or no key at all, is `not_found`.
 const NOT_THEIRS: &str = "no such key of the caller's";
 
-/// For a rotation or a deletion: the key the path names, once the password is
-/// checked, and only if it is the caller's.
+/// For a rotation: the key the path names, once the password is checked, and
+/// only if it is the caller's.
 #[expect(
     clippy::result_large_err,
     reason = "the refusal is the response itself, built once per refused request"
@@ -788,7 +824,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_key_is_scoped_to_buckets_its_person_sees_without_a_password() {
+    async fn a_key_is_narrowed_to_buckets_its_person_sees_without_a_password() {
         let keys = Memory::with(&[key("alice-ci", ALICE, "alice", KeyKind::LongTerm)]);
         let service = service(keys.clone());
         let path = paths::credential_scope("alice-ci");
@@ -805,13 +841,66 @@ mod tests {
         assert_eq!(shown.scope, stored.scope);
         assert_eq!(stored.secret_key, "alice-ci-old-secret", "nothing else changes");
 
-        let cases: [Option<&[&str]>; 2] = [Some(&[]), None];
+        // Narrower again: still no password, and one sent along is not checked.
+        let body = serde_json::json!({ "bucket_ids": ["b-1"], "password": "wrong" }).to_string();
+        let request = signed("PUT", &path, &body, &token(&service));
+        assert_eq!(answer(&service, request).await.0, StatusCode::OK);
+        assert_eq!(keys.key("alice-ci").unwrap().scope, Some(vec!["b-1".to_string()]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn widening_a_scope_takes_the_password() {
+        let mut scoped = key("alice-ci", ALICE, "alice", KeyKind::LongTerm);
+        scoped.scope = Some(vec!["b-1".into()]);
+        let keys = Memory::with(&[scoped]);
+        let service = service(keys.clone());
+        let path = paths::credential_scope("alice-ci");
+        let with = |ids: Option<&[&str]>, password: Option<&str>| {
+            serde_json::json!({ "bucket_ids": ids, "password": password }).to_string()
+        };
+        let now = || keys.key("alice-ci").unwrap().scope;
+        let one = Some(vec!["b-1".to_string()]);
+
+        // A bucket the scope does not name yet, and every bucket: both wider.
+        let cases: [Option<&[&str]>; 2] = [Some(&["b-1", "b-2"]), None];
         for ids in cases {
-            let request = signed("PUT", &path, &scope_body(ids), &token(&service));
-            assert_eq!(answer(&service, request).await.0, StatusCode::OK, "{ids:?}");
-            let expected: Option<Vec<String>> = ids.map(|_| Vec::new());
-            assert_eq!(keys.key("alice-ci").unwrap().scope, expected, "{ids:?}");
+            let bare = serde_json::json!({ "bucket_ids": ids }).to_string();
+            let request = signed("PUT", &path, &bare, &token(&service));
+            assert_eq!(
+                answer(&service, request).await,
+                code(ErrorCode::PasswordRequired),
+                "{ids:?}"
+            );
+            let request = signed("PUT", &path, &with(ids, Some("wrong")), &token(&service));
+            assert_eq!(
+                answer(&service, request).await,
+                code(ErrorCode::InvalidPassword),
+                "{ids:?}"
+            );
+            assert_eq!(now(), one, "{ids:?}: nothing changed");
         }
+
+        let request =
+            signed("PUT", &path, &with(Some(&["b-1", "b-2"]), Some(PASSWORD)), &token(&service));
+        assert_eq!(answer(&service, request).await.0, StatusCode::OK);
+        assert_eq!(now(), Some(vec!["b-1".to_string(), "b-2".to_string()]));
+        let request = signed("PUT", &path, &with(None, Some(PASSWORD)), &token(&service));
+        assert_eq!(answer(&service, request).await.0, StatusCode::OK);
+        assert_eq!(now(), None);
+    }
+
+    #[test]
+    fn what_widens_a_scope() {
+        let ids = |list: &[&str]| list.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let (one, two) = (ids(&["b-1"]), ids(&["b-1", "b-2"]));
+        assert!(!widens(None, None));
+        assert!(!widens(None, Some(&one)), "every bucket is the widest there is");
+        assert!(widens(Some(&one), None));
+        assert!(widens(Some(&one), Some(&two)));
+        assert!(!widens(Some(&two), Some(&one)));
+        assert!(!widens(Some(&one), Some(&one)));
+        assert!(!widens(Some(&one), Some(&[])));
+        assert!(widens(Some(&[]), Some(&one)));
     }
 
     #[tokio::test(start_paused = true)]
@@ -867,7 +956,7 @@ mod tests {
         let keys = Memory::with(&[key("alice-ci", ALICE, "alice", KeyKind::LongTerm)]);
         let service = service(keys.clone());
         let path = paths::credential_scope("alice-ci");
-        for body in ["{}", r#"{"bucket_ids":"b-1"}"#, r#"{"bucket_ids":["b-1"],"password":"x"}"#] {
+        for body in ["{}", r#"{"bucket_ids":"b-1"}"#, r#"{"bucket_ids":["b-1"],"uid":0}"#] {
             let answered = answer(&service, signed("PUT", &path, body, &token(&service))).await;
             assert_eq!(answered, code(ErrorCode::MalformedRequest), "{body}");
         }
@@ -945,8 +1034,7 @@ mod tests {
             &token(&service),
         );
         assert_eq!(call(&service, scope).await.0, StatusCode::OK);
-        let delete =
-            signed("DELETE", &paths::credential("alice"), &password(PASSWORD), &token(&service));
+        let delete = signed("DELETE", &paths::credential("alice"), "", &token(&service));
         assert_eq!(call(&service, delete).await.0, StatusCode::NO_CONTENT);
 
         assert_eq!(service.invalidated.seen(), ["alice"; 4]);
@@ -1047,11 +1135,9 @@ mod tests {
         let keys = Memory::with(&[key("alice-ci", ALICE, "alice", KeyKind::LongTerm)]);
         let service = service(keys.clone());
         let body = password("wrong");
-        for (method, path) in [
-            ("POST", paths::CREDENTIALS.to_string()),
-            ("POST", rotate_path("alice-ci")),
-            ("DELETE", paths::credential("alice-ci")),
-        ] {
+        for (method, path) in
+            [("POST", paths::CREDENTIALS.to_string()), ("POST", rotate_path("alice-ci"))]
+        {
             let answered = answer(&service, signed(method, &path, &body, &token(&service))).await;
             assert_eq!(answered, code(ErrorCode::InvalidPassword), "{method} {path}");
         }
@@ -1156,11 +1242,12 @@ mod tests {
         let token = service.tokens.issue(9999, "alice").unwrap();
         let signer = (token.access_key, token.secret_key);
         let body = password(PASSWORD);
-        for (method, path) in [
-            ("POST", paths::CREDENTIALS.to_string()),
-            ("POST", rotate_path("alice-ci")),
-            ("DELETE", paths::credential("alice-ci")),
-        ] {
+        // Deleting is not among them: it asks for no password, so nothing asks
+        // the provider who `alice` is now, and the key named for uid 9999 is the
+        // token's own holder's to delete.
+        for (method, path) in
+            [("POST", paths::CREDENTIALS.to_string()), ("POST", rotate_path("alice-ci"))]
+        {
             let answered = answer(&service, signed(method, &path, &body, &signer)).await;
             assert_eq!(answered, code(ErrorCode::NotEntitled), "{method} {path}");
         }
@@ -1176,8 +1263,7 @@ mod tests {
         let keys = Memory::with(&[key("alice-ci", ALICE, "alice", KeyKind::LongTerm)]);
         keys.raced.store(true, Ordering::SeqCst);
         let service = service(keys.clone());
-        let request =
-            signed("DELETE", &paths::credential("alice-ci"), &password(PASSWORD), &token(&service));
+        let request = signed("DELETE", &paths::credential("alice-ci"), "", &token(&service));
         assert_eq!(answer(&service, request).await, code(ErrorCode::ConcurrentChange));
         assert_eq!(keys.names(), ["alice-ci"]);
         assert!(service.invalidated.seen().is_empty(), "and the proxy is told nothing");
@@ -1222,8 +1308,7 @@ mod tests {
             key("alice-ci", ALICE, "alice", KeyKind::LongTerm),
         ]);
         let service = service(keys.clone());
-        let request =
-            signed("DELETE", &paths::credential("alice-ci"), &password(PASSWORD), &token(&service));
+        let request = signed("DELETE", &paths::credential("alice-ci"), "", &token(&service));
         let (status, _) = answer(&service, request).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
         assert_eq!(keys.names(), ["alice"]);
@@ -1254,11 +1339,10 @@ mod tests {
         let keys = Memory::with(&[key("alice", ALICE, "alice", KeyKind::LongTerm)]);
         let service = service(keys.clone());
         for body in ["", "not json", r#"{"password":"right","uid":0}"#] {
-            for (method, path) in [
-                ("POST", paths::CREDENTIALS.to_string()),
-                ("POST", rotate_path("alice")),
-                ("DELETE", paths::credential("alice")),
-            ] {
+            // A deletion reads no body, so none of these is malformed for it.
+            for (method, path) in
+                [("POST", paths::CREDENTIALS.to_string()), ("POST", rotate_path("alice"))]
+            {
                 let answered =
                     answer(&service, signed(method, &path, body, &token(&service))).await;
                 assert_eq!(answered, code(ErrorCode::MalformedRequest), "{method} {path} {body}");

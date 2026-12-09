@@ -262,13 +262,13 @@
     await readShares(bucketId);
   }
 
-  async function unregister(password: string): Promise<void> {
+  async function unregister(): Promise<void> {
     busy = true;
     problem = null;
     // Read before the call: the reload below drops the bucket, and the
     // sentence about its files is about a bucket that no longer exists.
     const path = bucket?.data_path;
-    const answer = await unregisterBucket(bucketId, password);
+    const answer = await unregisterBucket(bucketId);
     busy = false;
     if (!answer.ok) {
       problem = answer.failure.message;
@@ -336,6 +336,9 @@
    *  back. */
   let fromCheckbox = $state(false);
   let copied = $state<"idle" | "copied" | "failed">("idle");
+  /** The password prompt for turning anonymous listing on. */
+  let askingListing = $state(false);
+  let listingProblem = $state<string | null>(null);
 
   /** The public name the suffix form would give. An empty field means the
    *  bucket's own name — the same default as at publish. */
@@ -477,17 +480,40 @@
   }
 
   // The owner's per-bucket choice whether anonymous callers may list the keys
-  // (§17.10 Q11); flipping it replaces nothing, so no password and no question.
-  async function toggleListable(): Promise<void> {
-    pubBusy = true;
-    pubTrouble = null;
-    const answer = await updatePublic(bucketId, { listable });
-    pubBusy = false;
-    if (!answer.ok) {
-      pubTrouble = answer.failure.message;
-      listable = !listable;
+  // (§17.10 Q11). Turning it on hands every holder of the URL the whole key
+  // list — more reach — so it asks for the password first, like the publish
+  // did; turning it off narrows and goes straight through (design note
+  // 2026-12-09).
+  function listableChanged(): void {
+    if (listable) {
+      // Not on until the password has said so: the box goes back, and the
+      // prompt decides.
+      listable = false;
+      listingProblem = null;
+      askingListing = true;
       return;
     }
+    void setListable(false, null);
+  }
+
+  async function setListable(on: boolean, password: string | null): Promise<void> {
+    pubBusy = true;
+    pubTrouble = null;
+    listingProblem = null;
+    const answer = await updatePublic(
+      bucketId,
+      password === null ? { listable: on } : { listable: on, password },
+    );
+    pubBusy = false;
+    if (!answer.ok) {
+      if (askingListing) listingProblem = answer.failure.message;
+      else pubTrouble = answer.failure.message;
+      // Turning it off failed: the box shows what is still true.
+      if (!on) listable = true;
+      return;
+    }
+    askingListing = false;
+    listable = on;
     const state = listable ? t("public.listingOn") : t("public.listingOff");
     // The two states are phrased to follow a label; as news they are a sentence.
     pubNotice = `${state.charAt(0).toUpperCase()}${state.slice(1)}. ${soonPublic(answer.value.visible_within_secs)}`;
@@ -675,7 +701,7 @@
             type="checkbox"
             bind:checked={listable}
             disabled={pubBusy}
-            onchange={() => void toggleListable()}
+            onchange={listableChanged}
           />
           {t("public.listable")}
         </label>
@@ -872,17 +898,33 @@
   </PasswordPrompt>
 {:else if removing}
   <!-- The warning says what it costs *before* the button does anything (§3.6),
-       and what it does not cost: the files. -->
-  <PasswordPrompt
+       and what it does not cost: the files. A yes, not the password: it only
+       takes reach away (design note 2026-12-09). -->
+  <ConfirmDialog
     heading={t("bucket.unregisterHeading", { bucket: bucket?.name ?? bucketId })}
-    why={t("keys.prompt.why.unregister")}
     warning={t("bucket.unregisterWarning")}
+    confirm={t("bucket.unregister")}
     {busy}
     {problem}
-    onconfirm={unregister}
+    onconfirm={() => void unregister()}
     oncancel={() => {
       removing = false;
       problem = null;
+    }}
+  />
+{:else if askingListing}
+  <!-- More reach for everyone holding the address, so the password, as at
+       publish (§8.6 measure 4). -->
+  <PasswordPrompt
+    heading={t("public.listingHeading", { bucket: bucket?.name ?? bucketId })}
+    why={t("keys.prompt.why.listing")}
+    warning={t("public.listingWarning")}
+    busy={pubBusy}
+    problem={listingProblem}
+    onconfirm={(password) => void setListable(true, password)}
+    oncancel={() => {
+      askingListing = false;
+      listingProblem = null;
     }}
   />
 {:else if publishing}

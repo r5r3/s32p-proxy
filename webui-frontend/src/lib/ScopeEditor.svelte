@@ -1,15 +1,21 @@
 <!-- What one key reaches (design §3.6).
-     No password: narrowing a key somebody already holds gains them nothing.
-     `null` widens it again, which is why the choice is explicit — "all your
-     buckets" is a state, not the absence of a choice, and an unscoped key
-     picks up buckets shared with its owner later without anybody touching it. -->
+     Narrowing a key somebody already holds gains them nothing, so it needs no
+     password. Widening one — "all my buckets" for a key that has a scope, or a
+     bucket it did not reach — is more reach for a credential that may already
+     be out of its owner's hands, so the password field appears for exactly
+     that (design note 2026-12-09; `scope.ts`, which decides as the service
+     does). "All your buckets" is a state, not the absence of a choice: an
+     unscoped key picks up buckets shared with its owner later without anybody
+     touching it. -->
 <script lang="ts">
   import { untrack } from "svelte";
 
   import Button from "./Button.svelte";
+  import Field from "./Field.svelte";
   import Notice from "./Notice.svelte";
   import type { BucketEntry } from "./buckets";
   import { t } from "./i18n.svelte";
+  import { widens } from "./scope";
 
   let {
     accessKey,
@@ -26,7 +32,8 @@
     scope: string[] | null;
     busy?: boolean;
     problem?: string | null;
-    onsave: (bucketIds: string[] | null) => void;
+    /** `password` is null unless the change widens the key. */
+    onsave: (bucketIds: string[] | null, password: string | null) => void;
     oncancel: () => void;
   } = $props();
 
@@ -37,6 +44,10 @@
   let all = $state(untrack(() => scope === null));
   let chosen = $state(new Set(untrack(() => scope) ?? []));
   let dialog = $state<HTMLDialogElement | undefined>();
+  let password = $state("");
+
+  const next = $derived(all ? null : [...chosen]);
+  const widening = $derived(widens(scope, next));
 
   $effect(() => {
     if (dialog !== undefined && !dialog.open) dialog.showModal();
@@ -52,7 +63,10 @@
 
   function submit(event: SubmitEvent): void {
     event.preventDefault();
-    onsave(all ? null : [...chosen]);
+    const typed = widening ? password : null;
+    // Not kept for the next render. The request is the only copy.
+    password = "";
+    onsave(next, typed);
   }
 </script>
 
@@ -90,6 +104,21 @@
       </ul>
     {/if}
 
+    {#if widening}
+      <!-- Only while the choice would let the key reach more. -->
+      <div class="password">
+        <Field
+          id="scope-password"
+          label={t("keys.prompt.password")}
+          hint={t("keys.prompt.why.scope")}
+          type="password"
+          autocomplete="current-password"
+          required
+          bind:value={password}
+        />
+      </div>
+    {/if}
+
     {#if problem !== null}
       <Notice>{problem}</Notice>
     {/if}
@@ -125,6 +154,10 @@
   .hint {
     color: var(--color-fg-muted);
     font-size: var(--text-size-caption);
+  }
+
+  .password {
+    margin-top: var(--space-lg);
   }
 
   .choice {

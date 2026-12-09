@@ -70,19 +70,12 @@ export type UnregisteredBucket = {
 /**
  * Take a bucket out of the service (§7.2, design §12 Q4).
  *
- * The password, because this ends access for the owner *and* for everybody
- * they shared it with — every grant goes with the bucket. It removes nothing
- * from the disk: the directory and its files are exactly where they were, and
- * the page that calls this has to say so.
+ * This ends access for the owner *and* for everybody they shared it with —
+ * every grant goes with the bucket — so the page asks for a yes first. No
+ * password: it only takes reach away (design note 2026-12-09). It removes
+ * nothing from the disk: the directory and its files are exactly where they
+ * were, and the page that calls this has to say so.
  */
-export function unregisterBucket(
-  bucketId: string,
-  password: string,
-): Promise<Answer<UnregisteredBucket>> {
-  return deleteJson<UnregisteredBucket>(
-    `/api/buckets/${encodeURIComponent(bucketId)}`,
-    {
-      password,
-    },
-  );
+export function unregisterBucket(bucketId: string): Promise<Answer<UnregisteredBucket>> {
+  return deleteJson<UnregisteredBucket>(`/api/buckets/${encodeURIComponent(bucketId)}`, undefined);
 }

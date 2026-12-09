@@ -526,8 +526,14 @@ def test_a_key_is_created_scoped_rotated_and_deleted_with_a_login(world, tmp_pat
     assert 'no bucket named "cli-mine", "nope"' in unknown.stderr, unknown.stderr
     assert _listed(world, tmp_path)[name]["scope"] == ["cli-clash", "cli-mine"], "unchanged"
 
-    unscoped = _keys(world, tmp_path, "scope", name, "--all")
+    # Widening asks for the password, after the service has said it is one
+    # (design note 2026-12-09); with nothing typed, nothing changes.
+    refused = _keys(world, tmp_path, "scope", name, "--all")
+    assert refused.returncode == 1, refused.stdout
+    assert _listed(world, tmp_path)[name]["scope"] == ["cli-clash", "cli-mine"], "unchanged"
+    unscoped = _keys(world, tmp_path, "scope", name, "--all", stdin=PASSWORD + "\n")
     assert unscoped.returncode == 0, unscoped.stderr
+    assert PASSWORD not in unscoped.stdout + unscoped.stderr
     assert "scope" not in _listed(world, tmp_path)[name]
 
     rotated = _keys(world, tmp_path, "rotate", name, stdin=PASSWORD + "\n")
@@ -536,7 +542,9 @@ def test_a_key_is_created_scoped_rotated_and_deleted_with_a_login(world, tmp_pat
     assert new_secret != secret
     assert _signs(world, name, new_secret) and not _signs(world, name, secret)
 
-    deleted = _keys(world, tmp_path, "rm", name, stdin=PASSWORD + "\n")
+    # No password for a deletion: with nothing to read on stdin it still
+    # succeeds, so none was asked for.
+    deleted = _keys(world, tmp_path, "rm", name)
     assert (deleted.returncode, deleted.stdout) == (
         0, f"Deleted key {name}. S3 stops accepting it within 30 seconds.\n"
     ), deleted.stderr
@@ -547,7 +555,7 @@ def test_a_key_is_created_scoped_rotated_and_deleted_with_a_login(world, tmp_pat
     # the new key is written after them.
     again = _keys(world, tmp_path, "create", "cli", stdin=PASSWORD + "\n")
     assert _signs(world, name, _secret_shown(again))
-    assert _keys(world, tmp_path, "rm", name, stdin=PASSWORD + "\n").returncode == 0
+    assert _keys(world, tmp_path, "rm", name).returncode == 0
 
 
 def test_a_disabled_key_reads_as_disabled_and_not_as_a_working_one(world, tmp_path):
@@ -777,7 +785,8 @@ def test_a_bucket_is_unregistered_with_a_login_and_the_directory_stays(world, tm
     _own_bucket(world, "cli-going", "going")
     (world.buckets / "cli-going").mkdir(parents=True, exist_ok=True)
 
-    run = _change(world, tmp_path, "unregister", "going", stdin=PASSWORD + "\n")
+    # No password: unregistering only takes reach away (design note 2026-12-09).
+    run = _change(world, tmp_path, "unregister", "going")
     assert run.returncode == 0, run.stderr
     # No proxy channel in this world, so the CLI says the bound the service
     # answered rather than claiming it is already in effect (5.6).
