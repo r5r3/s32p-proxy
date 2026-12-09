@@ -342,14 +342,12 @@
     "openListing": "Open the listing in the browser",
     "addressHint": "For a single object, append its name, e.g. {example}",
     "addressHeading": "Change the address",
-    "addressWarning": "Every change here issues a new address: all links and scripts using the current one stop working.",
-    "preview": "New address:",
+    "addressWarning": "After a change, links and scripts using the current address stop working. You can change the name back, and the old address works again; a new prefix cannot be undone.",
     "suffixSave": "Change address…",
     "oldAddress": "Current",
     "newAddress": "New",
     "renameHeading": "Change the public address?",
     "rotateHeading": "Rotate the random prefix?",
-    "breakWarning": "The current address stops working — in links and scripts already handed out, too. This cannot be undone.",
     "rotateConfirm": "Rotate",
     "renameConfirm": "Change address",
     "privateHeading": "Stop publishing",
@@ -357,6 +355,8 @@
     "unpublishHeading": "Make {bucket} private again?",
     "unpublishWarning": "Anonymous reads stop, and every link handed out stops working. Publishing again gives a new address — the current one does not come back.",
     "unpublishConfirm": "Make it private",
-    "isPublic": "Anyone on the internet can read the objects in this bucket without logging in."
+    "isPublic": "Anyone on the internet can read the objects in this bucket without logging in.",
+    "renameWarning": "The current address stops working — in links and scripts already handed out, too. The prefix stays: change the name back and the old address works again.",
+    "rotateWarning": "The current address stops working — in links and scripts already handed out, too. The old prefix does not come back; this cannot be undone."
   }
 }

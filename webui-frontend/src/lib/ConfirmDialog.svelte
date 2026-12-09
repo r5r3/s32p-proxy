@@ -2,7 +2,8 @@
      that does not widen anybody's reach — so it asks for a yes, not for the
      password (that is PasswordPrompt's job). Breaking every link to a public
      bucket is the case it was made for: nothing is lost on the server, but the
-     addresses already handed out are gone for good. -->
+     addresses already handed out stop working — for good after a new prefix,
+     until the name is changed back after a rename. -->
 <script lang="ts">
   import type { Snippet } from "svelte";
 

@@ -21,7 +21,14 @@
   import { day } from "../lib/format";
   import { t } from "../lib/i18n.svelte";
   import { publishBucket, rotatePublic, unpublish, updatePublic } from "../lib/public";
-  import { isPrefixOnly, publicBase, publicUrl, renamed, suffixOf } from "../lib/publicName";
+  import {
+    PREFIX_LEN,
+    isPrefixOnly,
+    publicBase,
+    publicUrl,
+    renamed,
+    suffixOf,
+  } from "../lib/publicName";
   import { reaching } from "../lib/reach";
   import { fromWire, typed } from "../lib/recipient";
   import { intercept, routeParams } from "../lib/router.svelte";
@@ -323,6 +330,11 @@
   /** The act waiting for a yes: each of these breaks every link handed out. */
   let confirming = $state<"rename" | "rotate" | "unpublish" | null>(null);
   let confirmProblem = $state<string | null>(null);
+  /** Whether the rename waiting for a yes came from the prefix-only box, which
+   *  takes effect on its own (with the question) rather than waiting for a
+   *  button nobody would think to press after ticking a box. A no puts the box
+   *  back. */
+  let fromCheckbox = $state(false);
   let copied = $state<"idle" | "copied" | "failed">("idle");
 
   /** The public name the suffix form would give. An empty field means the
@@ -336,6 +348,13 @@
   const suffixChangePending = $derived(
     nextName !== null && bucket?.public !== undefined && nextName !== bucket.public,
   );
+
+  /** The address up to the public name — `https://host/` — or nothing when the
+   *  deployment names no endpoint. */
+  const addressHead = $derived.by(() => {
+    const endpoint = s3Facts().endpoint;
+    return endpoint === undefined || endpoint === "" ? "" : `${endpoint.replace(/\/+$/, "")}/`;
+  });
 
   const pubBase = $derived(
     bucket?.public === undefined ? null : publicBase(s3Facts().endpoint, bucket.public),
@@ -410,7 +429,15 @@
     if (suffixChangePending) confirming = "rename";
   }
 
+  function prefixOnlyChanged(): void {
+    if (!suffixChangePending) return;
+    fromCheckbox = true;
+    confirming = "rename";
+  }
+
   function cancelConfirm(): void {
+    if (fromCheckbox) prefixOnly = !prefixOnly;
+    fromCheckbox = false;
     confirming = null;
     confirmProblem = null;
   }
@@ -443,6 +470,7 @@
       return;
     }
     confirming = null;
+    fromCheckbox = false;
     pubTrouble = null;
     pubNotice = `${said} ${soonPublic(answer.value.visible_within_secs)}`;
     await load();
@@ -657,32 +685,51 @@
              warning it shares: the old address stops working. -->
         <h3>{t("public.addressHeading")}</h3>
         <p class="muted">{t("public.addressWarning")}</p>
-        <form class="naming" onsubmit={askRename}>
+        <!-- The address itself is the form: the fixed part as text, the one
+             editable part as a field sized to its content. What is shown is
+             what saving gives, so there is no separate preview to compare. -->
+        <form class="suffix-form" onsubmit={askRename}>
+          <label for="public-suffix" class:hidden={prefixOnly}>{t("public.suffix")}</label>
           <div class="row">
-            <Field
-              id="public-suffix"
-              class="grow"
-              label={t("public.suffix")}
-              bind:value={publicSuffix}
-              disabled={prefixOnly}
-              autocapitalize="none"
-              spellcheck="false"
-            />
-            <Button type="submit" disabled={pubBusy || !suffixChangePending}>
+            <div class="composed">
+              <span class="fixed">{addressHead}{bucket.public.slice(0, PREFIX_LEN)}</span>
+              {#if !prefixOnly}
+                <span class="fixed">-</span>
+                <input
+                  id="public-suffix"
+                  bind:value={publicSuffix}
+                  placeholder={bucket.name}
+                  maxlength={63 - PREFIX_LEN - 1}
+                  style:width="{Math.max(publicSuffix.length || bucket.name.length, 4) + 1}ch"
+                  autocapitalize="none"
+                  autocomplete="off"
+                  spellcheck="false"
+                  aria-describedby="public-suffix-hint"
+                />
+              {/if}
+              <span class="fixed">/</span>
+            </div>
+            <!-- Primary while a typed suffix is waiting, so an unsaved change
+                 does not look like a saved one. -->
+            <Button
+              type="submit"
+              variant={suffixChangePending ? "primary" : "default"}
+              disabled={pubBusy || !suffixChangePending}
+            >
               {t("public.suffixSave")}
             </Button>
           </div>
           <label class="choice">
-            <input type="checkbox" bind:checked={prefixOnly} disabled={pubBusy} />
+            <input
+              type="checkbox"
+              bind:checked={prefixOnly}
+              disabled={pubBusy}
+              onchange={prefixOnlyChanged}
+            />
             {t("public.prefixOnly")}
           </label>
-          {#if suffixChangePending && nextName !== null}
-            <p class="muted hint">
-              {t("public.preview")}
-              <code>{publicBase(s3Facts().endpoint, nextName) ?? `${nextName}/`}</code>
-            </p>
-          {:else}
-            <p class="muted hint">{t("public.suffixHint")}</p>
+          {#if !prefixOnly}
+            <p class="muted hint" id="public-suffix-hint">{t("public.suffixHint")}</p>
           {/if}
         </form>
         <p class="muted">{t("public.rotateExplain")}</p>
@@ -880,7 +927,11 @@
       : confirming === "rotate"
         ? t("public.rotateHeading")
         : t("public.unpublishHeading", { bucket: bucket.name })}
-    warning={confirming === "unpublish" ? t("public.unpublishWarning") : t("public.breakWarning")}
+    warning={confirming === "rename"
+      ? t("public.renameWarning")
+      : confirming === "rotate"
+        ? t("public.rotateWarning")
+        : t("public.unpublishWarning")}
     confirm={confirming === "rename"
       ? t("public.renameConfirm")
       : confirming === "rotate"
@@ -1036,6 +1087,55 @@
     border-radius: var(--radius-default);
     overflow-wrap: anywhere;
     padding: var(--space-xs) var(--space-sm);
+  }
+
+  .suffix-form .row {
+    align-items: center;
+    margin-bottom: var(--space-sm);
+  }
+
+  .hidden {
+    display: none;
+  }
+
+  /* One box that reads as the address, with the editable part as a field
+     inside it: font and baseline shared, so the two run on as one string. */
+  .composed {
+    align-items: center;
+    background: var(--color-bg-muted);
+    border: var(--border-width) solid var(--color-border-default);
+    border-radius: var(--radius-default);
+    display: inline-flex;
+    flex-wrap: wrap;
+    font-family: var(--font-mono);
+    font-size: var(--text-size-caption);
+    max-width: 100%;
+    min-height: 2rem;
+    padding: 0 var(--space-sm);
+  }
+
+  .fixed {
+    color: var(--color-fg-muted);
+    overflow-wrap: anywhere;
+  }
+
+  .composed input {
+    /* Content-box, so the inline `ch` width is the text's alone and padding
+       does not cut the last characters off. */
+    box-sizing: content-box;
+    background: var(--color-bg-default);
+    border: var(--border-width) solid var(--color-border-emphasis);
+    border-radius: var(--radius-default);
+    color: var(--color-fg-default);
+    font: inherit;
+    margin: var(--space-xxs) 1px;
+    max-width: calc(100% - 2 * var(--space-xs));
+    min-width: 4ch;
+    padding: var(--space-xxs) var(--space-xs);
+  }
+
+  .composed input:focus-visible {
+    outline-offset: var(--focus-outline-offset);
   }
 
   .naming .row {

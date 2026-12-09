@@ -342,14 +342,12 @@
     "openListing": "Liste im Browser öffnen",
     "addressHint": "Für ein einzelnes Objekt hängen Sie seinen Namen an, z. B. {example}",
     "addressHeading": "Adresse ändern",
-    "addressWarning": "Jede Änderung hier stellt eine neue Adresse aus: Alle Links und Skripte mit der bisherigen Adresse funktionieren danach nicht mehr.",
-    "preview": "Neue Adresse:",
+    "addressWarning": "Nach einer Änderung funktionieren Links und Skripte mit der bisherigen Adresse nicht mehr. Den Namen können Sie zurückändern, dann gilt die alte Adresse wieder; ein neues Präfix lässt sich nicht rückgängig machen.",
     "suffixSave": "Adresse ändern…",
     "oldAddress": "Bisher",
     "newAddress": "Neu",
     "renameHeading": "Öffentliche Adresse ändern?",
     "rotateHeading": "Neues Zufallspräfix würfeln?",
-    "breakWarning": "Die bisherige Adresse funktioniert danach nicht mehr — auch in Links und Skripten, die schon verteilt sind. Das lässt sich nicht rückgängig machen.",
     "rotateConfirm": "Neu würfeln",
     "renameConfirm": "Adresse ändern",
     "privateHeading": "Veröffentlichung beenden",
@@ -357,6 +355,8 @@
     "unpublishHeading": "{bucket} wieder privat machen?",
     "unpublishWarning": "Anonyme Zugriffe hören auf, und alle verteilten Links funktionieren nicht mehr. Eine erneute Veröffentlichung bekommt eine neue Adresse — die jetzige kommt nicht zurück.",
     "unpublishConfirm": "Wieder privat machen",
-    "isPublic": "Jede Person im Internet kann die Objekte dieses Buckets lesen, ohne sich anzumelden."
+    "isPublic": "Jede Person im Internet kann die Objekte dieses Buckets lesen, ohne sich anzumelden.",
+    "renameWarning": "Die bisherige Adresse funktioniert danach nicht mehr — auch in Links und Skripten, die schon verteilt sind. Das Präfix bleibt: Ändern Sie den Namen zurück, gilt die alte Adresse wieder.",
+    "rotateWarning": "Die bisherige Adresse funktioniert danach nicht mehr — auch in Links und Skripten, die schon verteilt sind. Das alte Präfix kommt nicht zurück; das lässt sich nicht rückgängig machen."
   }
 }

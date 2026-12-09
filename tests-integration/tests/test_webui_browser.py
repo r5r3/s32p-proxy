@@ -345,15 +345,20 @@ def test_the_publish_checkbox_gives_a_bare_prefix_name(page: Page, stocked: Stac
     bare = re.search(r"([^/]+)/(?:<key>)?$", shown).group(1)
     assert re.fullmatch(r"[a-z0-9]{12}", bare), f"not a bare prefix: {shown!r}"
 
-    # Unchecking the box on the bucket page renames: the empty suffix field
-    # means the bucket's own name, so the same prefix gains "-data" back. It
-    # breaks the old address, so it is confirmed in a dialog first.
-    page.get_by_role(
-        "checkbox", name="Use only the random prefix, no readable tail"
-    ).uncheck()
-    expect(page.get_by_label("Public name ends with")).to_be_enabled()
-    page.get_by_role("button", name="Change address…").click()
+    # Unchecking the box on the bucket page renames at once — no separate save
+    # button to miss: the empty suffix means the bucket's own name, so the same
+    # prefix gains "-data" back. It breaks the old address, so it asks first,
+    # and a no puts the box back.
+    box = page.get_by_role("checkbox", name="Use only the random prefix, no readable tail")
+    box.uncheck()
+    page.get_by_role("dialog").get_by_role("button", name="Cancel").click()
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    expect(box).to_be_checked()
+    expect(address).to_contain_text(f"{bare}/")
+
+    box.uncheck()
     confirm = page.get_by_role("dialog")
+    expect(confirm).to_contain_text(f"{bare}-data/")
     confirm.get_by_role("button", name="Change address", exact=True).click()
     expect(page.get_by_role("dialog")).to_have_count(0)
     expect(address).to_contain_text(f"{bare}-data/")
