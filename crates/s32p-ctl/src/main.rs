@@ -868,6 +868,42 @@ enum BucketCmd {
     Share(BucketShareArgs),
     /// Withdraw a person's grant on a bucket.
     Unshare(BucketUnshareArgs),
+    /// Publish a bucket for anonymous read under a name you choose, without
+    /// the random prefix the portal adds (design note 2026-12-09). Such a name
+    /// is not a secret: anyone can guess it, so use it for data meant to be
+    /// public. The owner can still withdraw it, toggle listing or rotate it to
+    /// a random name, but cannot edit it.
+    Publish(BucketPublishArgs),
+    /// Withdraw a bucket's publication, whoever made it.
+    Unpublish(BucketUnpublishArgs),
+}
+
+#[derive(Args, Debug)]
+struct BucketPublishArgs {
+    #[arg(long)]
+    bucket_id:   String,
+    /// The public name: a valid bucket name that does not look like a random
+    /// one (twelve letters or digits, alone or before a dash). Unique across
+    /// the site.
+    #[arg(long)]
+    name:        String,
+    /// Let anonymous callers list the bucket's keys. Without it, an existing
+    /// publication's choice is kept, and a new one is not listable.
+    #[arg(long, conflicts_with = "no_listable")]
+    listable:    bool,
+    /// Turn anonymous listing off.
+    #[arg(long, conflicts_with = "listable")]
+    no_listable: bool,
+    /// Who is recorded as having assigned the name. Defaults to `$SUDO_USER`,
+    /// then `$USER`.
+    #[arg(long)]
+    by:          Option<String>,
+}
+
+#[derive(Args, Debug)]
+struct BucketUnpublishArgs {
+    #[arg(long)]
+    bucket_id: String,
 }
 
 #[derive(Args, Debug)]
@@ -1374,6 +1410,65 @@ fn yaml_bucket_unshare(
     let before = b.acl.len();
     b.acl.retain(|e| e.principal != *principal);
     Ok(b.acl.len() != before)
+}
+
+/// Publish a bucket of the YAML directory under an operator-assigned name.
+/// Returns the name it was published under before, if any. Refuses a name
+/// another bucket holds, as the OpenBao backend's claim does.
+fn yaml_bucket_publish(
+    doc: &mut DirectoryFileV1,
+    bucket_id: &str,
+    name: &str,
+    listable: Option<bool>,
+    by: &str,
+) -> Result<Option<String>> {
+    if let Some(holder) = doc
+        .buckets
+        .iter()
+        .find(|b| b.id != bucket_id && b.public.as_ref().is_some_and(|p| p.name == name))
+    {
+        return Err(anyhow!("public name {name:?} is already published by bucket {}", holder.id));
+    }
+    let b = doc
+        .buckets
+        .iter_mut()
+        .find(|b| b.id == bucket_id)
+        .ok_or_else(|| anyhow!("bucket not found: {bucket_id}"))?;
+    refuse_ownerless_publication(b)?;
+    let old = b.public.take();
+    let public = s32p_directory::PublicDoc {
+        name:         name.to_string(),
+        published_at: s32p_directory::now_unix(),
+        published_by: by.to_string(),
+        listable:     listable.or(old.as_ref().map(|p| p.listable)).unwrap_or(false),
+        assigned_by:  Some(by.to_string()),
+    };
+    s32p_directory::validate_public_doc(&public)?;
+    b.public = Some(public);
+    Ok(old.map(|p| p.name))
+}
+
+/// The proxy serves a public bucket as its owner, and an ownerless one stays
+/// dark (§17.5): publishing it would hand out an address that never answers.
+fn refuse_ownerless_publication(bucket: &BucketDoc) -> Result<()> {
+    if bucket.owner_uid.is_none() {
+        return Err(anyhow!(
+            "bucket {} has no owner, and the proxy serves a public bucket as its owner; \
+             give it one with `bucket set-owner` first",
+            bucket.id
+        ));
+    }
+    Ok(())
+}
+
+/// What an operator should know after a public name was given up: `s32p-ctl`
+/// does not reach the proxy, so the proxy forgets the old name only when its
+/// cache entry expires.
+fn stale_public_name_note(old: &str) -> String {
+    format!(
+        "{old} stops resolving once the proxy's cache entry for it expires \
+         (auth.cache.buckets_ttl_secs, 30 s by default); restart the proxy to drop it at once."
+    )
 }
 
 /* ------------------- browse roots ------------------- */
@@ -2277,8 +2372,14 @@ async fn async_main() -> Result<()> {
                         buckets.iter().filter(|b| b.public.is_some()).collect();
                     for b in &published {
                         let public = b.public.as_ref().expect("filtered above");
+                        // A fifth column says how the name came about: an
+                        // assigned one is guessable, a random one is not.
+                        let kind = match &public.assigned_by {
+                            Some(by) => format!("assigned by {by}"),
+                            None => "random".to_string(),
+                        };
                         println!(
-                            "{}\t{}\t{}\t{}\tlistable={}\tpublished by {}",
+                            "{}\t{}\t{}\t{}\tlistable={}\tpublished by {}\t{kind}",
                             b.id,
                             b.name,
                             b.data_path,
@@ -2397,6 +2498,89 @@ async fn async_main() -> Result<()> {
                         save_directory_yaml_file(path.to_str().unwrap(), &doc)?;
                         println!("{}", if removed { "ok" } else { "no such grant" });
                     }
+                }
+            }
+
+            BucketCmd::Publish(args) => {
+                let name = args.name.trim().to_string();
+                s32p_directory::validate_assigned_public_name(&name)?;
+                let by = args
+                    .by
+                    .clone()
+                    .or_else(|| std::env::var("SUDO_USER").ok())
+                    .or_else(|| std::env::var("USER").ok())
+                    .map(|b| b.trim().to_string())
+                    .filter(|b| !b.is_empty())
+                    .ok_or_else(|| anyhow!("cannot tell who you are; pass --by"))?;
+                let listable = match (args.listable, args.no_listable) {
+                    (true, _) => Some(true),
+                    (_, true) => Some(false),
+                    _ => None,
+                };
+                let bucket_id = args.bucket_id.trim();
+                let old = match backend {
+                    Backend::Openbao => {
+                        let admin = openbao_admin(&openbao).await?;
+                        let current = admin
+                            .get_bucket(bucket_id)
+                            .await?
+                            .ok_or_else(|| anyhow!("bucket not found: {bucket_id}"))?;
+                        refuse_ownerless_publication(&current)?;
+                        let listable = listable
+                            .or(current.public.as_ref().map(|p| p.listable))
+                            .unwrap_or(false);
+                        admin.set_bucket_public(bucket_id, &name, listable, &by, Some(&by)).await?;
+                        current.public.map(|p| p.name)
+                    }
+                    Backend::Yaml => {
+                        let path = require_yaml_path(&yaml_path)?;
+                        let mut doc = load_yaml_or_default(&path)?;
+                        let old = yaml_bucket_publish(&mut doc, bucket_id, &name, listable, &by)?;
+                        save_directory_yaml_file(path.to_str().unwrap(), &doc)?;
+                        old
+                    }
+                };
+                println!("{name}");
+                eprintln!(
+                    "{name} is not a secret address: anyone can guess it. The proxy serves it \
+                     within seconds."
+                );
+                if let Some(old) = old.filter(|o| *o != name) {
+                    eprintln!("{}", stale_public_name_note(&old));
+                }
+            }
+
+            BucketCmd::Unpublish(args) => {
+                let bucket_id = args.bucket_id.trim();
+                let old = match backend {
+                    Backend::Openbao => {
+                        let admin = openbao_admin(&openbao).await?;
+                        let current = admin
+                            .get_bucket(bucket_id)
+                            .await?
+                            .ok_or_else(|| anyhow!("bucket not found: {bucket_id}"))?;
+                        admin.clear_bucket_public(bucket_id).await?;
+                        current.public.map(|p| p.name)
+                    }
+                    Backend::Yaml => {
+                        let path = require_yaml_path(&yaml_path)?;
+                        let mut doc = load_yaml_or_default(&path)?;
+                        let b = doc
+                            .buckets
+                            .iter_mut()
+                            .find(|b| b.id == bucket_id)
+                            .ok_or_else(|| anyhow!("bucket not found: {bucket_id}"))?;
+                        let old = b.public.take().map(|p| p.name);
+                        save_directory_yaml_file(path.to_str().unwrap(), &doc)?;
+                        old
+                    }
+                };
+                match old {
+                    Some(old) => {
+                        println!("ok");
+                        eprintln!("{}", stale_public_name_note(&old));
+                    }
+                    None => println!("not published"),
                 }
             }
         },

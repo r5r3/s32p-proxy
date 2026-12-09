@@ -375,6 +375,11 @@ pub fn resolve_visible(caller: &Caller<'_>, candidates: Vec<Candidate>) -> Resol
                     name_source,
                     public: c.bucket.public.as_ref().map(|p| p.name.clone()),
                     public_listable: c.bucket.public.as_ref().map(|p| p.listable),
+                    public_assigned: c
+                        .bucket
+                        .public
+                        .as_ref()
+                        .is_some_and(|p| p.assigned_by.is_some()),
                 });
             }
         }
@@ -422,6 +427,7 @@ mod tests {
             name_source:     NameSource::Owner,
             public:          None,
             public_listable: None,
+            public_assigned: false,
         };
         let hidden = |id: &str| Shadowed {
             bucket_id:   id.into(),

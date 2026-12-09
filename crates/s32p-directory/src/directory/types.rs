@@ -198,6 +198,16 @@ pub struct PublicDoc {
     /// name only". The capability URL still gates who may list.
     #[serde(default)]
     pub listable:     bool,
+    /// The operator who assigned this name with `s32p-ctl bucket publish
+    /// --name` (design note 2026-12-09, §17.2), or `None` for a name composed
+    /// from a random prefix. An assigned name is **not** a capability: anyone
+    /// can guess it. It never has the random shape
+    /// ([`crate::looks_like_random_public_name`]), so the two kinds cannot be
+    /// confused, and the owner cannot edit it as a suffix — only rotate it to a
+    /// random name or withdraw it. Absent on documents written before the
+    /// field existed, which were all random.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_by:  Option<String>,
 }
 
 /// What the proxy resolves one public name to: the single bucket served under
@@ -290,6 +300,10 @@ pub struct BucketView {
     /// companion §17.10 Q8). `None` when the bucket is not published. The data
     /// path never reads this; the admin API's bucket list shows it.
     pub public_listable: Option<bool>,
+    /// Whether that public name was assigned by the operators
+    /// (`PublicDoc.assigned_by`) rather than composed from a random prefix.
+    /// `false` when the bucket is not published. Read only by the admin API.
+    pub public_assigned: bool,
 }
 
 /// One document per Unix user, holding the local names that user has chosen
@@ -565,6 +579,7 @@ mod tests {
                 published_at: 1_700_000_100,
                 published_by: "alice".into(),
                 listable:     true,
+                assigned_by:  None,
             }),
             ..serde_json::from_str(BEFORE_PUBLIC).unwrap()
         };

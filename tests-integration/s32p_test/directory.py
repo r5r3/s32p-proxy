@@ -277,6 +277,32 @@ class _CtlDirectory:
             raise CtlError(args, result.returncode, result.stderr)
         return result.returncode, result.stdout
 
+    def publish(
+        self,
+        bucket_id: str,
+        name: str,
+        *,
+        listable: bool | None = None,
+        by: str | None = None,
+    ) -> subprocess.CompletedProcess:
+        """Publish under an operator-assigned name, without the random prefix
+        (design note 2026-12-09). The result carries the name on stdout and
+        the operator notes on stderr."""
+        args = ["bucket", "publish", "--bucket-id", bucket_id, "--name", name]
+        if listable is not None:
+            args.append("--listable" if listable else "--no-listable")
+        if by is not None:
+            args += ["--by", by]
+        return self._run(*args)
+
+    def unpublish(self, bucket_id: str) -> subprocess.CompletedProcess:
+        return self._run("bucket", "unpublish", "--bucket-id", bucket_id)
+
+    def list_public(self) -> list[list[str]]:
+        """`bucket ls --public`, one row of tab-separated columns per bucket."""
+        out = self._run("bucket", "ls", "--public").stdout
+        return [line.split("\t") for line in out.splitlines() if line]
+
     def rm_bucket(self, bucket_id: str) -> None:
         self._run("bucket", "rm", "--bucket-id", bucket_id)
 

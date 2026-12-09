@@ -98,6 +98,7 @@ mod tests {
             data_path:       None,
             public:          None,
             public_listable: None,
+            public_assigned: false,
             name_source:     NameSource::Owner,
         };
         BucketsResponse {

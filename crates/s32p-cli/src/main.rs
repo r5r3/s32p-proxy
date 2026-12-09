@@ -925,6 +925,11 @@ fn explain(error: ClientError, call: Call) -> anyhow::Error {
             "that bucket is yours, and your own name for it always wins; rename the bucket \
              instead"
         }
+        (ErrorCode::PublicNameAssigned, _) => {
+            "your site's operators assigned this public name, so its tail cannot be changed; \
+             `s32p bucket rotate-public` replaces it with a random one, `s32p bucket unpublish` \
+             withdraws it"
+        }
         (ErrorCode::PublicNameTaken, _) => {
             "the generated public name was taken — astronomically unlikely; retrying mints \
              another"

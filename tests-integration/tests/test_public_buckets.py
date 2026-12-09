@@ -37,7 +37,15 @@ from botocore.client import Config
 from botocore.exceptions import ClientError
 
 from s32p_test.admind import AdmindHarness, send_signed
-from s32p_test.directory import Bucket, Grant, OpenBaoDirectory, User, openbao_setup
+from s32p_test.directory import (
+    Bucket,
+    CtlError,
+    Grant,
+    OpenBaoDirectory,
+    User,
+    YamlDirectory,
+    openbao_setup,
+)
 from s32p_test.proxy import ProxyHarness
 
 ME = pwd.getpwuid(os.getuid())
@@ -781,10 +789,21 @@ def pub_world(openbao_server, tmp_path_factory, tls_material, request):
         assert r.status_code == 200, r.text
         token = (r.json()["access_key"], r.json()["secret_key"])
         (data_path / "hello.txt").write_text("via the api\n")
-        yield admind, cert, proxy, token
+        world = _World((admind, cert, proxy, token))
+        world.directory = directory
+        world.session_dir = session_dir
+        yield world
     finally:
         admind.stop()
         proxy.stop()
+
+
+class _World(tuple):
+    """`(admind, cert, proxy, token)`, as every test unpacks it, with the
+    operator's `s32p-ctl` directory alongside for the tests that need it."""
+
+    directory: OpenBaoDirectory
+    session_dir: Path
 
 
 def _send(world, method: str, path: str, body: dict | None = None) -> requests.Response:
@@ -963,3 +982,126 @@ def test_published_bucket_serves_anonymously(pub_world, io_uring_required):
     assert r.status_code == 200 and r.text == "via the api\n"
 
     _send(pub_world, "DELETE", path)
+
+
+# ----- operator-assigned public names (design note 2026-12-09) -----
+
+
+def test_ctl_assigns_a_name_without_the_random_prefix_yaml(tmp_path):
+    directory = YamlDirectory(tmp_path / "directory.yaml")
+    for bucket_id, name in (("b-open", "open"), ("b-other", "other")):
+        directory.add_bucket(
+            Bucket(
+                name=name,
+                data_path=tmp_path / name,
+                grants=(Grant("uid", "1000", "read_only"),),
+                bucket_id=bucket_id,
+            )
+        )
+
+    # The proxy serves a public bucket as its owner: none, no publication.
+    with pytest.raises(CtlError) as refused:
+        directory.publish("b-open", "open-data", by="ops")
+    assert "has no owner" in refused.value.stderr
+    directory.set_owner("b-open", 1000)
+    directory.set_owner("b-other", 1000)
+
+    # A name of the random shape is refused: the two kinds stay apart.
+    for random_shaped in ("k3x9v2abc012", "k3x9v2abc012-data"):
+        with pytest.raises(CtlError) as refused:
+            directory.publish("b-open", random_shaped, by="ops")
+        assert "looks like a random one" in refused.value.stderr
+    # So is a name that is not a bucket name.
+    with pytest.raises(CtlError):
+        directory.publish("b-open", "Open_Data", by="ops")
+    assert directory.list_public() == []
+
+    out = directory.publish("b-open", "open-data", by="ops")
+    assert out.stdout.strip() == "open-data"
+    assert "not a secret" in out.stderr
+    [row] = directory.list_public()
+    assert row[0] == "b-open" and row[3] == "open-data"
+    assert row[4] == "listable=false" and row[-1] == "assigned by ops"
+
+    # The name is the site's, once: another bucket cannot take it.
+    with pytest.raises(CtlError) as taken:
+        directory.publish("b-other", "open-data", by="ops")
+    assert "already published by bucket b-open" in taken.value.stderr
+
+    # Re-publishing keeps the listing choice unless told otherwise, and says
+    # the old name lingers in the proxy's cache.
+    directory.publish("b-open", "open-data", listable=True, by="ops")
+    out = directory.publish("b-open", "lmu-open-data", by="ops")
+    assert "open-data stops resolving" in out.stderr
+    [row] = directory.list_public()
+    assert row[3] == "lmu-open-data" and row[4] == "listable=true"
+
+    out = directory.unpublish("b-open")
+    assert out.stdout.strip() == "ok"
+    assert directory.list_public() == []
+    assert directory.unpublish("b-open").stdout.strip() == "not published"
+
+
+@pytest.mark.requires_openbao
+def test_an_assigned_name_serves_and_its_owner_can_only_rotate_it_away(
+    pub_world, io_uring_required
+):
+    _, _, proxy, _ = pub_world
+    directory = pub_world.directory
+    path = _public_path(API_BUCKET_ID)
+    # Never asked for before this test, so no proxy cache holds it.
+    assigned = f"open-{uuid.uuid4().hex[:8]}"
+
+    with pytest.raises(CtlError) as refused:
+        directory.publish(API_BUCKET_ID, "k3x9v2abc012-data", by="ops")
+    assert "looks like a random one" in refused.value.stderr
+
+    try:
+        out = directory.publish(API_BUCKET_ID, assigned, by="ops")
+        assert out.stdout.strip() == assigned
+        row = next(r for r in directory.list_public() if r[0] == API_BUCKET_ID)
+        assert row[3] == assigned and row[-1] == "assigned by ops"
+
+        # Served anonymously under exactly that name.
+        r = _anon(proxy, "GET", f"/{assigned}/hello.txt")
+        assert r.status_code == 200, r.text
+        assert r.text == "via the api\n"
+
+        # The owner is told the name is the operators'.
+        r = _send(pub_world, "GET", "/v1/buckets")
+        entry = next(b for b in r.json()["buckets"] if b["bucket_id"] == API_BUCKET_ID)
+        assert entry["public"] == assigned and entry["public_assigned"] is True
+
+        # No suffix to edit; the refusal changes nothing.
+        r = _send(pub_world, "PUT", path, {"suffix": "mine"})
+        assert r.status_code == 409 and r.json() == {"error": "public_name_assigned"}, r.text
+        r = _anon(proxy, "GET", f"/{assigned}/hello.txt")
+        assert r.status_code == 200, "still served"
+
+        # The listing switch is still the owner's, and keeps the name assigned.
+        r = _send(pub_world, "PUT", path, {"listable": True, "password": PASSWORD})
+        assert r.status_code == 200 and r.json()["public_name"] == assigned, r.text
+        r = _send(pub_world, "GET", "/v1/buckets")
+        entry = next(b for b in r.json()["buckets"] if b["bucket_id"] == API_BUCKET_ID)
+        assert entry["public_assigned"] is True and entry["public_listable"] is True
+
+        # Rotating replaces it with a random name ending in it, and admind tells
+        # the proxy, so the guessable name is dead at once.
+        r = _send(pub_world, "POST", f"{path}/rotate", {})
+        assert r.status_code == 200, r.text
+        rotated = r.json()["public_name"]
+        assert NAME_RE.match(rotated) and rotated.endswith(f"-{assigned}"), rotated
+        assert r.json()["listable"] is True
+        r = _anon(proxy, "GET", f"/{assigned}/hello.txt")
+        assert r.status_code == 403 and _s3_code(r) == "AccessDenied", r.text
+        r = _anon(proxy, "GET", f"/{rotated}/hello.txt")
+        assert r.status_code == 200, r.text
+
+        # From then on it is an ordinary random name.
+        r = _send(pub_world, "GET", "/v1/buckets")
+        entry = next(b for b in r.json()["buckets"] if b["bucket_id"] == API_BUCKET_ID)
+        assert "public_assigned" not in entry
+        row = next(r for r in directory.list_public() if r[0] == API_BUCKET_ID)
+        assert row[-1] == "random"
+    finally:
+        _send(pub_world, "DELETE", path)

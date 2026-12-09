@@ -1829,14 +1829,22 @@ path "{kv_mount}/metadata/{prefix}/*" {{
     /// may list the keys (§17.10 Q8). `published_by` is recorded on the
     /// document, as `created_by` records a registration. Re-publishing
     /// re-stamps `published_at`.
+    ///
+    /// `assigned_by` names the operator when the name is one they chose
+    /// (`s32p-ctl bucket publish --name`, design note 2026-12-09); such a name
+    /// must not have the random shape ([`validate_assigned_public_name`]).
     pub async fn set_bucket_public(
         &self,
         bucket_id: &str,
         public_name: &str,
         listable: bool,
         published_by: &str,
+        assigned_by: Option<&str>,
     ) -> Result<PublicWrite> {
         validate_bucket_name(public_name).context("public name")?;
+        if assigned_by.is_some() {
+            s32p_directory::validate_assigned_public_name(public_name)?;
+        }
         let mut outcome = PublicWrite::Unchanged;
         let found = self
             .modify_bucket(bucket_id, |bucket| {
@@ -1845,9 +1853,14 @@ path "{kv_mount}/metadata/{prefix}/*" {{
                     published_at: now_unix(),
                     published_by: published_by.to_string(),
                     listable,
+                    assigned_by: assigned_by.map(str::to_string),
                 };
                 match &bucket.public {
-                    Some(cur) if cur.name == new.name && cur.listable == new.listable => {
+                    Some(cur)
+                        if cur.name == new.name
+                            && cur.listable == new.listable
+                            && cur.assigned_by == new.assigned_by =>
+                    {
                         outcome = PublicWrite::Unchanged;
                         Ok(false)
                     }

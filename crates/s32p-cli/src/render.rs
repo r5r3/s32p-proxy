@@ -18,20 +18,22 @@ pub fn json<T: Serialize>(response: &T) -> Result<String> {
 }
 
 /// Your buckets, then the ones a name conflict hides from you.
-/// The public name, with a `(listable)` marker when anonymous listing is on
-/// (§17.10 Q8) — empty for buckets that are not published (the field is
-/// owner-only, so a share recipient never sees it).
+/// The public name, with an `(assigned)` marker when the operators chose it
+/// (a guessable name, design note 2026-12-09) and a `(listable)` one when
+/// anonymous listing is on (§17.10 Q8) — empty for buckets that are not
+/// published (the fields are owner-only, so a share recipient never sees them).
 fn public_cell(b: &s32p_api::BucketEntry) -> String {
-    match &b.public {
-        Some(name) => {
-            if b.public_listable == Some(true) {
-                format!("{name} (listable)")
-            } else {
-                name.clone()
-            }
-        }
-        None => String::new(),
-    }
+    let Some(name) = &b.public else {
+        return String::new();
+    };
+    let marks: Vec<&str> = [
+        b.public_assigned.then_some("assigned"),
+        (b.public_listable == Some(true)).then_some("listable"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if marks.is_empty() { name.clone() } else { format!("{name} ({})", marks.join(", ")) }
 }
 
 pub fn buckets(response: &BucketsResponse) -> String {
@@ -480,6 +482,7 @@ mod tests {
             data_path: None,
             public: None,
             public_listable: None,
+            public_assigned: false,
             name_source: source,
         }
     }
@@ -494,6 +497,7 @@ mod tests {
             data_path: Some("/srv/alice/data".into()),
             public: Some("k3x9v2abc012-data".into()),
             public_listable: Some(true),
+            public_assigned: false,
             ..entry(
                 "b-1",
                 "data",
@@ -529,6 +533,18 @@ mod tests {
     /// The column at which `text` starts in `line`.
     fn column(line: &str, text: &str) -> usize {
         line.find(text).unwrap_or_else(|| panic!("{text:?} not in {line:?}"))
+    }
+
+    #[test]
+    fn an_assigned_public_name_is_marked_as_such() {
+        let mut entry = sample().buckets.remove(0);
+        entry.public = Some("climate-data".into());
+        entry.public_assigned = true;
+        assert_eq!(public_cell(&entry), "climate-data (assigned, listable)");
+        entry.public_listable = Some(false);
+        assert_eq!(public_cell(&entry), "climate-data (assigned)");
+        entry.public_assigned = false;
+        assert_eq!(public_cell(&entry), "climate-data");
     }
 
     #[test]

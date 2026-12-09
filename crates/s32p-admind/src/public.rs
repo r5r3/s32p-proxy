@@ -8,9 +8,13 @@
 //!   listing flag. A portal token, and **the password only for turning listing
 //!   on**: that hands every holder of the URL the whole key list, which is more
 //!   reach. A suffix change and turning listing off need none; turning it on
-//!   without one is `password_required`.
+//!   without one is `password_required`. A name the operators assigned
+//!   (`s32p-ctl bucket publish --name`) has no suffix to change:
+//!   `public_name_assigned`.
 //! - `POST /v1/buckets/{id}/public/rotate` — mint a new random prefix, which
-//!   kills every URL under the old one (§17.2). Token only.
+//!   kills every URL under the old one (§17.2). Token only. An assigned name
+//!   is replaced by `<random-prefix>-<assigned name>` — the owner's way to
+//!   revoke a guessable address without an operator.
 //! - `DELETE /v1/buckets/{id}/public` — unpublish. Token only: it only
 //!   narrows, like a revoke.
 //!
@@ -237,6 +241,12 @@ async fn update(
     let Some(current) = &bucket.public else {
         return event.refuse(ErrorCode::NotFound, "the bucket is not published");
     };
+    // An operator-assigned name has no prefix to keep and no suffix to edit
+    // (design note 2026-12-09): the owner may rotate it to a random name,
+    // toggle listing or withdraw it, but not reword it.
+    if suffix.is_some() && current.assigned_by.is_some() {
+        return event.refuse(ErrorCode::PublicNameAssigned, "the operators assigned this name");
+    }
     // A suffix change keeps the prefix — the capability — so outstanding URLs
     // keep working; an absent suffix keeps the current name, an empty one
     // strips it down to the bare prefix (§17.2).
@@ -319,9 +329,16 @@ async fn rotate(
     // The suffix (if any) and the listing flag survive the rotation — a
     // prefix-only name stays prefix-only; a stored name this build cannot
     // split falls back to the bucket's canonical name rather than failing.
-    let suffix = split_public_name(&current.name)
-        .map(|(_, s)| s.map(str::to_string))
-        .unwrap_or_else(|| Some(bucket.name.clone()));
+    // An operator-assigned name becomes the suffix of the random name that
+    // replaces it, so the address stays readable (design note 2026-12-09):
+    // this is how an owner revokes a guessable address without an operator.
+    let suffix = if current.assigned_by.is_some() {
+        Some(current.name.clone())
+    } else {
+        split_public_name(&current.name)
+            .map(|(_, s)| s.map(str::to_string))
+            .unwrap_or_else(|| Some(bucket.name.clone()))
+    };
     let listable = current.listable;
     let prefix = s32p_support::keygen::random_public_prefix(PUBLIC_PREFIX_LEN);
     let Some(name) = compose_public_name(&prefix, suffix.as_deref()) else {
@@ -565,11 +582,17 @@ mod tests {
             else {
                 return Ok(s32p_admin::PublicWrite::NotTheirs);
             };
+            let assigned_by = bucket
+                .public
+                .as_ref()
+                .filter(|cur| cur.name == public_name)
+                .and_then(|cur| cur.assigned_by.clone());
             let new = PublicDoc {
                 name: public_name.to_string(),
                 published_at: now_unix(),
                 published_by: published_by.to_string(),
                 listable,
+                assigned_by,
             };
             let outcome = match &bucket.public {
                 Some(cur) if cur.name == new.name && cur.listable == new.listable => {
@@ -866,6 +889,65 @@ mod tests {
             service.told.0.lock().unwrap().as_slice(),
             [rotated.public_name.as_str(), renamed.public_name.as_str()],
             "new first, then the old one that must stop resolving"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_assigned_name_cannot_be_reworded_but_can_be_rotated_away() {
+        let service = service(Some(true));
+        // As `s32p-ctl bucket publish --name` leaves it.
+        service.buckets.0.lock().unwrap().get_mut("b-mine").unwrap().public = Some(PublicDoc {
+            name:         "climate-data".into(),
+            published_at: 1,
+            published_by: "root".into(),
+            listable:     false,
+            assigned_by:  Some("root".into()),
+        });
+
+        // No suffix to edit: refused before anything is written or told.
+        let (status, body) = answer(
+            &service,
+            signed("PUT", &paths::bucket_public("b-mine"), r#"{"suffix":"x"}"#, &token(&service)),
+        )
+        .await;
+        assert_eq!((status, code(&body)), (StatusCode::CONFLICT, ErrorCode::PublicNameAssigned));
+        assert_eq!(service.buckets.doc("b-mine").public.unwrap().name, "climate-data");
+        assert!(service.told.0.lock().unwrap().is_empty());
+
+        // The listing switch is the owner's still, and keeps the name assigned.
+        let (status, body) = answer(
+            &service,
+            signed(
+                "PUT",
+                &paths::bucket_public("b-mine"),
+                &format!(r#"{{"listable":true,"password":"{PASSWORD}"}}"#),
+                &token(&service),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let public = service.buckets.doc("b-mine").public.unwrap();
+        assert!(public.listable);
+        assert_eq!(public.assigned_by.as_deref(), Some("root"), "still the operators' name");
+
+        // A rotation replaces it with a random prefix before the old name, and
+        // the result is the owner's own name from then on.
+        let (status, body) = answer(
+            &service,
+            signed("POST", &paths::bucket_public_rotate("b-mine"), "{}", &token(&service)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let rotated: PublicResult = serde_json::from_slice(&body).unwrap();
+        let (prefix, suffix) = split_public_name(&rotated.public_name).unwrap();
+        assert_eq!(prefix.len(), PUBLIC_PREFIX_LEN);
+        assert_eq!(suffix, Some("climate-data"));
+        assert!(rotated.listable, "the listing choice survives");
+        let public = service.buckets.doc("b-mine").public.unwrap();
+        assert_eq!(public.assigned_by, None, "a random name is nobody's assignment");
+        assert!(
+            service.told.0.lock().unwrap().contains(&"climate-data".to_string()),
+            "the proxy is told the assigned name stops resolving"
         );
     }
 

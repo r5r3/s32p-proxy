@@ -395,6 +395,44 @@ where
 /// the *whole* staging, not one bucket (§5).
 pub fn validate_public_doc(public: &PublicDoc) -> Result<()> {
     validate_bucket_name(&public.name).context("public name")?;
+    if let Some(by) = &public.assigned_by {
+        validate_assigned_public_name(&public.name)?;
+        if by.trim().is_empty() {
+            bail!("an assigned public name must record who assigned it");
+        }
+    }
+    Ok(())
+}
+
+/// Length of the random prefix of a composed public name, in characters of
+/// `[a-z0-9]` (§17.2). `s32p_api::PUBLIC_PREFIX_LEN` is this constant.
+pub const PUBLIC_PREFIX_LEN: usize = 12;
+
+/// Whether `name` has the shape of a name composed from a random prefix:
+/// [`PUBLIC_PREFIX_LEN`] characters of `[a-z0-9]`, alone or followed by a
+/// dash. An operator-assigned name must not have it (design note
+/// 2026-12-09): the shapes stay disjoint, so an assigned name can never be
+/// read as prefix plus suffix, nor collide with a name minted later.
+pub fn looks_like_random_public_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() >= PUBLIC_PREFIX_LEN
+        && bytes[..PUBLIC_PREFIX_LEN]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && matches!(bytes.get(PUBLIC_PREFIX_LEN), None | Some(b'-'))
+}
+
+/// The rules for a public name an operator assigns (`s32p-ctl bucket publish
+/// --name`): a valid bucket name, and not of the random shape
+/// ([`looks_like_random_public_name`]).
+pub fn validate_assigned_public_name(name: &str) -> Result<()> {
+    validate_bucket_name(name).context("public name")?;
+    if looks_like_random_public_name(name) {
+        bail!(
+            "public name {name:?} looks like a random one ({PUBLIC_PREFIX_LEN} letters or digits, \
+             alone or before a dash); choose a name of another shape"
+        );
+    }
     Ok(())
 }
 
@@ -897,6 +935,7 @@ mod tests {
                 published_at: 1_700_000_000,
                 published_by: "alice".into(),
                 listable:     false,
+                assigned_by:  None,
             })
         };
         let set = [
@@ -925,6 +964,7 @@ mod tests {
                 published_at: 1,
                 published_by: "alice".into(),
                 listable:     false,
+                assigned_by:  None,
             })
             .is_err()
         );
@@ -934,9 +974,34 @@ mod tests {
                 published_at: 1,
                 published_by: "alice".into(),
                 listable:     true,
+                assigned_by:  None,
             })
             .is_ok()
         );
+    }
+
+    #[test]
+    fn an_assigned_public_name_never_has_the_random_shape() {
+        for random in ["k3x9v2abc012", "k3x9v2abc012-data", "000000000000-x"] {
+            assert!(looks_like_random_public_name(random), "{random}");
+            assert!(validate_assigned_public_name(random).is_err(), "{random}");
+        }
+        for chosen in ["climate-data", "lmu-open-data", "k3x9v2abc0123", "k3x9v2abc01.x", "data"] {
+            assert!(!looks_like_random_public_name(chosen), "{chosen}");
+            validate_assigned_public_name(chosen).expect(chosen);
+        }
+        assert!(validate_assigned_public_name("Climate").is_err(), "the bucket-name rules hold");
+
+        let doc = |name: &str, by: &str| PublicDoc {
+            name:         name.into(),
+            published_at: 1,
+            published_by: "root".into(),
+            listable:     false,
+            assigned_by:  Some(by.into()),
+        };
+        validate_public_doc(&doc("climate-data", "root")).expect("an assigned name");
+        assert!(validate_public_doc(&doc("k3x9v2abc012", "root")).is_err(), "random shape");
+        assert!(validate_public_doc(&doc("climate-data", " ")).is_err(), "nobody assigned it");
     }
 
     #[test]

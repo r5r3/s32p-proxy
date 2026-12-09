@@ -708,6 +708,7 @@ mod tests {
             },
             public: None,
             public_listable: None,
+            public_assigned: false,
         }
     }
 

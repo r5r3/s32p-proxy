@@ -213,11 +213,20 @@ impl BucketStore for OpenBaoAdmin {
                 outcome = PublicWrite::NotTheirs;
                 return Ok(false);
             }
+            // An operator-assigned name stays assigned while it stays the
+            // name — a listing toggle keeps it; a rotation, which replaces it
+            // with a random one, ends it (design note 2026-12-09).
+            let assigned_by = bucket
+                .public
+                .as_ref()
+                .filter(|cur| cur.name == public_name)
+                .and_then(|cur| cur.assigned_by.clone());
             let new = s32p_directory::PublicDoc {
                 name: public_name.to_string(),
                 published_at: s32p_directory::now_unix(),
                 published_by: published_by.to_string(),
                 listable,
+                assigned_by,
             };
             outcome = match &bucket.public {
                 Some(cur) if cur.name == new.name && cur.listable == new.listable => {

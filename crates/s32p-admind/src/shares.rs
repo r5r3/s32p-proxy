@@ -762,6 +762,7 @@ mod tests {
                 published_at: s32p_directory::now_unix(),
                 published_by: published_by.to_string(),
                 listable,
+                assigned_by: None,
             };
             let outcome = match &bucket.public {
                 Some(cur) if cur.name == new.name && cur.listable == new.listable => {
@@ -817,6 +818,7 @@ mod tests {
                 name_source:     NameSource::Owner,
                 public:          None,
                 public_listable: None,
+                public_assigned: false,
             };
             let shared = |id: &str, name: &str| BucketView {
                 name_source: NameSource::Grant { principal: Principal::Uid { uid } },

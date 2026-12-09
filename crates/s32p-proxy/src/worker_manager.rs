@@ -658,6 +658,7 @@ impl WorkerManager {
             name_source:     NameSource::Public,
             public:          Some(view.public_name.clone()),
             public_listable: Some(view.listable),
+            public_assigned: false,
         }];
         let current = directory_fingerprint(&user, &buckets);
         if current != h.spawn_fingerprint {
@@ -846,6 +847,7 @@ impl WorkerManager {
             name_source:     NameSource::Public,
             public:          Some(view.public_name.clone()),
             public_listable: Some(view.listable),
+            public_assigned: false,
         }];
         let public_name = view.public_name.clone();
         let this = Arc::clone(self);
@@ -1666,6 +1668,7 @@ mod tests {
             },
             public: None,
             public_listable: None,
+            public_assigned: false,
         }
     }
 
@@ -1708,6 +1711,7 @@ mod tests {
             name_source: NameSource::Public,
             public: Some(name.to_string()),
             public_listable: Some(false),
+            public_assigned: false,
         };
         let base = directory_fingerprint(
             &user,

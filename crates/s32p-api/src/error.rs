@@ -239,6 +239,11 @@ pub enum ErrorCode {
     /// random prefix, but the CAS claim says it happened; a retry mints a new
     /// one.
     PublicNameTaken,
+    /// The bucket's public name was assigned by the operators (`s32p-ctl
+    /// bucket publish --name`), so the owner cannot edit it as a suffix.
+    /// Rotating to a random address, the listing switch and unpublishing
+    /// still work (design note 2026-12-09, §17.2).
+    PublicNameAssigned,
 }
 
 impl ErrorCode {
@@ -282,6 +287,7 @@ impl ErrorCode {
         ErrorCode::TooManyShares,
         ErrorCode::OwnBucket,
         ErrorCode::PublicNameTaken,
+        ErrorCode::PublicNameAssigned,
     ];
 
     /// The wire form — the same string serde produces, and the key the SPA's
@@ -323,6 +329,7 @@ impl ErrorCode {
             ErrorCode::TooManyShares => "too_many_shares",
             ErrorCode::OwnBucket => "own_bucket",
             ErrorCode::PublicNameTaken => "public_name_taken",
+            ErrorCode::PublicNameAssigned => "public_name_assigned",
         }
     }
 
@@ -363,7 +370,7 @@ impl ErrorCode {
             }
             ErrorCode::InvalidKeyName | ErrorCode::InvalidScope => StatusCode::BAD_REQUEST,
             ErrorCode::ShareNameTaken | ErrorCode::TooManyShares => StatusCode::CONFLICT,
-            ErrorCode::PublicNameTaken => StatusCode::CONFLICT,
+            ErrorCode::PublicNameTaken | ErrorCode::PublicNameAssigned => StatusCode::CONFLICT,
             ErrorCode::InvalidRecipient | ErrorCode::OwnBucket => StatusCode::UNPROCESSABLE_ENTITY,
         }
     }
@@ -506,10 +513,11 @@ mod tests {
                 | ErrorCode::InvalidRecipient
                 | ErrorCode::TooManyShares
                 | ErrorCode::OwnBucket
-                | ErrorCode::PublicNameTaken => {}
+                | ErrorCode::PublicNameTaken
+                | ErrorCode::PublicNameAssigned => {}
             }
         }
-        assert_eq!(ErrorCode::ALL.len(), 35, "a new variant belongs in ALL too");
+        assert_eq!(ErrorCode::ALL.len(), 36, "a new variant belongs in ALL too");
 
         // No duplicates, and no two variants sharing a wire form.
         let mut seen: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();

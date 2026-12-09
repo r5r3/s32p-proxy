@@ -386,6 +386,9 @@
     copied = "idle";
   });
 
+  /** The operators chose the public name (design note 2026-12-09). */
+  const assigned = $derived(bucket?.public_assigned === true);
+
   /** False only when the proxy has said the switch is off; absent means it
    *  has not said (no channel), and the controls are offered. */
   const publicAllowed = $derived(s3Facts().public_sharing_enabled !== false);
@@ -695,6 +698,9 @@
           <!-- No `server.public_endpoint`: only the path part is known. -->
           <p><code>{publicUrl(s3Facts().endpoint, bucket.public)}</code></p>
         {/if}
+        {#if assigned}
+          <Notice size="small">{t("public.assignedNote")}</Notice>
+        {/if}
 
         <label>
           <input
@@ -710,58 +716,67 @@
         <!-- Everything that changes the address, together and under the one
              warning it shares: the old address stops working. -->
         <h3>{t("public.addressHeading")}</h3>
-        <p class="muted">{t("public.addressWarning")}</p>
-        <!-- The address itself is the form: the fixed part as text, the one
-             editable part as a field sized to its content. What is shown is
-             what saving gives, so there is no separate preview to compare. -->
-        <form class="suffix-form" onsubmit={askRename}>
-          <label for="public-suffix" class:hidden={prefixOnly}>{t("public.suffix")}</label>
-          <div class="row">
-            <div class="composed">
-              <span class="fixed">{addressHead}{bucket.public.slice(0, PREFIX_LEN)}</span>
-              {#if !prefixOnly}
-                <span class="fixed">-</span>
-                <input
-                  id="public-suffix"
-                  bind:value={publicSuffix}
-                  placeholder={bucket.name}
-                  maxlength={63 - PREFIX_LEN - 1}
-                  style:width="{Math.max(publicSuffix.length || bucket.name.length, 4) + 1}ch"
-                  autocapitalize="none"
-                  autocomplete="off"
-                  spellcheck="false"
-                  aria-describedby="public-suffix-hint"
-                />
-              {/if}
-              <span class="fixed">/</span>
+        {#if assigned}
+          <!-- An address the operators chose has no suffix to edit: the one
+               change open to the owner is a random address in its place. -->
+          <p class="muted">{t("public.assignedExplain")}</p>
+          <Button size="small" onclick={() => (confirming = "rotate")} disabled={pubBusy}>
+            {t("public.assignedRotate")}
+          </Button>
+        {:else}
+          <p class="muted">{t("public.addressWarning")}</p>
+          <!-- The address itself is the form: the fixed part as text, the one
+               editable part as a field sized to its content. What is shown is
+               what saving gives, so there is no separate preview to compare. -->
+          <form class="suffix-form" onsubmit={askRename}>
+            <label for="public-suffix" class:hidden={prefixOnly}>{t("public.suffix")}</label>
+            <div class="row">
+              <div class="composed">
+                <span class="fixed">{addressHead}{bucket.public.slice(0, PREFIX_LEN)}</span>
+                {#if !prefixOnly}
+                  <span class="fixed">-</span>
+                  <input
+                    id="public-suffix"
+                    bind:value={publicSuffix}
+                    placeholder={bucket.name}
+                    maxlength={63 - PREFIX_LEN - 1}
+                    style:width="{Math.max(publicSuffix.length || bucket.name.length, 4) + 1}ch"
+                    autocapitalize="none"
+                    autocomplete="off"
+                    spellcheck="false"
+                    aria-describedby="public-suffix-hint"
+                  />
+                {/if}
+                <span class="fixed">/</span>
+              </div>
+              <!-- Primary while a typed suffix is waiting, so an unsaved change
+                   does not look like a saved one. -->
+              <Button
+                type="submit"
+                variant={suffixChangePending ? "primary" : "default"}
+                disabled={pubBusy || !suffixChangePending}
+              >
+                {t("public.suffixSave")}
+              </Button>
             </div>
-            <!-- Primary while a typed suffix is waiting, so an unsaved change
-                 does not look like a saved one. -->
-            <Button
-              type="submit"
-              variant={suffixChangePending ? "primary" : "default"}
-              disabled={pubBusy || !suffixChangePending}
-            >
-              {t("public.suffixSave")}
-            </Button>
-          </div>
-          <label class="choice">
-            <input
-              type="checkbox"
-              bind:checked={prefixOnly}
-              disabled={pubBusy}
-              onchange={prefixOnlyChanged}
-            />
-            {t("public.prefixOnly")}
-          </label>
-          {#if !prefixOnly}
-            <p class="muted hint" id="public-suffix-hint">{t("public.suffixHint")}</p>
-          {/if}
-        </form>
-        <p class="muted">{t("public.rotateExplain")}</p>
-        <Button size="small" onclick={() => (confirming = "rotate")} disabled={pubBusy}>
-          {t("public.rotate")}
-        </Button>
+            <label class="choice">
+              <input
+                type="checkbox"
+                bind:checked={prefixOnly}
+                disabled={pubBusy}
+                onchange={prefixOnlyChanged}
+              />
+              {t("public.prefixOnly")}
+            </label>
+            {#if !prefixOnly}
+              <p class="muted hint" id="public-suffix-hint">{t("public.suffixHint")}</p>
+            {/if}
+          </form>
+          <p class="muted">{t("public.rotateExplain")}</p>
+          <Button size="small" onclick={() => (confirming = "rotate")} disabled={pubBusy}>
+            {t("public.rotate")}
+          </Button>
+        {/if}
 
         <h3>{t("public.privateHeading")}</h3>
         <p class="muted">{t("public.privateExplain")}</p>
@@ -970,17 +985,17 @@
     heading={confirming === "rename"
       ? t("public.renameHeading")
       : confirming === "rotate"
-        ? t("public.rotateHeading")
+        ? (assigned ? t("public.assignedRotateHeading") : t("public.rotateHeading"))
         : t("public.unpublishHeading", { bucket: bucket.name })}
     warning={confirming === "rename"
       ? t("public.renameWarning")
       : confirming === "rotate"
-        ? t("public.rotateWarning")
+        ? (assigned ? t("public.assignedRotateWarning") : t("public.rotateWarning"))
         : t("public.unpublishWarning")}
     confirm={confirming === "rename"
       ? t("public.renameConfirm")
       : confirming === "rotate"
-        ? t("public.rotateConfirm")
+        ? (assigned ? t("public.assignedRotateConfirm") : t("public.rotateConfirm"))
         : t("public.unpublishConfirm")}
     busy={pubBusy}
     problem={confirmProblem}

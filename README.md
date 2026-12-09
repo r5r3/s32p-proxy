@@ -1018,6 +1018,23 @@ s32p-ctl ... bucket acl-set \
   --grant ak:alice_key_1:read_only
 ```
 
+### Public names chosen by the operators
+
+Owners publish their buckets from the portal or `s32p`, under a name that always starts with a random 12-character prefix. That prefix is what keeps an address secret, so a leaked address can be revoked by drawing a new one. For data meant to be public (an open dataset, a website), an operator can assign a name without the prefix:
+
+```bash
+s32p-ctl ... bucket publish --bucket-id bkt-climate --name climate-data [--listable | --no-listable] [--by ops-alice]
+s32p-ctl ... bucket unpublish --bucket-id bkt-climate
+s32p-ctl ... bucket ls --public      # last column: "assigned by <who>" or "random"
+```
+
+- **Not a secret:** anyone can guess or find such a name. With `--listable`, every object name in the bucket is visible to everyone.
+- **Name rules:** it must be a valid bucket name, unique across the site. It must not look like a random name (12 letters or digits, alone or before a dash), so the two kinds can never be confused.
+- **Who is recorded:** `--by` defaults to `$SUDO_USER`, then `$USER`. It's stored on the bucket next to `published_by`.
+- **What the owner can still do:** turn listing on or off, unpublish, or replace the name with a random one (`<random prefix>-climate-data`). That last step takes the guessable address away without an operator. The owner can't edit the name itself; that answer is `public_name_assigned`.
+- **When the proxy notices:** `s32p-ctl` doesn't talk to the proxy. A new name is served within seconds. A name that was replaced or withdrawn keeps being served until the proxy's cache entry for it expires (`auth.cache.buckets_ttl_secs`, 30 s by default), or until the proxy restarts.
+- **Owner needed:** the bucket must have an owner, because the proxy serves a public bucket as its owner. A bucket without one is refused (`bucket set-owner` first).
+
 ### Browse roots
 
 A browse root is a directory people may browse from in the admin API, and register buckets beneath. Roots are stored apart from buckets and never become S3 buckets: nothing on the data path reads them. Browsing and registration themselves are still being built; until they land, roots are only stored and listed.

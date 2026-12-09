@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 /// Fixed, not stored: [`split_public_name`] recovers the suffix by cutting at
 /// this length plus the dash, so a name written by this build always splits
 /// back into its two halves.
-pub const PUBLIC_PREFIX_LEN: usize = 12;
+pub const PUBLIC_PREFIX_LEN: usize = s32p_directory::PUBLIC_PREFIX_LEN;
 
 /// `POST /v1/buckets/{id}/public`: publish one of the caller's own buckets.
 ///

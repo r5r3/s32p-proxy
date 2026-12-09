@@ -147,6 +147,7 @@ mod tests {
             name_source:     NameSource::Owner,
             public:          None,
             public_listable: None,
+            public_assigned: false,
         }
     }
 

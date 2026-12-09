@@ -15,10 +15,11 @@ pub use directory::{
     },
     layout,
     layout::{
-        DirectoryLayout, IndexDoc, KeyIndexDoc, check_owned_names_unique,
-        check_public_names_unique, inherit_acl_created_at, normalize_acl, owned_name_conflicts,
-        principal_key, public_name_conflicts, validate_access_key, validate_acl,
-        validate_bucket_id, validate_bucket_name, validate_principal, validate_public_doc,
+        DirectoryLayout, IndexDoc, KeyIndexDoc, PUBLIC_PREFIX_LEN, check_owned_names_unique,
+        check_public_names_unique, inherit_acl_created_at, looks_like_random_public_name,
+        normalize_acl, owned_name_conflicts, principal_key, public_name_conflicts,
+        validate_access_key, validate_acl, validate_assigned_public_name, validate_bucket_id,
+        validate_bucket_name, validate_principal, validate_public_doc,
     },
     openbao, posix_groups, posix_users, resolve,
     resolve::{

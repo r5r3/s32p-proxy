@@ -77,7 +77,13 @@ def portal(tmp_path_factory):
 def stocked(tmp_path_factory):
     """The portal over a real directory, which is what issuing a key needs."""
     root = tmp_path_factory.mktemp("portal-browser-keys") / "stack"
-    with Stack(root=root, level="directory") as stack:
+    # Every test here signs in as the same person within seconds; the
+    # per-uid rate is not what they are about.
+    with Stack(
+        root=root,
+        level="directory",
+        admind_auth={"rate_limit": {"per_uid": {"per_minute": 1200}}},
+    ) as stack:
         if not stack.frontend_is_built:
             pytest.skip("the portal is serving no SPA; see the `portal` fixture")
         yield stack
@@ -444,6 +450,52 @@ def test_a_key_is_created_through_the_pages_and_its_secret_shown_once(
     # And the key it issued is a key this person holds.
     page.goto(at(stocked, "/profile"))
     expect(page.get_by_role("heading", name=name)).to_be_visible()
+
+
+def test_an_address_the_operators_assigned_offers_only_a_random_one_instead(
+    page: Page, stocked: Stack
+):
+    """A name from `s32p-ctl bucket publish --name` (design note 2026-12-09)
+    has no suffix to edit. The page says the address is guessable, offers no
+    suffix form, and its one address change is a random name in its place —
+    which then ends in the assigned name and is the owner's to edit."""
+    path = stocked.root / "buckets" / "browser-assigned"
+    path.mkdir(parents=True, exist_ok=True)
+    stocked.directory.add_bucket(
+        Bucket(
+            name="browser-assigned",
+            data_path=path,
+            grants=(Grant("uid", str(stocked.me.pw_uid), "read_write"),),
+            bucket_id="bkt-browser-assigned",
+            owner_uid=stocked.me.pw_uid,
+        )
+    )
+    stocked.directory.publish("bkt-browser-assigned", "open-climate", by="ops")
+
+    sign_in(page, stocked)
+    page.goto(at(stocked, "/buckets/bkt-browser-assigned"))
+    expect(page.get_by_role("heading", name="Public access")).to_be_visible()
+    address = page.locator("#public-access code").first
+    expect(address).to_contain_text("open-climate/")
+    expect(page.get_by_text("Your site's operators assigned this address")).to_be_visible()
+    expect(page.get_by_label("Public name ends with")).to_have_count(0)
+    expect(page.get_by_role("button", name="Rotate the prefix…")).to_have_count(0)
+
+    page.get_by_role("button", name="Use a random address…").click()
+    confirm = page.get_by_role("dialog")
+    expect(confirm.get_by_text("Only your site's operators can give it back")).to_be_visible()
+    confirm.get_by_role("button", name="Use a random address", exact=True).click()
+    expect(page.get_by_role("dialog")).to_have_count(0)
+
+    expect(address).to_have_text(re.compile(r"[a-z0-9]{12}-open-climate/(?:<key>)?\s*$"))
+    expect(page.get_by_text("Your site's operators assigned this address")).to_have_count(0)
+    expect(page.get_by_label("Public name ends with")).to_have_value("open-climate")
+
+    page.get_by_role("button", name="Make it private again…").click()
+    page.get_by_role("dialog").get_by_role(
+        "button", name="Make it private", exact=True
+    ).click()
+    expect(page.get_by_text("This bucket is private")).to_be_visible()
 
 
 def test_a_bucket_is_unregistered_through_the_pages_and_says_what_stayed(

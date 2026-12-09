@@ -39,6 +39,10 @@ export type BucketEntry = {
   /** Whether the publication lets anonymous callers list the keys
    *  (§17.10 Q11); only for a bucket the caller owns, like `public`. */
   public_listable?: boolean;
+  /** The operators assigned the public name (`s32p-ctl bucket publish
+   *  --name`): guessable, and not editable — only rotated to a random one.
+   *  Only for a bucket the caller owns; absent means `false`. */
+  public_assigned?: boolean;
   name_source: NameSource;
 };
 

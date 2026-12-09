@@ -20,7 +20,7 @@
     "heading": "Für Ihr Konto nicht verfügbar",
     "signedInAs": "Sie haben sich erfolgreich als {username} angemeldet.",
     "body": "Der S3-Zugang ist für Ihr Konto nicht freigeschaltet.",
-    "hint": "Fragen Sie beim Betrieb Ihres Speichers nach, was für die Nutzung nötig ist.",
+    "hint": "Fragen Sie bei der Systemadministration Ihres Speichers nach, was für die Nutzung nötig ist.",
     "back": "Zurück zur Anmeldung"
   },
   "notFound": {
@@ -70,6 +70,7 @@
     "too_many_requests": "Sie senden mehr Anfragen, als dieser Dienst erlaubt. Bitte warten Sie {seconds, plural, one {# Sekunde} other {# Sekunden}}.",
     "share_name_taken": "Auf der anderen Seite gibt es bereits einen Bucket mit diesem Namen. Teilen Sie ihn unter einem anderen Namen.",
     "public_name_taken": "Dieser öffentliche Name war bereits vergeben — ein erneuter Versuch erzeugt einen anderen.",
+    "public_name_assigned": "Diesen öffentlichen Namen hat die Systemadministration vergeben; Sie können ihn nicht ändern, nur durch eine zufällige Adresse ersetzen.",
     "invalid_recipient": "Damit lässt sich dieser Bucket nicht teilen: möglich sind Personen, die sich an diesem Dienst anmelden können, und Gruppen, die Ihre Einrichtung zum Teilen zulässt.",
     "too_many_shares": "Dieser Bucket ist mit so vielen Stellen geteilt, wie möglich ist. Mit einer Gruppe zu teilen ist hier meist der bessere Weg.",
     "own_bucket": "Dieser Bucket gehört bereits Ihnen. Benennen Sie ihn um, statt ihn mit sich selbst zu teilen.",
@@ -131,7 +132,7 @@
       "active": "Aktiv",
       "disabled": "Deaktiviert"
     },
-    "disabledNote": "S3 weist diesen Schlüssel ab. Ein Betreiber hat ihn deaktiviert, oder der Lauf, der bei der Schließung eines Kontos stattfindet; fragen Sie Ihren Betreiber.",
+    "disabledNote": "S3 weist diesen Schlüssel ab. Die Systemadministration hat ihn deaktiviert, oder der Lauf, der bei der Schließung eines Kontos stattfindet; fragen Sie Ihre Systemadministration.",
     "create": "Weiteren Schlüssel erstellen",
     "createHeading": "Weiteren Zugangsschlüssel erstellen",
     "createExplain": "Mit einem zweiten Schlüssel können Sie Ihre Clients nacheinander umstellen. Einem vorhandenen Schlüssel ein neues Geheimnis zu geben ändert ihn dagegen für alle Clients auf einmal.",
@@ -219,7 +220,7 @@
     "heading": "Durchsuchen und registrieren",
     "jump": "Zu einem Pfad springen",
     "go": "Los",
-    "noRoots": "Es gibt nichts, was Sie durchsuchen dürfen. Fragen Sie Ihren Betreiber nach einer Browse-Berechtigung.",
+    "noRoots": "Es gibt nichts, was Sie durchsuchen dürfen. Fragen Sie Ihre Systemadministration nach einer Browse-Berechtigung.",
     "noRegisterHere": "In diesem Verzeichnis lässt sich nichts als Bucket registrieren.",
     "empty": "Dieses Verzeichnis ist leer.",
     "more": "Mehr anzeigen",
@@ -363,6 +364,12 @@
     "isPublic": "Jede Person im Internet kann die Objekte dieses Buckets lesen, ohne sich anzumelden.",
     "renameWarning": "Die bisherige Adresse funktioniert danach nicht mehr — auch in Links und Skripten, die schon verteilt sind. Das Präfix bleibt: Ändern Sie den Namen zurück, gilt die alte Adresse wieder.",
     "rotateWarning": "Die bisherige Adresse funktioniert danach nicht mehr — auch in Links und Skripten, die schon verteilt sind. Das alte Präfix kommt nicht zurück; das lässt sich nicht rückgängig machen.",
+    "assignedNote": "Diese Adresse hat die Systemadministration für Sie vergeben. Sie ist nicht geheim: Jede Person kann sie erraten oder finden.",
+    "assignedExplain": "Den Namen können Sie nicht ändern. Sie können ihn aber durch eine zufällige, nicht zu erratende Adresse ersetzen, die mit dem bisherigen Namen endet — etwa, wenn der Bucket nicht mehr für alle auffindbar sein soll.",
+    "assignedRotate": "Zufällige Adresse verwenden…",
+    "assignedRotateHeading": "Zufällige Adresse verwenden?",
+    "assignedRotateWarning": "Die vergebene Adresse funktioniert danach nicht mehr — auch in Links und Skripten, die schon verteilt sind. Zurück bekommen Sie sie nur über die Systemadministration.",
+    "assignedRotateConfirm": "Zufällige Adresse verwenden",
     "listingHeading": "Auflisten für {bucket} erlauben?",
     "listingWarning": "Jede Person mit der öffentlichen Adresse sieht dann die Namen aller Objekte in diesem Bucket — auch solcher, deren Adresse Sie nie weitergegeben haben."
   },

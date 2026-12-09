@@ -63,6 +63,14 @@ pub struct BucketEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_listable: Option<bool>,
 
+    /// Whether the public name was assigned by the operators (`s32p-ctl
+    /// bucket publish --name`) rather than composed from a random prefix
+    /// (design note 2026-12-09). Such a name is guessable and the owner cannot
+    /// edit it, only rotate it to a random one. **Only for buckets the caller
+    /// owns**; `false` (and absent on the wire) otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public_assigned: bool,
+
     pub name_source: NameSource,
 }
 
@@ -134,6 +142,7 @@ impl BucketsResponse {
                     data_path: owned.then(|| v.data_path.clone()),
                     public: owned.then(|| v.public.clone()).flatten(),
                     public_listable: owned.then_some(v.public_listable).flatten(),
+                    public_assigned: owned && v.public_assigned,
                     name_source: v.name_source.clone(),
                 }
             })
@@ -194,6 +203,7 @@ mod tests {
             name_source: source,
             public: None,
             public_listable: None,
+            public_assigned: false,
         }
     }
 

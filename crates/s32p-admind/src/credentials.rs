@@ -801,6 +801,7 @@ mod tests {
                 name_source:     s32p_directory::NameSource::Owner,
                 public:          None,
                 public_listable: None,
+                public_assigned: false,
             };
             let hidden = s32p_directory::Shadowed {
                 bucket_id:   "b-3".into(),

@@ -303,6 +303,11 @@ class Stack:
     #: edge rate limit's ceiling, say, which is 30 a minute and would take a
     #: test a minute to reach.
     webui_config: dict | None = None
+    #: Merged into the `auth` block of the generated admind config, key by key,
+    #: for the same kind of test: the browser tests all run as one uid, in a
+    #: burst, and spend the per-uid request rate (120 a minute) a person at a
+    #: portal never comes near.
+    admind_auth: dict | None = None
     #: `public_sharing.enabled` in the generated proxy config (§17.7): the dev
     #: stack serves published buckets anonymously unless `--no-public` says
     #: otherwise. The portal learns the switch from the proxy over the channel
@@ -584,6 +589,8 @@ class Stack:
 
     def start_admind(self, pki) -> None:
         extra: dict = {"auth": {"required_group": self.required_group}}
+        if self.admind_auth:
+            extra["auth"].update(self.admind_auth)
         if self.ldap is not None:
             extra["ldap"] = self.ldap.config()
         else:
