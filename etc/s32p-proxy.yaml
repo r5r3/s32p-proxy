@@ -163,7 +163,7 @@ workers:
 # Omit to disable.
 # admind_channel:
 #   socket: "/run/s32p/admind.sock"
-#   group: "s32p-admind"
+#   group: "s32p-admin"
 
 routing:
   class_map:
