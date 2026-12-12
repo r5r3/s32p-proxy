@@ -36,6 +36,17 @@
 //! is refused like an unknown key, but without a directory lookup: no directory
 //! key may have a token's shape (`layout::validate_new_access_key`).
 //!
+//! # Service credentials
+//!
+//! A key of kind `service` — the web UI backend's — is verified by [`verify`]
+//! like any other, because login takes it as the relaying agent's signature
+//! (`crate::login`). Everywhere else, [`authenticate`] refuses it as an unknown
+//! key: it is an operator's credential under some uid, and acting as that uid
+//! — registering, sharing, issuing keys — is not what it exists for. The proxy
+//! refuses it on the S3 listener for the same reason. So a stolen service
+//! credential opens relayed logins, which still need a person's password, and
+//! nothing more.
+//!
 //! # Failed authentications
 //!
 //! The lookup cap protects the directory, not this service: a flood of invented
@@ -232,6 +243,20 @@ pub async fn authenticate(
         Ok(verified) => verified,
         Err(refused) => return refused,
     };
+    // A service credential relays logins and does nothing else: see the module
+    // docs. Answered as an unknown key is, and not counted against the source —
+    // the signature was good, and the source is the web UI's host, which every
+    // portal user shares.
+    if who.service {
+        tracing::warn!(
+            access_key = %who.access_key,
+            username = %who.username,
+            uid = who.uid,
+            path = parts.uri.path(),
+            "refusing a service credential outside login: it authenticates nothing else"
+        );
+        return reply(ErrorCode::InvalidCredentials);
+    }
     parts.extensions.insert(who.clone());
     let mut response = next.run(Request::from_parts(parts, Body::from(body))).await;
     response.extensions_mut().insert(who);
@@ -338,6 +363,19 @@ pub async fn verify(
                         uid = user.uid,
                         disabled_at = user.disabled_at,
                         "refusing an authentication with a disabled access key"
+                    );
+                    (None, DECOY_SECRET.to_string())
+                }
+                // A kind a newer build wrote: neither a person's key nor the
+                // web UI's, so nothing this build may let it do — refused the
+                // way a disabled one is, on login as everywhere else.
+                Some(user) if !user.kind.is_long_term() && user.kind != KeyKind::Service => {
+                    tracing::warn!(
+                        access_key = %auth.access_key,
+                        username = %user.username,
+                        uid = user.uid,
+                        kind = user.kind.as_str(),
+                        "refusing an authentication with a key of a kind this build does not know"
                     );
                     (None, DECOY_SECRET.to_string())
                 }

@@ -467,6 +467,9 @@ mod tests {
     /// A long-term key in the test directory, of uid 4242 — alice's uid.
     const KEY: &str = "KNOWNKEY";
     const KEY_SECRET: &str = "known-secret"; // a test fixture, not a real secret
+    /// The web UI backend's credential: a service key.
+    const WEBUI_KEY: &str = "WEBUIKEY";
+    const WEBUI_SECRET: &str = "webui-secret"; // a test fixture, not a real secret
 
     /// Every password is `right`. Counts the passwords it is asked to check.
     #[derive(Default)]
@@ -548,7 +551,10 @@ mod tests {
 
     fn service_with(setup: Setup) -> Service {
         let yaml = "version: 1\nusers:\n  - access_key: KNOWNKEY\n    secret_key: known-secret\n    \
-                    username: someone\n    uid: 4242\n    gid: 4242\nbuckets: []\n";
+                    username: someone\n    uid: 4242\n    gid: 4242\n  \
+                    - access_key: WEBUIKEY\n    secret_key: webui-secret\n    \
+                    username: portal\n    uid: 4747\n    gid: 4747\n    kind: service\n\
+                    buckets: []\n";
         let dir = Arc::new(s32p_directory::yaml::YamlDirectory::from_str(yaml).unwrap());
         let tokens = Arc::new(PortalTokens::new(&setup.tokens));
         let provider = Arc::new(setup.provider);
@@ -835,6 +841,42 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         let token: LoginResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(token.username, "alice", "the signer is not who logs in");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_service_key_relays_a_login_and_authenticates_nothing_else() {
+        let service = service();
+        let login = body("alice", "right");
+        let request = signed("POST", paths::LOGIN, login.as_bytes(), WEBUI_KEY, WEBUI_SECRET);
+        let (status, body) = call(&service.router, request).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let token: LoginResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(token.username, "alice");
+        assert!(service.tokens.get(&token.access_key).unwrap().meta.relayed, "a relayed token");
+        assert!(authenticates(&service, &token).await, "alice's token is alice's to use");
+
+        // Signed by the service key itself, every other route answers as an
+        // unknown key would — the fallback, which a real caller is told
+        // `not_found` by, and logout, which sits behind authentication too.
+        for (method, path) in [("GET", "/v1/nope"), ("GET", "/v1/buckets"), ("POST", paths::LOGOUT)]
+        {
+            let request = signed(method, path, b"", WEBUI_KEY, WEBUI_SECRET);
+            let answered = call(&service.router, request).await;
+            assert_eq!(
+                answered,
+                (StatusCode::UNAUTHORIZED, code(ErrorCode::InvalidCredentials)),
+                "{method} {path}"
+            );
+        }
+
+        // Refusing it spends nothing: the web UI's host is every portal user's
+        // source, and a misconfigured relay must not lock them out.
+        let limited = service_with(Setup { limits: per_minute(1), ..Setup::default() });
+        for _ in 0..3 {
+            let request = signed("GET", "/v1/nope", b"", WEBUI_KEY, WEBUI_SECRET);
+            assert_eq!(call(&limited.router, request).await.0, StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(attempt(&limited, "alice", "right").await.0, StatusCode::OK);
     }
 
     #[tokio::test(start_paused = true)]

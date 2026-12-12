@@ -464,11 +464,15 @@ impl WorkerManager {
                 // way a deleted one is (§10.9). The request path refuses it
                 // anyway, so this is about the worker still running for it:
                 // nothing new may be served through it while it drains.
-                Ok(Some(u)) if u.disabled_at.is_some() => {
+                // So is one that has become a service credential: the request
+                // path refuses those as well.
+                Ok(Some(u)) if u.disabled_at.is_some() || !u.kind.is_long_term() => {
                     tracing::warn!(
                         access_key = key.access_key.as_str(),
                         profile = key.profile.as_str(),
-                        "access key is disabled; retiring worker"
+                        kind = u.kind.as_str(),
+                        disabled = u.disabled_at.is_some(),
+                        "access key is disabled or not a person's; retiring worker"
                     );
                     self.retire_worker(&key, h, grace).await;
                     continue;

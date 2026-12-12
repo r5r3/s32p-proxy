@@ -917,6 +917,29 @@ s32p-ctl ... user add \
   --gid 1001
 ```
 
+The web UI backend's own credential is a **service key**, made with
+`--service`:
+
+```bash
+s32p-ctl ... user add --service --access-key s32p-webui \
+  --username s32p-webui --uid <uid> --gid <gid>
+```
+
+It signs the portal's login relay to `s32p-admind`, which is what lets a
+portal login use the *recently confirmed* window
+(`auth.portal_tokens.confirm_window_secs`), and it does nothing else:
+
+- the proxy refuses it on the S3 listener, exactly as it refuses an unknown
+  key;
+- `s32p-admind` refuses it on every route but `POST /v1/auth/login`;
+- it is never listed or managed as a key of the person its uid belongs to —
+  only `s32p-ctl` manages it.
+
+So a service key stolen from the portal host opens relayed logins, which still
+need a person's password, and reaches no data. Give it a uid of its own anyway,
+one that owns nothing and is in no group that does, and list that account in
+admind's `auth.never_login`.
+
 Remove a user (optionally scrubs their `access_key` from bucket ACLs):
 
 ```bash

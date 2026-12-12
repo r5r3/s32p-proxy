@@ -93,11 +93,13 @@ impl UserDoc {
 /// **Open by design**: a kind this build does not know is kept as
 /// [`KeyKind::Other`] rather than refused. The field is part of `UserDoc`, so a
 /// kind a newer build writes would otherwise make the whole document
-/// unreadable — and a document that cannot be read is a key that cannot be
-/// used, on the S3 path as much as here. An unknown kind is *not* a person's
-/// key, which is the safe side of the one decision the field drives
-/// (`owned_by`): the key keeps working, and nobody but an operator may manage
-/// it.
+/// unreadable, and an older build rewriting it — a rotation, a scope — could
+/// not keep it. Read is not accepted, though: **only a person's key
+/// authenticates**. The proxy refuses every other kind on the S3 listener, and
+/// `s32p-admind` accepts a [`KeyKind::Service`] key only as the relaying
+/// agent's signature on a login and refuses an unknown kind outright — what a
+/// kind this build has never heard of may do is not its to guess. Nor is an
+/// unknown kind a person's to manage (`owned_by`): only an operator may.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum KeyKind {
     /// A person's own key, which they may list, create, rotate and delete
@@ -105,7 +107,9 @@ pub enum KeyKind {
     #[default]
     LongTerm,
     /// A service's credential, such as the web UI backend's. An operator's to
-    /// manage: never listed or managed as one of a person's keys.
+    /// manage: never listed or managed as one of a person's keys. It signs the
+    /// web UI's login relay and nothing else: refused on the S3 listener and on
+    /// every other route of `s32p-admind`.
     Service,
     /// A kind written by a build newer than this one, kept exactly as it was
     /// read so that an older build rewriting the document — a rotation, a

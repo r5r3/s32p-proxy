@@ -720,6 +720,36 @@ impl ProxyHttp for S3ProxyApp {
             .await?;
             return Ok(true);
         }
+        // Only a person's key reaches S3. A service credential — the web UI
+        // backend's — exists to relay logins to `s32p-admind` and is refused
+        // here exactly as an unknown key is, so that stealing it off the portal
+        // host is not a way into the data its uid can read. A kind written by a
+        // newer build is refused too: what it may do is not this build's to
+        // guess. Here rather than at the lookup, so that a session minted before
+        // the key became one dies with it, as a disabled key's does.
+        if !user.kind.is_long_term() {
+            tracing::warn!(
+                access_key = access_key.as_str(),
+                username = user.username.as_str(),
+                uid = user.uid,
+                kind = user.kind.as_str(),
+                "refusing an S3 request signed with a key that is not a person's: a service \
+                 credential authenticates nothing on this listener"
+            );
+            if session_validated {
+                self.sessions.invalidate(&access_key);
+            }
+            responses::respond_s3_error(
+                session,
+                StatusCode::FORBIDDEN,
+                responses::error_code::INVALID_ACCESS_KEY_ID,
+                "unknown access key",
+                Some(req.uri.path()),
+                None,
+            )
+            .await?;
+            return Ok(true);
+        }
         ctx.set_user(&user);
         ctx.session_validated = session_validated;
 
