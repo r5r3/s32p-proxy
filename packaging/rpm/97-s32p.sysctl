@@ -1,0 +1,3 @@
+# s32p-gateway uses io_uring. The value can only be raised at runtime, never
+# lowered: if it is non-zero now, a reboot is needed for this to take effect.
+kernel.io_uring_disabled = 0

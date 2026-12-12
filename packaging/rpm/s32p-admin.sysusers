@@ -1,0 +1,5 @@
+# The account s32p-admind runs as. It holds the OpenBao write role, so it is a
+# system account of its own: no shell, no home, no login. Its group is also the
+# group of the proxy's admind socket (`admind_channel.group` in
+# s32p-proxy.yaml), which must hold this account and nothing else.
+u s32p-admin - "s32p admin API (s32p-admind)" - /sbin/nologin

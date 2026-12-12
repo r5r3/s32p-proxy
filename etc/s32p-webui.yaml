@@ -49,21 +49,10 @@ theme:
   # `.html` is never served from here.
   #dir: /etc/s32p/theme
 
-s3:
-  # Where this site's S3 clients point, and the region they sign for — the
-  # proxy's public address and its `server.region`. Nothing here connects to
-  # it: it is what the "secret issued" page pastes into an rclone or aws-cli
-  # configuration, which the user would otherwise assemble by hand from a wiki
-  # page.
-  #
-  # Unset, that page says so and names what to ask an operator for, which is
-  # better than a snippet that looks ready and is not.
-  #endpoint: "https://s3.example.org"
-  region: us-east-1
-  # How long a registration or a share takes to reach S3 clients: the proxy's
-  # directory cache TTL plus its reconcile interval. Unset, the pages say it
-  # takes a short while rather than inventing a number.
-  #propagation_secs: 90
+# The S3 endpoint, region and propagation delay the portal shows are not
+# configured here: admind asks the proxy for them over its channel, so they
+# cannot drift from what the proxy actually uses (`server.public_endpoint`,
+# `server.region` in s32p-proxy.yaml).
 
 admin_api:
   url: "https://admin.example.org:8081"
@@ -71,9 +60,12 @@ admin_api:
   # there is no option to skip verification — on the link that carries every
   # user's password, there must not be one.
   ca_file: /etc/pki/tls/certs/site-ca.pem
-  # The service credential (design §3.1). Optional, and both or neither: it
-  # signs the login relay so that the audit trail tells a portal login from a
-  # `s32p login`. Without it the portal still works; that distinction is what
-  # is lost, and the service says so at startup.
+  # The service credential (design §3.1): a key made with `s32p-ctl user add
+  # --service`. Both or neither. It signs the login relay, so the audit trail
+  # tells a portal login from a `s32p login`, and only a relayed login may use
+  # the "recently confirmed" window (admind's confirm_window_secs). Without it
+  # the portal still works, asks for the password every time, and says so at
+  # startup. It authenticates nothing but that relay: the proxy and admind's
+  # other routes refuse it.
   access_key_file: /etc/s32p/webui.access-key
   secret_key_file: /etc/s32p/webui.secret-key   # owner-only (0600)

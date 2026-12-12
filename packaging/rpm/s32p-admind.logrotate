@@ -1,0 +1,9 @@
+/var/log/s32p/admind.log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}

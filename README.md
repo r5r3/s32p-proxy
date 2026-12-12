@@ -1198,6 +1198,43 @@ files with Node's own test runner and its native type stripping — no test
 framework and no dependency — over the modules that are decisions rather than
 markup.
 
+### RPM packages
+
+```bash
+scripts/build-rpms.sh                # all packages, Lustre variant included
+scripts/build-rpms.sh --no-lustre    # without s32p-proxy-lustre
+```
+
+The packages land in `target/rpm/RPMS/x86_64/`. Every binary is built with the
+`dist` profile, for **x86-64-v3** (AVX2, Haswell/Zen and later), and not with
+`perf`, which targets the CPU that builds it. aws-lc, the TLS library, also
+contains AVX-512 code, which it uses only on CPUs that have it.
+
+| Package | Contents | Where |
+| --- | --- | --- |
+| `s32p-proxy` | `s32p-proxy`, `s32p-gateway`, `restricted-exec`, unit, logrotate, sysctl for io_uring | the S3 host |
+| `s32p-proxy-lustre` | the same, the gateway linked against `liblustreapi` | the S3 host, if it is a Lustre client |
+| `s32p-admind` | `s32p-admind`, unit, the `s32p-admin` account | the S3 host |
+| `s32p-webui` | `s32p-webui` with its frontend compiled in, unit, the `s32p-webui` account | the portal host |
+| `s32p-ctl` | operator CLI | wherever operators work |
+| `s32p-cli` | `s32p`, the user CLI | login nodes |
+
+The two proxy packages conflict with each other, and both provide
+`s32p-proxy-server`. Switch between them with `dnf swap`. The packages install
+the binaries to `/usr/bin` and the units to `/usr/lib/systemd/system`. They
+ship the example configurations under `/usr/share/doc`, but write nothing in
+`/etc/s32p`: that is configuration management's job, as are enabling and
+restarting the services. The packages do neither, so an upgrade does not sign
+everybody out of the portal behind your back.
+
+Build on the oldest EL release you deploy to, because the binaries link
+against the build host's glibc. The script needs the toolchain in
+`rust-toolchain.toml`, pixi, `rpm-build` and `systemd-rpm-macros`. For the
+Lustre variant it also needs `lustre-devel`, ideally from the same Lustre
+release as the clients. It refuses a working tree with uncommitted changes
+unless given `--allow-dirty`. The release number is `1` for a commit tagged
+`v<version>` and `0.<date>git<commit>` otherwise.
+
 ---
 
 ## Running (development)

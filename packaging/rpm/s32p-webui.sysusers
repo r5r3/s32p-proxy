@@ -1,0 +1,3 @@
+# The account s32p-webui runs as: its own, not admind's, so that a compromise
+# of the portal does not reach the OpenBao write role.
+u s32p-webui - "s32p self-service portal (s32p-webui)" - /sbin/nologin

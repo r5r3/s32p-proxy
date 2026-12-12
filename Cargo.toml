@@ -68,6 +68,18 @@ uuid = { version = "1", features = ["v4"] }
 [profile.release]
 panic = "abort"
 
+# What the RPMs are built with (`scripts/build-rpms.sh`). `perf` below is tuned
+# to the CPU that builds it (`target-cpu=native`), which is right for a binary
+# built where it runs and wrong for a package: one built on a newer CPU may use
+# instructions a deployment host lacks and die with SIGILL. x86-64-v3 (AVX2,
+# BMI2, FMA — Haswell and later, Zen and later) is the fixed level instead.
+[profile.dist]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
 [profile.perf]
 rustflags = ["-C", "target-cpu=native"]
 inherits = "release"
