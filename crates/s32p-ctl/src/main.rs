@@ -6,8 +6,8 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use s32p_admin::{
-    ADMIN_ROLE, ADMIND_ROLE, OpenBaoAdmin, PROXY_ROLE, RoleCidrs, SecretIdInfo, StaleKeyReason,
-    StaleReason,
+    ADMIN_ROLE, ADMIND_ROLE, AppRoleCredentials, HOST_METADATA_KEY, OpenBaoAdmin, PROXY_ROLE,
+    RoleCidrs, SecretIdBinding, SecretIdInfo, SetupPlan, SetupRoles, StaleKeyReason, StaleReason,
     yaml::{
         DirectoryFileV1, load_directory_yaml_file, parse_directory_yaml_str,
         render_directory_yaml_string, save_directory_yaml_file,
@@ -62,6 +62,20 @@ struct Cli {
 
     #[command(subcommand)]
     cmd: Cmd,
+
+    /// The AppRole file names the --config file gives, for `setup` to write.
+    #[arg(skip)]
+    config_files: ConfigFiles,
+}
+
+/// The AppRole files an s32p-proxy config names: the proxy's own pair and the
+/// admin pair s32p-ctl logs in with.
+#[derive(Debug, Default, Clone)]
+struct ConfigFiles {
+    proxy_role_id:   Option<PathBuf>,
+    proxy_secret_id: Option<PathBuf>,
+    admin_role_id:   Option<PathBuf>,
+    admin_secret_id: Option<PathBuf>,
 }
 
 /* ------------------- subset of s32p-proxy YAML, for --config ------------------- */
@@ -132,6 +146,12 @@ fn apply_config_defaults(cli: &mut Cli) -> Result<()> {
     }
 
     if let Some(o) = &cfg.auth.openbao {
+        cli.config_files = ConfigFiles {
+            proxy_role_id:   o.role_id_file.as_ref().map(PathBuf::from),
+            proxy_secret_id: o.secret_id_file.as_ref().map(PathBuf::from),
+            admin_role_id:   o.admin_role_id_file.as_ref().map(PathBuf::from),
+            admin_secret_id: o.admin_secret_id_file.as_ref().map(PathBuf::from),
+        };
         if cli.openbao.address.is_none() {
             cli.openbao.address = o.address.clone();
         }
@@ -166,7 +186,7 @@ enum Cmd {
     ///   s32p-admin (write, for s32p-ctl) and s32p-admind (write), optionally bound
     ///   to source addresses, and issue one new secret id for each
     /// - yaml: create an empty directory.yaml skeleton
-    Setup(SetupArgs),
+    Setup(Box<SetupArgs>),
 
     #[command(subcommand)]
     /// List and revoke the AppRoles' secret ids (OpenBao only).
@@ -429,6 +449,22 @@ async fn openbao_admin(conn: &OpenBaoConnArgs) -> Result<OpenBaoAdmin> {
 
 #[derive(Args, Debug)]
 struct SetupArgs {
+    /// The roles to set up; repeat for several. Default: all three. A role left
+    /// out keeps its policy, binding and secret ids, and gets no new secret id.
+    #[arg(long, value_enum)]
+    role: Vec<RoleArg>,
+
+    /// s32p-admind's config, e.g. /etc/s32p/admind.yaml: its
+    /// `openbao.role_id_file` and `secret_id_file` are where the s32p-admind
+    /// IDs are written (unless --admind-*-file says otherwise). Its OpenBao
+    /// address, KV mount, prefix and AppRole mount must match this setup's.
+    ///
+    /// The proxy's and s32p-ctl's files come from --config the same way:
+    /// `auth.openbao.role_id_file` / `secret_id_file` and `admin_role_id_file`
+    /// / `admin_secret_id_file`.
+    #[arg(long)]
+    admind_config: Option<PathBuf>,
+
     /// For OpenBao: write proxy role_id to file
     #[arg(long)]
     proxy_role_id_file:   Option<PathBuf>,
@@ -469,12 +505,46 @@ struct SetupArgs {
     /// As --cidr, for s32p-admind only; takes precedence over --cidr.
     #[arg(long, value_delimiter = ',')]
     admind_cidr: Vec<String>,
+
+    /// Bind the secret ids this run issues, not only their roles: a login with
+    /// one, and the token it returns, are accepted from these addresses only.
+    /// Give the address of the host the files are for, so that its secret ids
+    /// are useless anywhere else, even on another host the role admits.
+    /// OpenBao requires them to lie within each role's binding.
+    #[arg(long, value_delimiter = ',')]
+    secret_cidr: Vec<String>,
+
+    /// The host the new secret ids are for, recorded with each of them (as
+    /// `s32p_host`) so that `secret-id prune --this-host` on that host touches
+    /// its own and no other host's. Default: this machine's name. Pass it when
+    /// running setup for another host.
+    #[arg(long)]
+    host: Option<String>,
 }
 
 impl SetupArgs {
-    /// The binding for each role: its own option, else --cidr, else none.
-    fn role_cidrs(&self) -> Result<RoleCidrs> {
-        let pick = |own: &[String]| -> Result<Option<Vec<String>>> {
+    /// The roles named with --role, or all three.
+    fn roles(&self) -> SetupRoles {
+        if self.role.is_empty() {
+            return SetupRoles::ALL;
+        }
+        SetupRoles {
+            proxy:  self.role.contains(&RoleArg::Proxy),
+            admin:  self.role.contains(&RoleArg::Admin),
+            admind: self.role.contains(&RoleArg::Admind),
+        }
+    }
+
+    /// The binding for each role set up: its own option, else --cidr, else
+    /// none. A role's own option for a role not being set up is an error.
+    fn role_cidrs(&self, roles: SetupRoles) -> Result<RoleCidrs> {
+        let pick = |wanted: bool, own: &[String], flag: &str| -> Result<Option<Vec<String>>> {
+            if !wanted {
+                if !own.is_empty() {
+                    return Err(anyhow!("--{flag} given, but --role leaves that role out"));
+                }
+                return Ok(None);
+            }
             let list = if own.is_empty() { &self.cidr[..] } else { own };
             if list.is_empty() {
                 return Ok(None);
@@ -482,11 +552,142 @@ impl SetupArgs {
             list.iter().map(|c| validate_cidr(c)).collect::<Result<Vec<_>>>().map(Some)
         };
         Ok(RoleCidrs {
-            proxy:  pick(&self.proxy_cidr)?,
-            admin:  pick(&self.admin_cidr)?,
-            admind: pick(&self.admind_cidr)?,
+            proxy:  pick(roles.proxy, &self.proxy_cidr, "proxy-cidr")?,
+            admin:  pick(roles.admin, &self.admin_cidr, "admin-cidr")?,
+            admind: pick(roles.admind, &self.admind_cidr, "admind-cidr")?,
         })
     }
+
+    /// Where each role's IDs are written: the option, else the config file,
+    /// else nowhere. An option for a role not being set up is an error; a
+    /// config file's name for one is not, since a config names them all.
+    fn role_files(
+        &self,
+        roles: SetupRoles,
+        config: &ConfigFiles,
+        admind: Option<&AdmindOpenBaoFiles>,
+    ) -> Result<RoleFiles> {
+        let pick = |wanted: bool,
+                    own: &Option<PathBuf>,
+                    flag: &str,
+                    from_config: Option<&PathBuf>|
+         -> Result<Option<PathBuf>> {
+            if !wanted {
+                if own.is_some() {
+                    return Err(anyhow!("--{flag} given, but --role leaves that role out"));
+                }
+                return Ok(None);
+            }
+            Ok(own.clone().or_else(|| from_config.cloned()))
+        };
+        Ok(RoleFiles {
+            proxy:  (
+                pick(
+                    roles.proxy,
+                    &self.proxy_role_id_file,
+                    "proxy-role-id-file",
+                    config.proxy_role_id.as_ref(),
+                )?,
+                pick(
+                    roles.proxy,
+                    &self.proxy_secret_id_file,
+                    "proxy-secret-id-file",
+                    config.proxy_secret_id.as_ref(),
+                )?,
+            ),
+            admin:  (
+                pick(
+                    roles.admin,
+                    &self.admin_role_id_file,
+                    "admin-role-id-file",
+                    config.admin_role_id.as_ref(),
+                )?,
+                pick(
+                    roles.admin,
+                    &self.admin_secret_id_file,
+                    "admin-secret-id-file",
+                    config.admin_secret_id.as_ref(),
+                )?,
+            ),
+            admind: (
+                pick(
+                    roles.admind,
+                    &self.admind_role_id_file,
+                    "admind-role-id-file",
+                    admind.map(|a| &a.role_id_file),
+                )?,
+                pick(
+                    roles.admind,
+                    &self.admind_secret_id_file,
+                    "admind-secret-id-file",
+                    admind.map(|a| &a.secret_id_file),
+                )?,
+            ),
+        })
+    }
+}
+
+/// Per role: where its role id and its secret id are written, if anywhere.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RoleFiles {
+    proxy:  (Option<PathBuf>, Option<PathBuf>),
+    admin:  (Option<PathBuf>, Option<PathBuf>),
+    admind: (Option<PathBuf>, Option<PathBuf>),
+}
+
+/// The part of s32p-admind's config `setup` reads. Unknown fields are ignored,
+/// so the whole admind.yaml can be passed.
+#[derive(Debug, Deserialize)]
+struct AdmindYamlSubset {
+    openbao: AdmindOpenBaoFiles,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdmindOpenBaoFiles {
+    address:        String,
+    #[serde(default)]
+    approle_mount:  Option<String>,
+    role_id_file:   PathBuf,
+    secret_id_file: PathBuf,
+    kv_mount:       String,
+    prefix:         String,
+}
+
+/// Read admind.yaml, and refuse one that points at another directory than
+/// this setup writes the policy for: admind would log in and be denied
+/// everything.
+fn read_admind_config(
+    path: &Path,
+    address: &str,
+    approle_mount: &str,
+    kv_mount: &str,
+    prefix: &str,
+) -> Result<AdmindOpenBaoFiles> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("read admind config: {}", path.display()))?;
+    let cfg: AdmindYamlSubset = serde_yaml::from_str(&text)
+        .with_context(|| format!("parse admind config: {}", path.display()))?;
+    let o = cfg.openbao;
+    let norm = |s: &str| s.trim().trim_end_matches('/').to_string();
+    let checks = [
+        ("address", norm(&o.address), norm(address)),
+        (
+            "approle_mount",
+            norm(o.approle_mount.as_deref().unwrap_or("approle")),
+            norm(approle_mount),
+        ),
+        ("kv_mount", norm(&o.kv_mount), norm(kv_mount)),
+        ("prefix", norm(&o.prefix), norm(prefix)),
+    ];
+    for (field, theirs, ours) in checks {
+        if theirs != ours {
+            return Err(anyhow!(
+                "{}: openbao.{field} is {theirs:?}, but this setup uses {ours:?}",
+                path.display()
+            ));
+        }
+    }
+    Ok(o)
 }
 
 /// An address or a CIDR, refused here rather than by OpenBao halfway through
@@ -501,6 +702,32 @@ fn validate_cidr(value: &str) -> Result<String> {
         return Ok(ipnet::IpNet::from(addr).to_string());
     }
     Err(anyhow!("{value:?} is neither an IP address nor a CIDR"))
+}
+
+/// This machine's name, as the kernel has it.
+fn local_hostname() -> Result<String> {
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .or_else(|_| std::fs::read_to_string("/etc/hostname"))
+        .context("cannot tell this machine's name; pass --host")?;
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(anyhow!("this machine has no name; pass --host"));
+    }
+    Ok(name.to_string())
+}
+
+impl SetupArgs {
+    /// The host tag and address binding for the secret ids this run issues.
+    fn secret_id_binding(&self) -> Result<SecretIdBinding> {
+        let host = match &self.host {
+            Some(h) if h.trim().is_empty() => return Err(anyhow!("--host must not be empty")),
+            Some(h) => h.trim().to_string(),
+            None => local_hostname()?,
+        };
+        let cidrs =
+            self.secret_cidr.iter().map(|c| validate_cidr(c)).collect::<Result<Vec<_>>>()?;
+        Ok(SecretIdBinding { host: Some(host), cidrs })
+    }
 }
 
 /* ------------------- secret ids ------------------- */
@@ -540,8 +767,39 @@ enum SecretIdCmd {
     Prune(SecretIdPruneArgs),
 }
 
+/// Which host's secret ids a command considers, by the `s32p_host` setup
+/// records with each.
+#[derive(Args, Debug)]
+struct HostFilter {
+    /// Only the secret ids `setup` issued for this host.
+    #[arg(long, conflicts_with = "this_host")]
+    host: Option<String>,
+
+    /// Only the secret ids `setup` issued for this machine (its name, as setup
+    /// records it by default).
+    #[arg(long)]
+    this_host: bool,
+}
+
+impl HostFilter {
+    fn host(&self) -> Result<Option<String>> {
+        match (&self.host, self.this_host) {
+            (Some(h), _) => Ok(Some(h.trim().to_string())),
+            (None, true) => local_hostname().map(Some),
+            (None, false) => Ok(None),
+        }
+    }
+}
+
+fn secret_id_host(info: &SecretIdInfo) -> Option<&str> {
+    info.metadata.get(HOST_METADATA_KEY).map(String::as_str)
+}
+
 #[derive(Args, Debug)]
 struct SecretIdLsArgs {
+    #[command(flatten)]
+    hosts: HostFilter,
+
     /// The role to list; repeat for several. Default: all three.
     #[arg(long, value_enum)]
     role: Vec<RoleArg>,
@@ -566,6 +824,13 @@ struct SecretIdRmArgs {
 struct SecretIdPruneArgs {
     #[arg(long, value_enum)]
     role: RoleArg,
+
+    /// Where several hosts share a role, consider only one host's secret ids
+    /// (--this-host, or --host NAME): the others' and untagged ones are left
+    /// alone. Without it, every secret id of the role is a candidate, so
+    /// pruning on one host revokes the other hosts' secret ids.
+    #[command(flatten)]
+    hosts: HostFilter,
 
     /// A secret id file in use (e.g. /etc/s32p/proxy_secret_id): the secret id
     /// it holds is kept. Repeatable. A file whose secret id the role does not
@@ -642,8 +907,9 @@ fn secret_id_line(role: &str, info: &SecretIdInfo, in_use: Option<&PathBuf>) -> 
     let cidrs = if info.cidr_list.is_empty() { "-".to_string() } else { info.cidr_list.join(",") };
     let mark = in_use.map(|f| format!("\tin use: {}", f.display())).unwrap_or_default();
     format!(
-        "{role}\t{}\tissued {}\texpires {expires}\tuses {uses}\tcidrs {cidrs}{mark}",
+        "{role}\t{}\thost {}\tissued {}\texpires {expires}\tuses {uses}\tcidrs {cidrs}{mark}",
         info.accessor,
+        secret_id_host(info).unwrap_or("-"),
         fmt_unix(info.created_at)
     )
 }
@@ -2223,6 +2489,7 @@ async fn async_main() -> Result<()> {
     let backend = cli.backend.unwrap_or(Backend::Openbao);
     let yaml_path = cli.yaml_path.clone();
     let openbao = cli.openbao.clone();
+    let config_files = cli.config_files.clone();
     let cmd = cli.cmd;
 
     match cmd {
@@ -2242,23 +2509,47 @@ async fn async_main() -> Result<()> {
                     .clone()
                     .ok_or_else(|| anyhow!("setup(openbao) requires --token or VAULT_TOKEN"))?;
 
-                let cidrs = args.role_cidrs()?;
+                let approle_mount =
+                    openbao.auth.approle_mount.clone().unwrap_or_else(|| "approle".to_string());
+                let kv_mount = openbao.kv_mount.clone().unwrap_or_else(|| "secret".to_string());
+                let prefix = openbao.prefix.clone().unwrap_or_else(|| "s32p".to_string());
+
+                let roles = args.roles();
+                let cidrs = args.role_cidrs(roles)?;
+                let admind_cfg = match (&args.admind_config, roles.admind) {
+                    (Some(path), true) => Some(read_admind_config(
+                        path,
+                        &address,
+                        &approle_mount,
+                        &kv_mount,
+                        &prefix,
+                    )?),
+                    (Some(_), false) => {
+                        return Err(anyhow!("--admind-config given, but --role leaves admind out"));
+                    }
+                    (None, _) => None,
+                };
+                let files = args.role_files(roles, &config_files, admind_cfg.as_ref())?;
+                let binding = args.secret_id_binding()?;
+
                 let res = OpenBaoAdmin::setup(
                     address,
                     root_token,
-                    openbao.auth.approle_mount.clone().unwrap_or_else(|| "approle".to_string()),
-                    openbao.kv_mount.clone().unwrap_or_else(|| "secret".to_string()),
-                    openbao.prefix.clone().unwrap_or_else(|| "s32p".to_string()),
-                    &cidrs,
+                    approle_mount,
+                    kv_mount,
+                    prefix,
+                    &SetupPlan { roles, cidrs: cidrs.clone(), binding: binding.clone() },
                 )
                 .await?;
 
+                let issued: [(Option<&AppRoleCredentials>, &Option<Vec<String>>, _); 3] = [
+                    (res.proxy.as_ref(), &cidrs.proxy, &files.proxy),
+                    (res.admin.as_ref(), &cidrs.admin, &files.admin),
+                    (res.admind.as_ref(), &cidrs.admind, &files.admind),
+                ];
                 println!("Created/updated AppRoles:");
-                for (creds, bound) in [
-                    (&res.proxy, &cidrs.proxy),
-                    (&res.admin, &cidrs.admin),
-                    (&res.admind, &cidrs.admind),
-                ] {
+                for (creds, bound, _) in &issued {
+                    let Some(creds) = creds else { continue };
                     let bound = match bound {
                         Some(list) => format!(" bound to {}", list.join(",")),
                         None => String::new(),
@@ -2266,33 +2557,35 @@ async fn async_main() -> Result<()> {
                     println!("- {} role_id={}{bound}", creds.role_name, creds.role_id);
                 }
                 println!();
-                println!("Secret IDs (store securely):");
-                println!("- {} secret_id={}", res.proxy.role_name, res.proxy.secret_id);
-                println!("- {} secret_id={}", res.admin.role_name, res.admin.secret_id);
-                println!("- {} secret_id={}", res.admind.role_name, res.admind.secret_id);
+                print!("Secret IDs, for host {}", binding.host.as_deref().unwrap_or("-"));
+                if !binding.cidrs.is_empty() {
+                    print!(", bound to {}", binding.cidrs.join(","));
+                }
+                println!(" (store securely):");
+                for (creds, _, _) in &issued {
+                    let Some(creds) = creds else { continue };
+                    println!("- {} secret_id={}", creds.role_name, creds.secret_id);
+                }
+
+                let mut written = Vec::new();
+                for (creds, _, (role_file, secret_file)) in &issued {
+                    let Some(creds) = creds else { continue };
+                    if let Some(p) = role_file {
+                        write_secret_file(p, &creds.role_id)?;
+                        written.push(p);
+                    }
+                    if let Some(p) = secret_file {
+                        write_secret_file(p, &creds.secret_id)?;
+                        written.push(p);
+                    }
+                }
                 println!();
+                for p in &written {
+                    println!("wrote {}", p.display());
+                }
                 println!(
                     "Earlier secret ids are still valid: `s32p-ctl secret-id prune` revokes them."
                 );
-
-                if let Some(p) = args.proxy_role_id_file.as_deref() {
-                    write_secret_file(p, &res.proxy.role_id)?;
-                }
-                if let Some(p) = args.proxy_secret_id_file.as_deref() {
-                    write_secret_file(p, &res.proxy.secret_id)?;
-                }
-                if let Some(p) = args.admin_role_id_file.as_deref() {
-                    write_secret_file(p, &res.admin.role_id)?;
-                }
-                if let Some(p) = args.admin_secret_id_file.as_deref() {
-                    write_secret_file(p, &res.admin.secret_id)?;
-                }
-                if let Some(p) = args.admind_role_id_file.as_deref() {
-                    write_secret_file(p, &res.admind.role_id)?;
-                }
-                if let Some(p) = args.admind_secret_id_file.as_deref() {
-                    write_secret_file(p, &res.admind.secret_id)?;
-                }
             }
             Backend::Yaml => {
                 let path = require_yaml_path(&yaml_path)?;
@@ -3124,13 +3417,17 @@ async fn async_main() -> Result<()> {
             let (admin, mount) = openbao_token_admin(&openbao).await?;
             match sub {
                 SecretIdCmd::Ls(args) => {
+                    let host = args.hosts.host()?;
                     let roles =
                         if args.role.is_empty() { RoleArg::ALL.to_vec() } else { args.role };
                     for role in roles {
                         let role = role.role_name();
                         let in_use =
                             in_use_accessors(&admin, &mount, role, &args.in_use, false).await?;
-                        let ids = admin.list_secret_ids(&mount, role).await?;
+                        let mut ids = admin.list_secret_ids(&mount, role).await?;
+                        if let Some(host) = &host {
+                            ids.retain(|i| secret_id_host(i) == Some(host.as_str()));
+                        }
                         if ids.is_empty() {
                             println!("{role}\t(no secret ids)");
                         }
@@ -3166,7 +3463,13 @@ async fn async_main() -> Result<()> {
                         ));
                     }
                     let in_use = in_use_accessors(&admin, &mount, role, &args.in_use, true).await?;
-                    let ids = admin.list_secret_ids(&mount, role).await?;
+                    let host = args.hosts.host()?;
+                    let mut ids = admin.list_secret_ids(&mount, role).await?;
+                    let all = ids.len();
+                    if let Some(host) = &host {
+                        ids.retain(|i| secret_id_host(i) == Some(host.as_str()));
+                    }
+                    let elsewhere = all - ids.len();
                     // oldest first, so the newest are the tail
                     let newest: HashSet<&str> = ids
                         .iter()
@@ -3190,6 +3493,11 @@ async fn async_main() -> Result<()> {
                         } else {
                             println!("revoke\t{}", secret_id_line(role, info, None));
                         }
+                    }
+                    if let Some(host) = &host {
+                        println!(
+                            "{elsewhere} secret id(s) of {role} not issued for {host} left alone"
+                        );
                     }
                     if !args.write && !revoke.is_empty() {
                         println!("{} secret id(s) would be revoked; --write revokes", revoke.len());
@@ -3486,6 +3794,89 @@ mod tests {
         args: SetupArgs,
     }
 
+    fn setup_args(argv: &[&str]) -> SetupArgs {
+        let mut full = vec!["setup"];
+        full.extend_from_slice(argv);
+        SetupOnly::try_parse_from(full).unwrap().args
+    }
+
+    #[test]
+    fn setup_without_role_sets_up_all_three() {
+        assert_eq!(setup_args(&[]).roles(), SetupRoles::ALL);
+        let only = setup_args(&["--role", "proxy", "--role", "admind"]).roles();
+        assert!(only.proxy && !only.admin && only.admind);
+    }
+
+    #[test]
+    fn an_option_for_a_role_left_out_is_refused() {
+        let a = setup_args(&["--role", "proxy", "--admin-cidr", "10.0.0.1"]);
+        let err = a.role_cidrs(a.roles()).unwrap_err().to_string();
+        assert!(err.contains("--admin-cidr"), "{err}");
+
+        let a = setup_args(&["--role", "proxy", "--admind-secret-id-file", "/x"]);
+        let err = a.role_files(a.roles(), &ConfigFiles::default(), None).unwrap_err().to_string();
+        assert!(err.contains("--admind-secret-id-file"), "{err}");
+
+        // --cidr is for the roles being set up, so it is no error here
+        let a = setup_args(&["--role", "proxy", "--cidr", "10.0.0.1"]);
+        let c = a.role_cidrs(a.roles()).unwrap();
+        assert!(c.proxy.is_some() && c.admin.is_none() && c.admind.is_none());
+    }
+
+    #[test]
+    fn file_names_come_from_the_options_then_the_configs() {
+        let config = ConfigFiles {
+            proxy_role_id:   Some("/etc/s32p/proxy_role_id".into()),
+            proxy_secret_id: Some("/etc/s32p/proxy_secret_id".into()),
+            admin_role_id:   Some("/etc/s32p/admin_role_id".into()),
+            admin_secret_id: Some("/etc/s32p/admin_secret_id".into()),
+        };
+        let admind = AdmindOpenBaoFiles {
+            address:        "https://bao".into(),
+            approle_mount:  None,
+            role_id_file:   "/etc/s32p/admind_role_id".into(),
+            secret_id_file: "/etc/s32p/admind_secret_id".into(),
+            kv_mount:       "secret".into(),
+            prefix:         "s32p".into(),
+        };
+        let a = setup_args(&["--proxy-secret-id-file", "/tmp/override"]);
+        let f = a.role_files(a.roles(), &config, Some(&admind)).unwrap();
+        assert_eq!(f.proxy.0.as_deref(), Some(Path::new("/etc/s32p/proxy_role_id")));
+        assert_eq!(f.proxy.1.as_deref(), Some(Path::new("/tmp/override")));
+        assert_eq!(f.admind.1.as_deref(), Some(Path::new("/etc/s32p/admind_secret_id")));
+
+        // a role left out writes nothing, whatever the config names
+        let a = setup_args(&["--role", "admind"]);
+        let f = a.role_files(a.roles(), &config, Some(&admind)).unwrap();
+        assert_eq!(f.proxy, (None, None));
+        assert_eq!(f.admin, (None, None));
+        assert!(f.admind.0.is_some());
+    }
+
+    #[test]
+    fn an_admind_config_for_another_directory_is_refused() {
+        let dir = std::env::temp_dir().join(format!("s32p-ctl-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("admind.yaml");
+        std::fs::write(
+            &path,
+            "bind: 0.0.0.0:8081\nopenbao:\n  address: https://bao:8200/\n  role_id_file: /r\n  \
+             secret_id_file: /s\n  kv_mount: secret\n  prefix: other\n",
+        )
+        .unwrap();
+        let err = read_admind_config(&path, "https://bao:8200", "approle", "secret", "s32p")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("openbao.prefix"), "{err}");
+
+        // the same with the prefix setup uses is accepted; the trailing slash
+        // on the address does not count
+        let ok =
+            read_admind_config(&path, "https://bao:8200", "approle", "secret", "other").unwrap();
+        assert_eq!(ok.secret_id_file, Path::new("/s"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_role_takes_its_own_binding_before_the_common_one() {
         let args = SetupOnly::try_parse_from([
@@ -3497,7 +3888,7 @@ mod tests {
         ])
         .unwrap()
         .args;
-        let c = args.role_cidrs().unwrap();
+        let c = args.role_cidrs(args.roles()).unwrap();
         assert_eq!(c.proxy.as_deref(), Some(&["10.0.0.5/32".to_string()][..]));
         assert_eq!(c.admind, c.proxy);
         assert_eq!(
@@ -3505,7 +3896,8 @@ mod tests {
             Some(&["192.0.2.0/24".to_string(), "192.0.2.77/32".to_string()][..])
         );
 
-        let none = SetupOnly::try_parse_from(["setup"]).unwrap().args.role_cidrs().unwrap();
+        let none = SetupOnly::try_parse_from(["setup"]).unwrap().args;
+        let none = none.role_cidrs(none.roles()).unwrap();
         assert!(none.proxy.is_none() && none.admin.is_none() && none.admind.is_none());
     }
 

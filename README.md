@@ -842,7 +842,11 @@ Setup is idempotent and verifying — re-runs are safe and abort hard rather tha
   - `s32p-admin` (read-write): `s32p-ctl`
   - `s32p-admind` (read-write): `s32p-admind`, under a policy of its own so it can be bound and revoked apart from the operator's
 - binds roles to source addresses if asked (below)
-- reads the role IDs and generates a fresh secret ID per role; if the corresponding `--*-id-file` flags are given, the IDs are written there with mode 0600 (Unix)
+- reads the role IDs and generates a fresh secret ID per role, and writes them with mode 0600 (Unix) where asked (below)
+
+`--role proxy|admin|admind` (repeatable) sets up only the roles named: a role left out keeps its policy, binding and secret IDs and gets no new secret ID. Without it, all three are set up. The KV mount and the AppRole method are checked either way.
+
+Where the IDs are written: an explicit `--<role>-role-id-file` / `--<role>-secret-id-file` first; else, with `--config <s32p-proxy.yaml>`, the files that config names (`auth.openbao.role_id_file` / `secret_id_file` for the proxy, `admin_role_id_file` / `admin_secret_id_file` for s32p-ctl); and with `--admind-config <admind.yaml>`, the files s32p-admind's config names (`openbao.role_id_file` / `secret_id_file`). An admind config whose OpenBao address, KV mount, prefix or AppRole mount differ from this setup's is refused, as is a file or address option for a role `--role` leaves out. Each file written is listed at the end.
 
 The bootstrap token (`--token` or `VAULT_TOKEN`) must be allowed to read `sys/mounts`, write `sys/mounts/<kv-mount>`, write `sys/auth/<approle-mount>` (with `sudo`, on every run), and write `sys/policies/acl/s32p-*` and `auth/<approle-mount>/role/s32p-*`. A root token covers all of these. A restricted one is no safer in practice: whoever may write these policies may give them any rights.
 
@@ -852,6 +856,12 @@ To keep the token out of your shell history and out of `ps`/`/proc/<pid>/cmdline
 export VAULT_ADDR=http://127.0.0.1:8200
 read -rs VAULT_TOKEN && export VAULT_TOKEN   # paste token, hit enter; no echo
 
+# file names, address, KV mount and prefix from the configs
+s32p-ctl --config /etc/s32p/s32p-proxy.yaml setup \
+  --admind-config /etc/s32p/admind.yaml \
+  --cidr 192.0.2.10 --secret-cidr 192.0.2.10
+
+# or with no config, every file named
 s32p-ctl --backend openbao setup \
   --proxy-role-id-file    /etc/s32p/proxy_role_id \
   --proxy-secret-id-file  /etc/s32p/proxy_secret_id \
@@ -876,14 +886,32 @@ After setup the bootstrap token is **not needed for normal operation**:
 
 `--cidr <address or CIDR>` binds every role: a login is accepted from those addresses only, and the token it returns is used from them only (`secret_id_bound_cidrs` and `token_bound_cidrs`). `--proxy-cidr`, `--admin-cidr` and `--admind-cidr` set one role's binding and take precedence over `--cidr`. Each takes several values, repeated or comma-separated; a bare address is bound as `/32` (`/128`).
 
-OpenBao checks a role's binding on every login, so it covers secret IDs issued before it was set too. A `setup` run that names no address leaves a role's binding as it is. To remove a binding: `bao write auth/approle/role/<role> secret_id_bound_cidrs= token_bound_cidrs=`.
+OpenBao checks a role's binding on every login, so it covers secret IDs issued before it was set too. A `setup` run that names no address leaves a role's binding as it is. A binding replaces the role's earlier one rather than adding to it: for a second proxy host, `--role proxy --proxy-cidr <host 1>,<host 2>`. To remove a binding: `bao write auth/approle/role/<role> secret_id_bound_cidrs= token_bound_cidrs=`.
+
+##### Several hosts on one role
+
+Hosts that share a role (two proxies on `s32p-proxy`, say) share its role ID, its policy and its binding, but each gets a secret ID of its own: run `setup --role proxy` on each. Two things keep them apart:
+
+- `--secret-cidr <address>` binds the secret IDs a run issues, and the tokens they log in to, to that address, on top of the role's binding. A secret ID copied off one host is refused on every other, even on another host the role admits. OpenBao requires the address to lie within the role's binding.
+- Every secret ID `setup` issues records the host it is for, as the metadata `s32p_host`: this machine's name, or `--host <name>` when setup runs on behalf of another host. `secret-id ls` shows it; `secret-id ls|prune --this-host` (or `--host <name>`) considers that host's secret IDs only.
+
+The role's binding has to admit every host (it replaces the earlier one), so a second proxy is added with:
+
+```bash
+s32p-ctl --config /etc/s32p/s32p-proxy.yaml setup --role proxy \
+  --proxy-cidr 192.0.2.10,192.0.2.11 --secret-cidr 192.0.2.11
+s32p-ctl --config /etc/s32p/s32p-proxy.yaml secret-id prune --role proxy \
+  --this-host --in-use /etc/s32p/proxy_secret_id --write
+```
+
+Without `--this-host`, `prune` treats every secret ID of the role as a candidate and revokes the other hosts' as well: the `--in-use` file on this host cannot speak for theirs. Secret IDs issued before this tagging carry no host and are left alone by `--this-host`; remove them with `secret-id rm`.
 
 ##### Old secret IDs
 
 Every `setup` run issues *additional* secret IDs; the earlier ones stay valid. `s32p-ctl secret-id` lists and revokes them. It needs a token with rights on the AppRole mount, as `setup` does: no AppRole can manage its own secret IDs.
 
 ```bash
-# every role, oldest first: accessor, issue time, expiry, uses left, own CIDRs.
+# every role, oldest first: accessor, host, issue time, expiry, uses left, own CIDRs.
 # --in-use marks the secret ID a file holds. The secret IDs themselves are never shown.
 s32p-ctl --backend openbao secret-id ls --in-use /etc/s32p/proxy_secret_id
 

@@ -204,3 +204,186 @@ def test_the_secret_ids_themselves_are_never_listed(bao, tmp_path):
 def test_secret_id_commands_need_a_token(bao):
     r = ctl(bao, "secret-id", "ls", token=False)
     assert r.returncode != 0 and "needs a token" in r.stderr
+
+
+def test_role_sets_up_only_the_roles_named(bao, tmp_path):
+    setup(bao, tmp_path / "all")
+    before = {r: accessors(bao, r) for r in ("proxy", "admin", "admind")}
+    admind_binding = api(bao, "GET", "auth/approle/role/s32p-admind").json()["data"][
+        "secret_id_bound_cidrs"
+    ]
+    ok(ctl(bao, "setup", "--role", "proxy", "--cidr", "127.0.0.2"))
+    before["proxy"] = accessors(bao, "proxy")
+
+    out = ok(ctl(bao, "setup", "--role", "proxy", "--cidr", "127.0.0.1")).stdout
+    assert "s32p-proxy" in out and "s32p-admin " not in out and "s32p-admind" not in out
+
+    assert len(accessors(bao, "proxy")) == len(before["proxy"]) + 1
+    assert accessors(bao, "admin") == before["admin"]
+    assert accessors(bao, "admind") == before["admind"]
+    # --cidr went to the proxy role only
+    assert api(bao, "GET", "auth/approle/role/s32p-proxy").json()["data"][
+        "secret_id_bound_cidrs"
+    ] == ["127.0.0.1/32"]
+    assert (
+        api(bao, "GET", "auth/approle/role/s32p-admind").json()["data"]["secret_id_bound_cidrs"]
+        == admind_binding
+    )
+
+    r = ctl(bao, "setup", "--role", "proxy", "--admind-cidr", "127.0.0.1")
+    assert r.returncode != 0 and "--admind-cidr" in r.stderr
+
+
+def write_configs(bao, tmp_path, prefix="s32p"):
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    proxy = etc / "s32p-proxy.yaml"
+    proxy.write_text(
+        "auth:\n"
+        "  backend: openbao\n"
+        "  openbao:\n"
+        f"    address: {bao.address}\n"
+        f"    role_id_file: {etc}/proxy_role_id\n"
+        f"    secret_id_file: {etc}/proxy_secret_id\n"
+        f"    admin_role_id_file: {etc}/admin_role_id\n"
+        f"    admin_secret_id_file: {etc}/admin_secret_id\n"
+        "    kv_mount: secret\n"
+        "    prefix: s32p\n"
+    )
+    admind = etc / "admind.yaml"
+    admind.write_text(
+        "bind: 127.0.0.1:8081\n"
+        "openbao:\n"
+        f"  address: {bao.address}\n"
+        f"  role_id_file: {etc}/admind_role_id\n"
+        f"  secret_id_file: {etc}/admind_secret_id\n"
+        "  kv_mount: secret\n"
+        f"  prefix: {prefix}\n"
+    )
+    return etc, proxy, admind
+
+
+def ctl_config(bao, proxy, *args):
+    cmd = [str(s32p_ctl_binary()), "--config", str(proxy), "--token", bao.root_token]
+    env = {k: v for k, v in os.environ.items() if k not in ("VAULT_TOKEN", "VAULT_ADDR")}
+    return subprocess.run(cmd + list(args), capture_output=True, text=True, env=env)
+
+
+def test_setup_writes_the_files_the_configs_name(bao, tmp_path):
+    etc, proxy, admind = write_configs(bao, tmp_path)
+    out = ok(ctl_config(bao, proxy, "setup", "--admind-config", str(admind))).stdout
+
+    for name in (
+        "proxy_role_id", "proxy_secret_id", "admin_role_id", "admin_secret_id",
+        "admind_role_id", "admind_secret_id",
+    ):
+        path = etc / name
+        assert path.exists(), name
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert f"wrote {path}" in out
+
+    r = login(bao, (etc / "admind_role_id").read_text(), (etc / "admind_secret_id").read_text())
+    assert r.status_code == 200, r.text
+
+    # The admin pair from the config is what s32p-ctl logs in with afterwards.
+    env = {k: v for k, v in os.environ.items() if k not in ("VAULT_TOKEN", "VAULT_ADDR")}
+    r = subprocess.run(
+        [str(s32p_ctl_binary()), "--config", str(proxy), "user", "ls"],
+        capture_output=True, text=True, env=env,
+    )
+    assert r.returncode == 0, r.stderr
+
+
+def test_with_role_only_that_roles_files_are_written(bao, tmp_path):
+    etc, proxy, admind = write_configs(bao, tmp_path)
+    ok(ctl_config(bao, proxy, "setup", "--role", "admind", "--admind-config", str(admind)))
+    assert sorted(p.name for p in etc.glob("*_id")) == ["admind_role_id", "admind_secret_id"]
+
+
+def test_an_admind_config_for_another_prefix_is_refused(bao, tmp_path):
+    etc, proxy, admind = write_configs(bao, tmp_path, prefix="elsewhere")
+    before = accessors(bao, "admind")
+    r = ctl_config(bao, proxy, "setup", "--admind-config", str(admind))
+    assert r.returncode != 0 and "openbao.prefix" in r.stderr
+    assert accessors(bao, "admind") == before, "a refused setup must issue nothing"
+    assert not list(etc.glob("*_id"))
+
+
+def lookup(bao, role, secret_id):
+    return api(
+        bao, "POST", f"auth/approle/role/{role}/secret-id/lookup", json={"secret_id": secret_id}
+    ).json()["data"]
+
+
+def setup_for_host(bao, tmp_path, host, secret_cidr):
+    """`setup --role admind` as if run for `host`, its secret id bound to `secret_cidr`."""
+    role_id, secret_id = tmp_path / host / "role_id", tmp_path / host / "secret_id"
+    ok(
+        ctl(
+            bao, "setup", "--role", "admind",
+            "--admind-cidr", "127.0.0.0/8,10.9.9.0/24",
+            "--host", host, "--secret-cidr", secret_cidr,
+            "--admind-role-id-file", str(role_id), "--admind-secret-id-file", str(secret_id),
+        )
+    )
+    return role_id.read_text().strip(), secret_id.read_text().strip(), secret_id
+
+
+def test_a_secret_id_carries_its_host_and_works_from_that_host_only(bao, tmp_path):
+    role_id, here, _ = setup_for_host(bao, tmp_path, "vm-a", "127.0.0.1")
+    _, elsewhere, _ = setup_for_host(bao, tmp_path, "vm-b", "10.9.9.9")
+
+    info = lookup(bao, "s32p-admind", here)
+    assert info["metadata"] == {"s32p_host": "vm-a"}
+    assert info["cidr_list"] == ["127.0.0.1/32"]
+    assert login(bao, role_id, here).status_code == 200
+
+    # The role admits both hosts; vm-b's secret id is still refused from here.
+    r = login(bao, role_id, elsewhere)
+    assert r.status_code != 200 and "secret ID" in r.text
+
+    out = ok(ctl(bao, "secret-id", "ls", "--role", "admind", "--host", "vm-b")).stdout
+    assert out.count("\n") == 1 and "host vm-b" in out and "cidrs 10.9.9.9/32" in out
+
+
+def test_prune_for_one_host_leaves_the_other_hosts_secret_ids_alone(bao, tmp_path):
+    _, _, _ = setup_for_host(bao, tmp_path / "1", "vm-a", "127.0.0.1")
+    role_id, a_now, a_file = setup_for_host(bao, tmp_path / "2", "vm-a", "127.0.0.1")
+    _, b_now, _ = setup_for_host(bao, tmp_path / "3", "vm-b", "10.9.9.9")
+
+    def of(host):
+        out = ok(ctl(bao, "secret-id", "ls", "--role", "admind", "--host", host)).stdout
+        return [line.split("\t")[1] for line in out.splitlines() if "(no secret ids)" not in line]
+
+    b_before = of("vm-b")
+    out = ok(
+        ctl(
+            bao, "secret-id", "prune", "--role", "admind", "--host", "vm-a",
+            "--in-use", str(a_file), "--write",
+        )
+    ).stdout
+    assert "not issued for vm-a left alone" in out
+    assert len(of("vm-a")) == 1
+    assert of("vm-b") == b_before
+    assert lookup(bao, "s32p-admind", b_now)["metadata"] == {"s32p_host": "vm-b"}
+    assert login(bao, role_id, a_now).status_code == 200
+
+
+def test_setup_records_this_machines_name_by_default(bao, tmp_path):
+    with open("/proc/sys/kernel/hostname") as f:
+        me = f.read().strip()
+    _, files = setup(bao, tmp_path)
+    secret = files["admind_secret_id"].read_text().strip()
+    assert lookup(bao, "s32p-admind", secret)["metadata"] == {"s32p_host": me}
+
+    out = ok(ctl(bao, "secret-id", "ls", "--role", "admind", "--this-host")).stdout
+    assert out and all(f"host {me}" in line for line in out.splitlines())
+
+
+def test_a_secret_binding_outside_the_roles_is_refused_by_openbao(bao, tmp_path):
+    r = ctl(
+        bao, "setup", "--role", "admind", "--admind-cidr", "127.0.0.0/8",
+        "--secret-cidr", "192.0.2.1",
+    )
+    assert r.returncode != 0
+    assert "s32p-admind" in r.stderr and "subset" in r.stderr

@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -679,6 +680,22 @@ impl OpenBaoClient {
         approle_mount: &str,
         role_name: &str,
     ) -> Result<String> {
+        self.generate_approle_secret_id_with(approle_mount, role_name, &BTreeMap::new(), &[])
+            .await
+    }
+
+    /// A new secret id carrying `metadata` (shown by every lookup, so it can
+    /// say which host holds it) and bound to `cidrs`: a login with it, and the
+    /// token that login returns, are accepted from those addresses only
+    /// (`cidr_list`, `token_bound_cidrs`). OpenBao requires them to lie within
+    /// the role's own binding. Empty: neither is set.
+    pub async fn generate_approle_secret_id_with(
+        &self,
+        approle_mount: &str,
+        role_name: &str,
+        metadata: &BTreeMap<String, String>,
+        cidrs: &[String],
+    ) -> Result<String> {
         #[derive(Debug, Deserialize)]
         struct Resp {
             data: Option<Data>,
@@ -692,9 +709,18 @@ impl OpenBaoClient {
         let r = trim_slashes(role_name);
         let api_path = format!("auth/{m}/role/{r}/secret-id");
 
+        let mut body = serde_json::Map::new();
+        if !metadata.is_empty() {
+            // OpenBao takes the metadata as a JSON-encoded string.
+            body.insert("metadata".into(), Value::String(serde_json::to_string(metadata)?));
+        }
+        if !cidrs.is_empty() {
+            body.insert("cidr_list".into(), json!(cidrs));
+            body.insert("token_bound_cidrs".into(), json!(cidrs));
+        }
         let resp = self
             .send_ok(
-                self.request(Method::POST, &api_path).await?.json(&json!({})),
+                self.request(Method::POST, &api_path).await?.json(&Value::Object(body)),
                 "generate secret-id",
             )
             .await?;
@@ -836,6 +862,8 @@ impl OpenBaoClient {
             cidr_list:          Option<Vec<String>>,
             #[serde(default)]
             token_bound_cidrs:  Option<Vec<String>>,
+            #[serde(default)]
+            metadata:           Option<BTreeMap<String, String>>,
         }
 
         let status = resp.status();
@@ -870,6 +898,7 @@ impl OpenBaoClient {
             num_uses:          d.secret_id_num_uses,
             cidr_list:         d.cidr_list.unwrap_or_default(),
             token_bound_cidrs: d.token_bound_cidrs.unwrap_or_default(),
+            metadata:          d.metadata.unwrap_or_default(),
         }))
     }
 
@@ -914,6 +943,8 @@ pub struct SecretIdInfo {
     /// Addresses bound to this secret id itself, on top of the role's binding.
     pub cidr_list:         Vec<String>,
     pub token_bound_cidrs: Vec<String>,
+    /// What it was issued with, e.g. the host that holds it.
+    pub metadata:          BTreeMap<String, String>,
 }
 
 fn verify_kv_v2(mount: &str, ty: &str, ver: &str) -> Result<()> {

@@ -360,11 +360,49 @@ pub struct AppRoleCredentials {
     pub secret_id: String,
 }
 
-#[derive(Clone, Debug)]
+/// What one `setup` run issued: one entry per role it was asked to set up.
+#[derive(Clone, Debug, Default)]
 pub struct SetupResult {
-    pub proxy:  AppRoleCredentials,
-    pub admin:  AppRoleCredentials,
-    pub admind: AppRoleCredentials,
+    pub proxy:  Option<AppRoleCredentials>,
+    pub admin:  Option<AppRoleCredentials>,
+    pub admind: Option<AppRoleCredentials>,
+}
+
+/// The metadata key a secret id's host is recorded under.
+pub const HOST_METADATA_KEY: &str = "s32p_host";
+
+/// What every secret id a `setup` run issues carries: the host that will hold
+/// it, and the addresses it (and the tokens it logs in to) is accepted from.
+/// Both empty: a plain secret id, bound by its role only.
+#[derive(Clone, Debug, Default)]
+pub struct SecretIdBinding {
+    pub host:  Option<String>,
+    pub cidrs: Vec<String>,
+}
+
+/// What one `setup` run does beyond the fixed structure: which roles, bound
+/// to which addresses, and what their new secret ids carry.
+#[derive(Clone, Debug)]
+pub struct SetupPlan {
+    pub roles:   SetupRoles,
+    pub cidrs:   RoleCidrs,
+    pub binding: SecretIdBinding,
+}
+
+/// The roles a `setup` run writes, binds and issues secret ids for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetupRoles {
+    pub proxy:  bool,
+    pub admin:  bool,
+    pub admind: bool,
+}
+
+impl SetupRoles {
+    pub const ALL: SetupRoles = SetupRoles { proxy: true, admin: true, admind: true };
+
+    pub fn is_empty(&self) -> bool {
+        !(self.proxy || self.admin || self.admind)
+    }
 }
 
 /// The proxy's AppRole: read-only on the directory.
@@ -439,8 +477,12 @@ impl OpenBaoAdmin {
         approle_mount: String,
         kv_mount: String,
         prefix: String,
-        cidrs: &RoleCidrs,
+        plan: &SetupPlan,
     ) -> Result<SetupResult> {
+        let SetupPlan { roles, cidrs, binding } = plan;
+        if roles.is_empty() {
+            return Err(anyhow!("setup: no role to set up"));
+        }
         let http = build_openbao_http_client()?;
         let client = OpenBaoClient::new_token(address, root_token, http);
 
@@ -474,29 +516,42 @@ path "{kv_mount}/metadata/{prefix}/*" {{
 "#
         );
 
-        // Each role has a policy of the same name.
-        let roles = [
-            (PROXY_ROLE, &read_policy, &cidrs.proxy),
-            (ADMIN_ROLE, &write_policy, &cidrs.admin),
-            (ADMIND_ROLE, &write_policy, &cidrs.admind),
+        // Each role has a policy of the same name. Only the roles asked for are
+        // written: a role left out keeps its policy, binding and secret ids.
+        let mut metadata = BTreeMap::new();
+        if let Some(host) = &binding.host {
+            metadata.insert(HOST_METADATA_KEY.to_string(), host.clone());
+        }
+        let mut result = SetupResult::default();
+        let wanted = [
+            (roles.proxy, PROXY_ROLE, &read_policy, &cidrs.proxy, &mut result.proxy),
+            (roles.admin, ADMIN_ROLE, &write_policy, &cidrs.admin, &mut result.admin),
+            (roles.admind, ADMIND_ROLE, &write_policy, &cidrs.admind, &mut result.admind),
         ];
-        let mut issued = Vec::with_capacity(roles.len());
-        for (role, policy, bound) in roles {
+        for (want, role, policy, bound, slot) in wanted {
+            if !want {
+                continue;
+            }
             client.set_acl_policy(role, policy).await?;
             client.set_approle_role(&approle_mount, role, &[role.to_string()]).await?;
             if let Some(bound) = bound {
                 client.set_approle_role_cidrs(&approle_mount, role, bound).await?;
             }
-            issued.push(AppRoleCredentials {
+            *slot = Some(AppRoleCredentials {
                 role_name: role.to_string(),
                 role_id:   client.read_approle_role_id(&approle_mount, role).await?,
-                secret_id: client.generate_approle_secret_id(&approle_mount, role).await?,
+                secret_id: client
+                    .generate_approle_secret_id_with(
+                        &approle_mount,
+                        role,
+                        &metadata,
+                        &binding.cidrs,
+                    )
+                    .await
+                    .with_context(|| format!("issuing a secret id for {role}"))?,
             });
         }
-
-        let [proxy, admin, admind]: [AppRoleCredentials; 3] =
-            issued.try_into().map_err(|_| anyhow!("setup: expected three roles"))?;
-        Ok(SetupResult { proxy, admin, admind })
+        Ok(result)
     }
 
     /* ----------------------------- AppRole secret ids ----------------------------- */

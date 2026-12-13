@@ -3,9 +3,10 @@ pub mod versity_iam;
 pub mod yaml;
 
 pub use openbao::{
-    ADMIN_ROLE, ADMIND_ROLE, AppRoleCredentials, KeyIndexReport, NameIndexReport, OpenBaoAdmin,
-    OpenBaoAuth, PROXY_ROLE, PublicNameIndexReport, PublicNameTaken, PublicStaleClaim, PublicWrite,
-    RoleCidrs, SetupResult, StaleClaim, StaleKeyEntry, StaleKeyReason, StaleReason, put_grant,
+    ADMIN_ROLE, ADMIND_ROLE, AppRoleCredentials, HOST_METADATA_KEY, KeyIndexReport,
+    NameIndexReport, OpenBaoAdmin, OpenBaoAuth, PROXY_ROLE, PublicNameIndexReport, PublicNameTaken,
+    PublicStaleClaim, PublicWrite, RoleCidrs, SecretIdBinding, SetupPlan, SetupResult, SetupRoles,
+    StaleClaim, StaleKeyEntry, StaleKeyReason, StaleReason, put_grant,
 };
 pub use s32p_directory::{
     openbao_client::SecretIdInfo,
