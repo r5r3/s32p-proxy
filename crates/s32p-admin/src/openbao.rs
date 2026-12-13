@@ -20,7 +20,7 @@ use s32p_directory::{
         },
     },
     now_unix,
-    openbao_client::{CasOutcome, OpenBaoClient, build_openbao_http_client},
+    openbao_client::{CasOutcome, OpenBaoClient, SecretIdInfo, build_openbao_http_client},
     parse_directory_yaml_str, render_directory_yaml_string,
     types::{
         AccessLevel, AclEntry, AliasDoc, BrowseGrant, BrowseRootDoc, BucketDoc, Principal,
@@ -362,8 +362,27 @@ pub struct AppRoleCredentials {
 
 #[derive(Clone, Debug)]
 pub struct SetupResult {
-    pub proxy: AppRoleCredentials,
-    pub admin: AppRoleCredentials,
+    pub proxy:  AppRoleCredentials,
+    pub admin:  AppRoleCredentials,
+    pub admind: AppRoleCredentials,
+}
+
+/// The proxy's AppRole: read-only on the directory.
+pub const PROXY_ROLE: &str = "s32p-proxy";
+/// The operator's AppRole, for `s32p-ctl`: read and write.
+pub const ADMIN_ROLE: &str = "s32p-admin";
+/// `s32p-admind`'s AppRole: read and write, under a policy of its own so that
+/// it can be narrowed, bound and revoked apart from the operator's.
+pub const ADMIND_ROLE: &str = "s32p-admind";
+
+/// The source addresses each role is bound to (`secret_id_bound_cidrs` and
+/// `token_bound_cidrs`). `None` leaves a role's binding as it is, so a re-run
+/// of setup that names no address keeps one set earlier.
+#[derive(Clone, Debug, Default)]
+pub struct RoleCidrs {
+    pub proxy:  Option<Vec<String>>,
+    pub admin:  Option<Vec<String>>,
+    pub admind: Option<Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -420,6 +439,7 @@ impl OpenBaoAdmin {
         approle_mount: String,
         kv_mount: String,
         prefix: String,
+        cidrs: &RoleCidrs,
     ) -> Result<SetupResult> {
         let http = build_openbao_http_client()?;
         let client = OpenBaoClient::new_token(address, root_token, http);
@@ -430,10 +450,7 @@ impl OpenBaoAdmin {
         client.ensure_kv_v2_mount(&kv_mount).await?;
         client.enable_auth_approle(&approle_mount).await?;
 
-        let proxy_role = "s32p-proxy";
-        let admin_role = "s32p-admin";
-
-        let proxy_policy = format!(
+        let read_policy = format!(
             r#"
 path "{kv_mount}/data/{prefix}/*" {{
   capabilities = ["read"]
@@ -445,7 +462,7 @@ path "{kv_mount}/metadata/{prefix}/*" {{
 "#
         );
 
-        let admin_policy = format!(
+        let write_policy = format!(
             r#"
 path "{kv_mount}/data/{prefix}/*" {{
   capabilities = ["create","read","update","delete","list"]
@@ -457,34 +474,80 @@ path "{kv_mount}/metadata/{prefix}/*" {{
 "#
         );
 
-        client.set_acl_policy(proxy_role, &proxy_policy).await?;
-        client.set_acl_policy(admin_role, &admin_policy).await?;
+        // Each role has a policy of the same name.
+        let roles = [
+            (PROXY_ROLE, &read_policy, &cidrs.proxy),
+            (ADMIN_ROLE, &write_policy, &cidrs.admin),
+            (ADMIND_ROLE, &write_policy, &cidrs.admind),
+        ];
+        let mut issued = Vec::with_capacity(roles.len());
+        for (role, policy, bound) in roles {
+            client.set_acl_policy(role, policy).await?;
+            client.set_approle_role(&approle_mount, role, &[role.to_string()]).await?;
+            if let Some(bound) = bound {
+                client.set_approle_role_cidrs(&approle_mount, role, bound).await?;
+            }
+            issued.push(AppRoleCredentials {
+                role_name: role.to_string(),
+                role_id:   client.read_approle_role_id(&approle_mount, role).await?,
+                secret_id: client.generate_approle_secret_id(&approle_mount, role).await?,
+            });
+        }
 
-        client
-            .set_approle_role(&approle_mount, proxy_role, &[proxy_role.to_string()])
-            .await?;
-        client
-            .set_approle_role(&approle_mount, admin_role, &[admin_role.to_string()])
-            .await?;
+        let [proxy, admin, admind]: [AppRoleCredentials; 3] =
+            issued.try_into().map_err(|_| anyhow!("setup: expected three roles"))?;
+        Ok(SetupResult { proxy, admin, admind })
+    }
 
-        let proxy_role_id = client.read_approle_role_id(&approle_mount, proxy_role).await?;
-        let proxy_secret_id = client.generate_approle_secret_id(&approle_mount, proxy_role).await?;
+    /* ----------------------------- AppRole secret ids ----------------------------- */
 
-        let admin_role_id = client.read_approle_role_id(&approle_mount, admin_role).await?;
-        let admin_secret_id = client.generate_approle_secret_id(&approle_mount, admin_role).await?;
+    /// Every secret id of `role`, oldest first. One that disappears between
+    /// the listing and its lookup is left out.
+    pub async fn list_secret_ids(
+        &self,
+        approle_mount: &str,
+        role: &str,
+    ) -> Result<Vec<SecretIdInfo>> {
+        let accessors = self.client.list_approle_secret_id_accessors(approle_mount, role).await?;
+        let mut out = Vec::with_capacity(accessors.len());
+        for accessor in accessors {
+            if let Some(info) = self
+                .client
+                .lookup_approle_secret_id_accessor(approle_mount, role, &accessor)
+                .await?
+            {
+                out.push(info);
+            }
+        }
+        out.sort_by(|a, b| {
+            a.created_at_nanos
+                .unwrap_or(i128::MIN)
+                .cmp(&b.created_at_nanos.unwrap_or(i128::MIN))
+                .then_with(|| a.accessor.cmp(&b.accessor))
+        });
+        Ok(out)
+    }
 
-        Ok(SetupResult {
-            proxy: AppRoleCredentials {
-                role_name: proxy_role.to_string(),
-                role_id:   proxy_role_id,
-                secret_id: proxy_secret_id,
-            },
-            admin: AppRoleCredentials {
-                role_name: admin_role.to_string(),
-                role_id:   admin_role_id,
-                secret_id: admin_secret_id,
-            },
-        })
+    /// The secret id `secret_id` of `role`, by value: what an in-use file holds.
+    pub async fn find_secret_id(
+        &self,
+        approle_mount: &str,
+        role: &str,
+        secret_id: &str,
+    ) -> Result<Option<SecretIdInfo>> {
+        self.client.lookup_approle_secret_id(approle_mount, role, secret_id).await
+    }
+
+    /// Revoke one secret id of `role` by its accessor.
+    pub async fn destroy_secret_id(
+        &self,
+        approle_mount: &str,
+        role: &str,
+        accessor: &str,
+    ) -> Result<()> {
+        self.client
+            .destroy_approle_secret_id_accessor(approle_mount, role, accessor)
+            .await
     }
 
     /* ----------------------------- KV helpers ----------------------------- */

@@ -702,6 +702,218 @@ impl OpenBaoClient {
 
         Ok(r.data.ok_or_else(|| anyhow!("generate secret-id: missing data"))?.secret_id)
     }
+
+    /// Bind a role to source addresses: `secret_id_bound_cidrs` (where a login
+    /// may come from) and `token_bound_cidrs` (where its token may be used
+    /// from), both set to `cidrs`. Only these two fields are written; the
+    /// role's policies stay as they are.
+    ///
+    /// The binding is the **role's**, and OpenBao checks it on every login, so
+    /// it covers secret ids issued before it was set just as much as new ones.
+    pub async fn set_approle_role_cidrs(
+        &self,
+        approle_mount: &str,
+        role_name: &str,
+        cidrs: &[String],
+    ) -> Result<()> {
+        let m = trim_slashes(approle_mount);
+        let r = trim_slashes(role_name);
+        let api_path = format!("auth/{m}/role/{r}");
+
+        self.send_ok(
+            self.request(Method::POST, &api_path).await?.json(&json!({
+                "secret_id_bound_cidrs": cidrs,
+                "token_bound_cidrs": cidrs,
+            })),
+            "bind approle role",
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// The accessors of a role's secret ids. Empty when it has none. A role
+    /// that does not exist is an error, never an empty list: "nothing to
+    /// remove" must not be what a misspelt role name looks like.
+    pub async fn list_approle_secret_id_accessors(
+        &self,
+        approle_mount: &str,
+        role_name: &str,
+    ) -> Result<Vec<String>> {
+        #[derive(Debug, Deserialize)]
+        struct Resp {
+            data: Option<Data>,
+        }
+        #[derive(Debug, Deserialize)]
+        struct Data {
+            keys: Vec<String>,
+        }
+
+        let m = trim_slashes(approle_mount);
+        let r = trim_slashes(role_name);
+        let api_path = format!("auth/{m}/role/{r}/secret-id");
+
+        let list_method = Method::from_bytes(b"LIST").context("construct LIST method")?;
+        let resp = self
+            .request(list_method, &api_path)
+            .await?
+            .send()
+            .await
+            .context("list secret-ids send")?;
+
+        // 404: the role exists and holds no secret id. (A missing role is a
+        // 400, "role ... does not exist", and stays an error below.)
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("list secret-ids of role {r}: {status} {body}"));
+        }
+        let r: Resp = resp.json().await.context("list secret-ids json parse")?;
+        Ok(r.data.map(|d| d.keys).unwrap_or_default())
+    }
+
+    /// What OpenBao holds about one secret id, by its accessor. `None` when
+    /// the role has no secret id with that accessor.
+    pub async fn lookup_approle_secret_id_accessor(
+        &self,
+        approle_mount: &str,
+        role_name: &str,
+        accessor: &str,
+    ) -> Result<Option<SecretIdInfo>> {
+        let m = trim_slashes(approle_mount);
+        let r = trim_slashes(role_name);
+        let api_path = format!("auth/{m}/role/{r}/secret-id-accessor/lookup");
+        let resp = self
+            .request(Method::POST, &api_path)
+            .await?
+            .json(&json!({ "secret_id_accessor": accessor }))
+            .send()
+            .await
+            .context("lookup secret-id accessor send")?;
+        Self::secret_id_info(resp, "lookup secret-id accessor").await
+    }
+
+    /// The same, by the secret id itself: how a secret id in a file is matched
+    /// to an accessor. `None` when the role has no such secret id.
+    pub async fn lookup_approle_secret_id(
+        &self,
+        approle_mount: &str,
+        role_name: &str,
+        secret_id: &str,
+    ) -> Result<Option<SecretIdInfo>> {
+        let m = trim_slashes(approle_mount);
+        let r = trim_slashes(role_name);
+        let api_path = format!("auth/{m}/role/{r}/secret-id/lookup");
+        let resp = self
+            .request(Method::POST, &api_path)
+            .await?
+            .json(&json!({ "secret_id": secret_id }))
+            .send()
+            .await
+            .context("lookup secret-id send")?;
+        Self::secret_id_info(resp, "lookup secret-id").await
+    }
+
+    async fn secret_id_info(resp: reqwest::Response, ctx: &str) -> Result<Option<SecretIdInfo>> {
+        #[derive(Debug, Deserialize)]
+        struct Resp {
+            data: Option<Data>,
+        }
+        #[derive(Debug, Deserialize)]
+        struct Data {
+            secret_id_accessor: String,
+            #[serde(default)]
+            creation_time:      Option<String>,
+            #[serde(default)]
+            last_updated_time:  Option<String>,
+            #[serde(default)]
+            expiration_time:    Option<String>,
+            #[serde(default)]
+            secret_id_num_uses: i64,
+            #[serde(default)]
+            cidr_list:          Option<Vec<String>>,
+            #[serde(default)]
+            token_bound_cidrs:  Option<Vec<String>>,
+        }
+
+        let status = resp.status();
+        // 204 and 404 both mean "no such secret id" depending on the version;
+        // a 500 is what an unknown accessor gets from some.
+        if status == StatusCode::NO_CONTENT || status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("{ctx}: {status} {body}"));
+        }
+        let r: Resp = resp.json().await.with_context(|| format!("{ctx}: json parse"))?;
+        let Some(d) = r.data else {
+            return Ok(None);
+        };
+        Ok(Some(SecretIdInfo {
+            accessor:          d.secret_id_accessor,
+            created_at:        d.creation_time.as_deref().and_then(parse_rfc3339),
+            created_at_nanos:  d.creation_time.as_deref().and_then(|t| {
+                time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339)
+                    .ok()
+                    .map(|t| t.unix_timestamp_nanos())
+            }),
+            last_updated_at:   d.last_updated_time.as_deref().and_then(parse_rfc3339),
+            // OpenBao reports "no expiry" as the zero time, 0001-01-01.
+            expires_at:        d
+                .expiration_time
+                .as_deref()
+                .and_then(parse_rfc3339)
+                .filter(|t| *t > 0),
+            num_uses:          d.secret_id_num_uses,
+            cidr_list:         d.cidr_list.unwrap_or_default(),
+            token_bound_cidrs: d.token_bound_cidrs.unwrap_or_default(),
+        }))
+    }
+
+    /// Revoke one secret id by its accessor. Idempotent only in the sense the
+    /// caller makes it: OpenBao answers an unknown accessor with an error, so
+    /// list first.
+    pub async fn destroy_approle_secret_id_accessor(
+        &self,
+        approle_mount: &str,
+        role_name: &str,
+        accessor: &str,
+    ) -> Result<()> {
+        let m = trim_slashes(approle_mount);
+        let r = trim_slashes(role_name);
+        let api_path = format!("auth/{m}/role/{r}/secret-id-accessor/destroy");
+        self.send_ok(
+            self.request(Method::POST, &api_path)
+                .await?
+                .json(&json!({ "secret_id_accessor": accessor })),
+            "destroy secret-id",
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+/// One AppRole secret id as OpenBao describes it. The secret id itself is never
+/// part of it: only its accessor, which can revoke it but not log in with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecretIdInfo {
+    pub accessor:          String,
+    /// Unix seconds.
+    pub created_at:        Option<i64>,
+    /// The same to the nanosecond, as OpenBao records it: what tells apart
+    /// secret ids issued within one second, as one `setup` run issues them.
+    pub created_at_nanos:  Option<i128>,
+    pub last_updated_at:   Option<i64>,
+    /// `None`: it does not expire.
+    pub expires_at:        Option<i64>,
+    /// Logins left; 0 means unlimited.
+    pub num_uses:          i64,
+    /// Addresses bound to this secret id itself, on top of the role's binding.
+    pub cidr_list:         Vec<String>,
+    pub token_bound_cidrs: Vec<String>,
 }
 
 fn verify_kv_v2(mount: &str, ty: &str, ver: &str) -> Result<()> {

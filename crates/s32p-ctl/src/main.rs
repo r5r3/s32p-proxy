@@ -6,7 +6,8 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use s32p_admin::{
-    OpenBaoAdmin, StaleKeyReason, StaleReason,
+    ADMIN_ROLE, ADMIND_ROLE, OpenBaoAdmin, PROXY_ROLE, RoleCidrs, SecretIdInfo, StaleKeyReason,
+    StaleReason,
     yaml::{
         DirectoryFileV1, load_directory_yaml_file, parse_directory_yaml_str,
         render_directory_yaml_string, save_directory_yaml_file,
@@ -161,9 +162,19 @@ fn apply_config_defaults(cli: &mut Cli) -> Result<()> {
 enum Cmd {
     /// Initialize backend structures.
     ///
-    /// - openbao: enable approle + create policies + create roles s32p-proxy(ro) and s32p-admin(rw)
+    /// - openbao: enable approle + create policies + create roles s32p-proxy (read),
+    ///   s32p-admin (write, for s32p-ctl) and s32p-admind (write), optionally bound
+    ///   to source addresses, and issue one new secret id for each
     /// - yaml: create an empty directory.yaml skeleton
     Setup(SetupArgs),
+
+    #[command(subcommand)]
+    /// List and revoke the AppRoles' secret ids (OpenBao only).
+    ///
+    /// Every `setup` issues new secret ids and leaves the old ones valid; these
+    /// commands find and remove them. They need a token with rights on the
+    /// AppRole mount (--token or VAULT_TOKEN): no AppRole can manage itself.
+    SecretId(SecretIdCmd),
 
     #[command(subcommand)]
     /// Manage users (add, remove, list) with the selected backend.
@@ -431,6 +442,210 @@ struct SetupArgs {
     /// For OpenBao: write admin secret_id to file
     #[arg(long)]
     admin_secret_id_file: Option<PathBuf>,
+
+    /// For OpenBao: write admind role_id to file
+    #[arg(long)]
+    admind_role_id_file:   Option<PathBuf>,
+    /// For OpenBao: write admind secret_id to file
+    #[arg(long)]
+    admind_secret_id_file: Option<PathBuf>,
+
+    /// Bind every role to these source addresses: a login is accepted from them
+    /// only, and its token used from them only (`secret_id_bound_cidrs` and
+    /// `token_bound_cidrs`). An address or a CIDR; repeat the option or separate
+    /// with commas. OpenBao checks a role's binding on every login, so it covers
+    /// secret ids issued earlier too. Not given: a role's binding stays as it is.
+    #[arg(long, value_delimiter = ',')]
+    cidr: Vec<String>,
+
+    /// As --cidr, for s32p-proxy only; takes precedence over --cidr.
+    #[arg(long, value_delimiter = ',')]
+    proxy_cidr: Vec<String>,
+
+    /// As --cidr, for s32p-admin only; takes precedence over --cidr.
+    #[arg(long, value_delimiter = ',')]
+    admin_cidr: Vec<String>,
+
+    /// As --cidr, for s32p-admind only; takes precedence over --cidr.
+    #[arg(long, value_delimiter = ',')]
+    admind_cidr: Vec<String>,
+}
+
+impl SetupArgs {
+    /// The binding for each role: its own option, else --cidr, else none.
+    fn role_cidrs(&self) -> Result<RoleCidrs> {
+        let pick = |own: &[String]| -> Result<Option<Vec<String>>> {
+            let list = if own.is_empty() { &self.cidr[..] } else { own };
+            if list.is_empty() {
+                return Ok(None);
+            }
+            list.iter().map(|c| validate_cidr(c)).collect::<Result<Vec<_>>>().map(Some)
+        };
+        Ok(RoleCidrs {
+            proxy:  pick(&self.proxy_cidr)?,
+            admin:  pick(&self.admin_cidr)?,
+            admind: pick(&self.admind_cidr)?,
+        })
+    }
+}
+
+/// An address or a CIDR, refused here rather than by OpenBao halfway through
+/// setup. A bare address becomes a /32 (or /128): OpenBao takes only CIDR
+/// notation for `secret_id_bound_cidrs`.
+fn validate_cidr(value: &str) -> Result<String> {
+    let v = value.trim();
+    if let Ok(net) = v.parse::<ipnet::IpNet>() {
+        return Ok(net.to_string());
+    }
+    if let Ok(addr) = v.parse::<std::net::IpAddr>() {
+        return Ok(ipnet::IpNet::from(addr).to_string());
+    }
+    Err(anyhow!("{value:?} is neither an IP address nor a CIDR"))
+}
+
+/* ------------------- secret ids ------------------- */
+
+/// The AppRoles setup creates.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+enum RoleArg {
+    Proxy,
+    Admin,
+    Admind,
+}
+
+impl RoleArg {
+    const ALL: [RoleArg; 3] = [RoleArg::Proxy, RoleArg::Admin, RoleArg::Admind];
+
+    fn role_name(self) -> &'static str {
+        match self {
+            RoleArg::Proxy => PROXY_ROLE,
+            RoleArg::Admin => ADMIN_ROLE,
+            RoleArg::Admind => ADMIND_ROLE,
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum SecretIdCmd {
+    /// List a role's secret ids, oldest first: accessor, when issued, expiry,
+    /// uses left and the addresses bound to the secret id itself. The secret
+    /// ids themselves are never shown.
+    Ls(SecretIdLsArgs),
+    /// Revoke secret ids by accessor.
+    Rm(SecretIdRmArgs),
+    /// Revoke every secret id of a role but the ones still in use.
+    ///
+    /// Reports by default and exits 2 while it would revoke something;
+    /// `--write` revokes.
+    Prune(SecretIdPruneArgs),
+}
+
+#[derive(Args, Debug)]
+struct SecretIdLsArgs {
+    /// The role to list; repeat for several. Default: all three.
+    #[arg(long, value_enum)]
+    role: Vec<RoleArg>,
+
+    /// A secret id file in use, e.g. /etc/s32p/proxy_secret_id; the secret id
+    /// it holds is marked. Repeatable.
+    #[arg(long)]
+    in_use: Vec<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+struct SecretIdRmArgs {
+    #[arg(long, value_enum)]
+    role: RoleArg,
+
+    /// Accessors of the secret ids to revoke, as `secret-id ls` shows them.
+    #[arg(required = true)]
+    accessor: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct SecretIdPruneArgs {
+    #[arg(long, value_enum)]
+    role: RoleArg,
+
+    /// A secret id file in use (e.g. /etc/s32p/proxy_secret_id): the secret id
+    /// it holds is kept. Repeatable. A file whose secret id the role does not
+    /// have is an error, never "keep nothing".
+    #[arg(long)]
+    in_use: Vec<PathBuf>,
+
+    /// Also keep this many of the newest secret ids.
+    #[arg(long, default_value_t = 0)]
+    keep_newest: usize,
+
+    /// Revoke instead of only reporting.
+    #[arg(long)]
+    write: bool,
+}
+
+/// The token-authenticated client the secret-id commands need: an AppRole
+/// cannot list or revoke its own secret ids.
+async fn openbao_token_admin(conn: &OpenBaoConnArgs) -> Result<(OpenBaoAdmin, String)> {
+    if conn.auth.token.is_none() {
+        return Err(anyhow!(
+            "secret-id needs a token with rights on the AppRole mount (--token or \
+             VAULT_TOKEN); an AppRole cannot manage its own secret ids"
+        ));
+    }
+    let mount = conn.auth.approle_mount.clone().unwrap_or_else(|| "approle".to_string());
+    Ok((openbao_admin(conn).await?, mount))
+}
+
+/// The secret id each `--in-use` file holds, matched to its accessor. A file
+/// the role has no secret id for is an error: it names the wrong role, or a
+/// secret id already revoked — either way nothing should be pruned against it.
+async fn in_use_accessors(
+    admin: &OpenBaoAdmin,
+    mount: &str,
+    role: &str,
+    files: &[PathBuf],
+    strict: bool,
+) -> Result<BTreeMap<String, PathBuf>> {
+    let mut out = BTreeMap::new();
+    for file in files {
+        let secret = OpenBaoAuthArgs::read_trimmed(file)?;
+        match admin.find_secret_id(mount, role, &secret).await? {
+            Some(info) => {
+                out.insert(info.accessor, file.clone());
+            }
+            None if strict => {
+                return Err(anyhow!(
+                    "{} holds no secret id of role {role} (wrong role, or already revoked)",
+                    file.display()
+                ));
+            }
+            None => {}
+        }
+    }
+    Ok(out)
+}
+
+fn fmt_unix(t: Option<i64>) -> String {
+    t.and_then(|t| time::OffsetDateTime::from_unix_timestamp(t).ok())
+        .and_then(|t| t.format(&time::format_description::well_known::Rfc3339).ok())
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn secret_id_line(role: &str, info: &SecretIdInfo, in_use: Option<&PathBuf>) -> String {
+    let expires = match info.expires_at {
+        None => "never".to_string(),
+        t => fmt_unix(t),
+    };
+    let uses = match info.num_uses {
+        0 => "unlimited".to_string(),
+        n => n.to_string(),
+    };
+    let cidrs = if info.cidr_list.is_empty() { "-".to_string() } else { info.cidr_list.join(",") };
+    let mark = in_use.map(|f| format!("\tin use: {}", f.display())).unwrap_or_default();
+    format!(
+        "{role}\t{}\tissued {}\texpires {expires}\tuses {uses}\tcidrs {cidrs}{mark}",
+        info.accessor,
+        fmt_unix(info.created_at)
+    )
 }
 
 fn write_secret_file(path: &Path, contents: &str) -> Result<()> {
@@ -2027,22 +2242,38 @@ async fn async_main() -> Result<()> {
                     .clone()
                     .ok_or_else(|| anyhow!("setup(openbao) requires --token or VAULT_TOKEN"))?;
 
+                let cidrs = args.role_cidrs()?;
                 let res = OpenBaoAdmin::setup(
                     address,
                     root_token,
                     openbao.auth.approle_mount.clone().unwrap_or_else(|| "approle".to_string()),
                     openbao.kv_mount.clone().unwrap_or_else(|| "secret".to_string()),
                     openbao.prefix.clone().unwrap_or_else(|| "s32p".to_string()),
+                    &cidrs,
                 )
                 .await?;
 
                 println!("Created/updated AppRoles:");
-                println!("- {} role_id={}", res.proxy.role_name, res.proxy.role_id);
-                println!("- {} role_id={}", res.admin.role_name, res.admin.role_id);
+                for (creds, bound) in [
+                    (&res.proxy, &cidrs.proxy),
+                    (&res.admin, &cidrs.admin),
+                    (&res.admind, &cidrs.admind),
+                ] {
+                    let bound = match bound {
+                        Some(list) => format!(" bound to {}", list.join(",")),
+                        None => String::new(),
+                    };
+                    println!("- {} role_id={}{bound}", creds.role_name, creds.role_id);
+                }
                 println!();
                 println!("Secret IDs (store securely):");
                 println!("- {} secret_id={}", res.proxy.role_name, res.proxy.secret_id);
                 println!("- {} secret_id={}", res.admin.role_name, res.admin.secret_id);
+                println!("- {} secret_id={}", res.admind.role_name, res.admind.secret_id);
+                println!();
+                println!(
+                    "Earlier secret ids are still valid: `s32p-ctl secret-id prune` revokes them."
+                );
 
                 if let Some(p) = args.proxy_role_id_file.as_deref() {
                     write_secret_file(p, &res.proxy.role_id)?;
@@ -2055,6 +2286,12 @@ async fn async_main() -> Result<()> {
                 }
                 if let Some(p) = args.admin_secret_id_file.as_deref() {
                     write_secret_file(p, &res.admin.secret_id)?;
+                }
+                if let Some(p) = args.admind_role_id_file.as_deref() {
+                    write_secret_file(p, &res.admind.role_id)?;
+                }
+                if let Some(p) = args.admind_secret_id_file.as_deref() {
+                    write_secret_file(p, &res.admind.secret_id)?;
                 }
             }
             Backend::Yaml => {
@@ -2880,6 +3117,88 @@ async fn async_main() -> Result<()> {
             }
         }
 
+        Cmd::SecretId(sub) => {
+            let Backend::Openbao = backend else {
+                return Err(anyhow!("secret-id needs --backend openbao"));
+            };
+            let (admin, mount) = openbao_token_admin(&openbao).await?;
+            match sub {
+                SecretIdCmd::Ls(args) => {
+                    let roles =
+                        if args.role.is_empty() { RoleArg::ALL.to_vec() } else { args.role };
+                    for role in roles {
+                        let role = role.role_name();
+                        let in_use =
+                            in_use_accessors(&admin, &mount, role, &args.in_use, false).await?;
+                        let ids = admin.list_secret_ids(&mount, role).await?;
+                        if ids.is_empty() {
+                            println!("{role}\t(no secret ids)");
+                        }
+                        for info in &ids {
+                            println!("{}", secret_id_line(role, info, in_use.get(&info.accessor)));
+                        }
+                    }
+                }
+                SecretIdCmd::Rm(args) => {
+                    let role = args.role.role_name();
+                    // OpenBao answers an unknown accessor with a 500, so check
+                    // first and say which one is wrong.
+                    let known: HashSet<String> = admin
+                        .list_secret_ids(&mount, role)
+                        .await?
+                        .into_iter()
+                        .map(|i| i.accessor)
+                        .collect();
+                    if let Some(bad) = args.accessor.iter().find(|a| !known.contains(*a)) {
+                        return Err(anyhow!("role {role} has no secret id with accessor {bad}"));
+                    }
+                    for accessor in &args.accessor {
+                        admin.destroy_secret_id(&mount, role, accessor).await?;
+                        println!("revoked {role} {accessor}");
+                    }
+                }
+                SecretIdCmd::Prune(args) => {
+                    let role = args.role.role_name();
+                    if args.in_use.is_empty() && args.keep_newest == 0 {
+                        return Err(anyhow!(
+                            "prune would revoke every secret id of {role}: name the ones in use \
+                             with --in-use, or keep some with --keep-newest"
+                        ));
+                    }
+                    let in_use = in_use_accessors(&admin, &mount, role, &args.in_use, true).await?;
+                    let ids = admin.list_secret_ids(&mount, role).await?;
+                    // oldest first, so the newest are the tail
+                    let newest: HashSet<&str> = ids
+                        .iter()
+                        .rev()
+                        .take(args.keep_newest)
+                        .map(|i| i.accessor.as_str())
+                        .collect();
+                    let mut revoke = Vec::new();
+                    for info in &ids {
+                        let kept = in_use.get(&info.accessor);
+                        if kept.is_some() || newest.contains(info.accessor.as_str()) {
+                            println!("keep\t{}", secret_id_line(role, info, kept));
+                        } else {
+                            revoke.push(info);
+                        }
+                    }
+                    for info in &revoke {
+                        if args.write {
+                            admin.destroy_secret_id(&mount, role, &info.accessor).await?;
+                            println!("revoked\t{}", secret_id_line(role, info, None));
+                        } else {
+                            println!("revoke\t{}", secret_id_line(role, info, None));
+                        }
+                    }
+                    if !args.write && !revoke.is_empty() {
+                        println!("{} secret id(s) would be revoked; --write revokes", revoke.len());
+                        std::process::exit(2);
+                    }
+                }
+            }
+        }
+
         Cmd::ReindexKeys(args) => {
             // Self-service keys need OpenBao (companion §10.2), and so does their
             // index: a yaml directory is one file with nothing to keep in step.
@@ -3151,6 +3470,44 @@ mod tests {
     use s32p_directory::posix_users::PosixIds;
 
     use super::*;
+
+    #[test]
+    fn a_bare_address_is_bound_as_a_single_host() {
+        assert_eq!(validate_cidr("10.1.2.3").unwrap(), "10.1.2.3/32");
+        assert_eq!(validate_cidr(" 2001:db8::1 ").unwrap(), "2001:db8::1/128");
+        assert_eq!(validate_cidr("10.0.0.0/8").unwrap(), "10.0.0.0/8");
+        assert!(validate_cidr("10.0.0.300").is_err());
+        assert!(validate_cidr("s3.example.org").is_err());
+    }
+
+    #[derive(Parser)]
+    struct SetupOnly {
+        #[command(flatten)]
+        args: SetupArgs,
+    }
+
+    #[test]
+    fn a_role_takes_its_own_binding_before_the_common_one() {
+        let args = SetupOnly::try_parse_from([
+            "setup",
+            "--cidr",
+            "10.0.0.5",
+            "--admin-cidr",
+            "192.0.2.0/24,192.0.2.77",
+        ])
+        .unwrap()
+        .args;
+        let c = args.role_cidrs().unwrap();
+        assert_eq!(c.proxy.as_deref(), Some(&["10.0.0.5/32".to_string()][..]));
+        assert_eq!(c.admind, c.proxy);
+        assert_eq!(
+            c.admin.as_deref(),
+            Some(&["192.0.2.0/24".to_string(), "192.0.2.77/32".to_string()][..])
+        );
+
+        let none = SetupOnly::try_parse_from(["setup"]).unwrap().args.role_cidrs().unwrap();
+        assert!(none.proxy.is_none() && none.admin.is_none() && none.admind.is_none());
+    }
 
     /* ------------------- names a key-grant conversion changes ------------------- */
 
