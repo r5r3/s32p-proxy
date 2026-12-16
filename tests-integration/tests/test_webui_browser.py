@@ -20,6 +20,7 @@ browser-compatibility matrix — one Chromium, the one already installed (see
 
 from __future__ import annotations
 
+import json
 import re
 
 import pytest
@@ -438,6 +439,13 @@ def test_a_key_is_created_through_the_pages_and_its_secret_shown_once(
     )
     assert secret.strip(), "the view exists to show one"
     assert secret not in page.url
+
+    # The MinIO client's snippet is a whole file of its own, with this key in it.
+    page.get_by_text("Ready to paste into a client").click()
+    minio = page.locator(".block", has_text="~/.mcli/config.json").locator("code")
+    expect(minio).to_be_visible()
+    alias = json.loads(minio.inner_text())["aliases"]["s32p"]
+    assert (alias["accessKey"], alias["secretKey"]) == (name, secret.strip())
 
     page.get_by_role("button", name="I have saved this").click()
     expect(page.get_by_role("heading", name="Your buckets")).to_be_visible()

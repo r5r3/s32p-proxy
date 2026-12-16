@@ -105,6 +105,7 @@
     "copyFailed": "Dieser Browser hat das Kopieren durch die Seite nicht erlaubt. Bitte markieren Sie den Text und kopieren Sie ihn selbst.",
     "acknowledge": "Ich habe es gespeichert",
     "snippets": "Zum Einfügen in einen Client",
+    "minioExisting": "MinIO-Client (mcli): Wenn es die Datei schon gibt, ergänzen Sie darin nur den Eintrag \"s32p\" unter \"aliases\".",
     "noEndpoint": "Diesem Portal ist die Adresse des S3-Dienstes nicht bekannt; in den Vorlagen steht daher <endpoint> an ihrer Stelle. Tragen Sie dort die Adresse ein, die Sie für S3 verwenden.",
     "goneHeading": "Dieses Geheimnis ist fort",
     "goneBody": "Ein Geheimnis existiert in genau einer Antwort — in der, die es ausgegeben hat — und diese Seite hält es nicht mehr. Neu laden bringt es nicht zurück. Erneuern Sie den Schlüssel für ein neues Geheimnis, oder erstellen Sie einen weiteren.",

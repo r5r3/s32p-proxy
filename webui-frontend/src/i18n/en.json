@@ -105,6 +105,7 @@
     "copyFailed": "This browser would not let the page copy for you. Select the text and copy it yourself.",
     "acknowledge": "I have saved this",
     "snippets": "Ready to paste into a client",
+    "minioExisting": "MinIO client (mcli): if the file already exists, add only the \"s32p\" entry to its \"aliases\".",
     "noEndpoint": "This portal does not know the address of the S3 service, so the snippets say <endpoint> where it belongs. Fill it in with the address you use for S3.",
     "goneHeading": "That secret is gone",
     "goneBody": "A secret exists in one answer, the one that issued it, and this page no longer holds it — reloading cannot bring it back. Rotate the key for a new secret, or create another key.",

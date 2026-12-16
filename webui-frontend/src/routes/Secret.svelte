@@ -65,6 +65,30 @@
     ["[profile s32p]", `region = ${region}`, `endpoint_url = ${endpoint}`].join("\n"),
   );
 
+  /** The MinIO client's whole file, which is what a first use needs. `path` on,
+   *  as rclone's `force_path_style`: virtual-hosted addressing needs names and
+   *  a certificate a deployment may not have. */
+  const minio = $derived(
+    shown === null
+      ? ""
+      : JSON.stringify(
+          {
+            version: "10",
+            aliases: {
+              s32p: {
+                url: endpoint,
+                accessKey: shown.key.access_key,
+                secretKey: shown.key.secret_key,
+                api: "S3v4",
+                path: "on",
+              },
+            },
+          },
+          null,
+          2,
+        ),
+  );
+
   function acknowledge(): void {
     forget();
     // `replace`, so the address that showed a secret is not a place the back
@@ -104,6 +128,8 @@
       <CopyBlock label="~/.config/rclone/rclone.conf" text={rclone} />
       <CopyBlock label="~/.aws/credentials" text={awsCredentials} />
       <CopyBlock label="~/.aws/config" text={awsConfig} />
+      <CopyBlock label="~/.mcli/config.json" text={minio} />
+      <p class="hint">{t("secret.minioExisting")}</p>
     </details>
 
     <Button variant="primary" onclick={acknowledge}>{t("secret.acknowledge")}</Button>
