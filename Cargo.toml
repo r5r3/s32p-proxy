@@ -60,7 +60,10 @@ mimalloc = "0.1.52"
 quick-xml = { version = "0.40", features = ["serialize"] }
 rand = "0.8"
 regex = "1.12.3"
-tokio = { version = "1" }
+# Below 1.54: from there on a zero-capacity `BufStream` panics, and pingora-core
+# 0.8.1 makes one for every connection it accepts. Lift with a pingora that does
+# not.
+tokio = { version = "1, <1.54" }
 tracing = "0.1"
 url = "2"
 uuid = { version = "1", features = ["v4"] }

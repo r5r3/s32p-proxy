@@ -77,13 +77,14 @@ pixi run webui-build
 pixi run node scripts/check-dist.mjs
 
 # 2. Every binary, without Lustre.
-cargo build --profile dist --workspace --bins
+# --locked: the versions Cargo.lock names, which are the ones that were tested.
+cargo build --locked --profile dist --workspace --bins
 
 # 3. The Lustre gateway: the only binary the feature changes. Its own target
 #    directory, so the two builds of s32p-gateway do not overwrite each other.
 if [ "$lustre" = 1 ]; then
     CARGO_TARGET_DIR="$root/target/dist-lustre" \
-        cargo build --profile dist -p s32p-gateway --features lustre --bin s32p-gateway
+        cargo build --locked --profile dist -p s32p-gateway --features lustre --bin s32p-gateway
 fi
 
 # 4. Source0: the binaries, plus the files the spec installs.

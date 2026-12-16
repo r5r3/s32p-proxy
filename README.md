@@ -1299,7 +1299,9 @@ against the build host's glibc. The script needs the toolchain in
 `openssl-devel` (`s32p-admind` speaks to LDAP over the system's OpenSSL). For the
 Lustre variant it also needs `lustre-devel`, ideally from the same Lustre
 release as the clients. It refuses a working tree with uncommitted changes
-unless given `--allow-dirty`. The release number is `1` for a commit tagged
+unless given `--allow-dirty`, and builds exactly the dependency versions in
+`Cargo.lock`: after changing dependencies or running `cargo update`, run the
+integration tests and commit the lock file. The release number is `1` for a commit tagged
 `v<version>` and `0.<date>git<commit>` otherwise.
 
 ---
