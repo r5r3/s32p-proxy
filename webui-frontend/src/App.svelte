@@ -7,6 +7,7 @@
   import { currentRoute, navigate } from "./lib/router.svelte";
   import { access } from "./lib/routing";
   import { session } from "./lib/session.svelte";
+  import { siteStrings } from "./lib/site.svelte";
   import NotFound from "./routes/NotFound.svelte";
 
   const route = $derived(currentRoute());
@@ -17,6 +18,13 @@
     // `replace`, so the back button does not lead to a page this browser is
     // no longer allowed to see.
     if (allowed === "signIn") navigate("/", { replace: true });
+  });
+
+  $effect(() => {
+    // The tab says what the site calls this, when the site says so — in the
+    // language in use, so switching language changes it too.
+    const named = siteStrings().product_name;
+    if (named !== undefined && named !== "") document.title = named;
   });
 </script>
 

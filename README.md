@@ -1365,6 +1365,8 @@ theme is a directory of its own — token overrides, a logo, licensed fonts and 
 `S32P_DEV_THEME_DIR` in `dev-stack.env`, or pass `--theme-dir`, and check it
 with `pixi run check-theme -- <dir>` before deploying it. In production it is
 `theme.dir` in `etc/s32p-webui.yaml`, delivered like the TLS certificate.
+Deployments that share a theme set their own name with `theme.product_name`
+(`{de: …, en: …}`) there; it replaces the one in `theme.toml`.
 
 ---
 

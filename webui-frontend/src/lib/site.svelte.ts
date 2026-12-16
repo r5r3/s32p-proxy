@@ -52,9 +52,6 @@ export async function loadSite(): Promise<void> {
     if (!answer.ok) return;
     const loaded = (await answer.json()) as SiteAnswer;
     site.byLocale = loaded.strings ?? {};
-    // The tab says what the site calls this, when the site says so.
-    const named = siteStrings().product_name;
-    if (named !== undefined && named !== "") document.title = named;
   } catch {
     return;
   }

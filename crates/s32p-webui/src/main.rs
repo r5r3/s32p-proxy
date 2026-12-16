@@ -85,7 +85,8 @@ fn main() -> Result<()> {
     let service = cfg.admin_api.credentials()?;
     let trust = cfg.admin_api.trust()?;
     let tls = tls::server_config(&cfg.server.tls)?;
-    let theme = theme::Theme::load(cfg.theme.dir.as_deref())?;
+    let theme =
+        theme::Theme::load(cfg.theme.dir.as_deref())?.named(cfg.theme.product_name.as_ref());
     let client =
         s32p_api::Client::new(&cfg.admin_api.url, trust).context("build the admin API client")?;
 

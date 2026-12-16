@@ -38,7 +38,40 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct ThemeConfig {
     #[serde(default)]
-    pub dir: Option<PathBuf>,
+    pub dir:          Option<PathBuf>,
+    /// What this deployment is called, in place of the theme's `product_name`:
+    /// one theme package serves several deployments, each with its own name.
+    #[serde(default)]
+    pub product_name: Option<ProductName>,
+}
+
+/// A name per language. One left out takes the other's.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProductName {
+    #[serde(default)]
+    pub de: Option<String>,
+    #[serde(default)]
+    pub en: Option<String>,
+}
+
+impl ProductName {
+    /// The name in `locale`, or in the other language where that has none.
+    pub fn in_locale(&self, locale: &str) -> Option<&str> {
+        let (own, other) = if locale == "de" { (&self.de, &self.en) } else { (&self.en, &self.de) };
+        own.as_deref().or(other.as_deref())
+    }
+
+    fn check(&self) -> Result<()> {
+        let given = [&self.de, &self.en];
+        if given.iter().all(|name| name.is_none()) {
+            bail!("theme.product_name names nothing: give `de`, `en` or both, or leave it out");
+        }
+        if given.into_iter().flatten().any(|name| name.trim().is_empty()) {
+            bail!("theme.product_name must not be empty in any language");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -218,6 +251,9 @@ impl Config {
     }
 
     fn check(&self) -> Result<()> {
+        if let Some(name) = &self.theme.product_name {
+            name.check()?;
+        }
         if self.session.idle_timeout_mins == 0 || self.session.absolute_max_hours == 0 {
             bail!("session.idle_timeout_mins and session.absolute_max_hours must not be zero");
         }
@@ -355,9 +391,25 @@ admin_api:
 "#;
 
     #[test]
+    fn a_product_name_is_per_language_and_never_empty() {
+        let with = |name: &str| parse(&format!("{MINIMAL}theme:\n  product_name: {name}\n"));
+        let name = |text: &str| with(text).expect(text).theme.product_name.expect("a name");
+
+        let both = name("{de: Objektspeicher, en: Object Store}");
+        assert_eq!(both.in_locale("de"), Some("Objektspeicher"));
+        assert_eq!(both.in_locale("en"), Some("Object Store"));
+        assert_eq!(name("{de: Objektspeicher}").in_locale("en"), Some("Objektspeicher"));
+
+        for refused in ["{}", "{de: ' '}", "{fr: Stockage}", "Object Store"] {
+            assert!(with(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
     fn the_defaults_are_the_documented_ones() {
         let config = parse(MINIMAL).expect("a minimal configuration is enough");
         assert!(config.theme.dir.is_none(), "unset means the built-in theme");
+        assert!(config.theme.product_name.is_none());
         assert_eq!(config.session.idle_timeout_mins, 60);
         assert_eq!(config.session.absolute_max_hours, 12);
         assert_eq!(config.login.edge_rate_limit.per_username.base_delay_ms, 250);

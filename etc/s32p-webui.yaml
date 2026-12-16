@@ -48,6 +48,11 @@ theme:
   # path confined to this directory, and `Content-Security-Policy: sandbox`.
   # `.html` is never served from here.
   #dir: /etc/s32p/theme
+  #
+  # What this deployment is called, in place of the theme's `product_name`: so
+  # that deployments sharing a theme can have names of their own. Either
+  # language may be left out and takes the other's.
+  #product_name: { de: "Objektspeicher", en: "Object Store" }
 
 # The S3 endpoint, region and propagation delay the portal shows are not
 # configured here: admind asks the proxy for them over its channel, so they

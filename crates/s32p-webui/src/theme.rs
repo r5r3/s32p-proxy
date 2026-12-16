@@ -37,7 +37,7 @@ use http::{HeaderValue, header};
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 
-use crate::api;
+use crate::{api, config::ProductName};
 
 /// The complete default theme, in the binary.
 #[derive(RustEmbed)]
@@ -164,6 +164,17 @@ impl Theme {
             resolve(&StringsFile::default())
         };
         Ok(Self { dir: Some(canonical), strings })
+    }
+
+    /// The same theme, called `name`: what the deployment's configuration says
+    /// replaces `theme.toml`'s `product_name` in both languages.
+    pub fn named(mut self, name: Option<&ProductName>) -> Self {
+        if let Some(name) = name {
+            for (locale, site) in &mut self.strings {
+                site.product_name = name.in_locale(locale).map(str::to_string);
+            }
+        }
+        self
     }
 
     /// Where this theme comes from, for the startup line: the configured
@@ -452,6 +463,22 @@ mod tests {
         // …and the ones that are not are each their own.
         assert!(de.entitlement_hint.as_deref().expect("a hint").contains("Gruppenleitung"));
         assert!(en.entitlement_hint.as_deref().expect("a hint").contains("group leader"));
+    }
+
+    #[test]
+    fn the_configured_name_replaces_the_themes_and_nothing_else() {
+        let plain = Theme::load(Some(&fixture())).expect("loads");
+        let name = ProductName { de: Some("Datenspeicher".into()), en: None };
+        let named = plain.clone().named(Some(&name));
+        for locale in LOCALES {
+            let (before, after) = (&plain.strings[locale], &named.strings[locale]);
+            assert_eq!(after.product_name.as_deref(), Some("Datenspeicher"), "{locale}");
+            assert_eq!(
+                Site { product_name: before.product_name.clone(), ..after.clone() },
+                *before
+            );
+        }
+        assert_eq!(plain.clone().named(None).strings, plain.strings);
     }
 
     #[test]
