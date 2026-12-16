@@ -983,9 +983,12 @@ The web UI backend's own credential is a **service key**, made with
 `--service`:
 
 ```bash
-s32p-ctl ... user add --service --access-key s32p-webui \
-  --username s32p-webui --uid <uid> --gid <gid>
+s32p-ctl ... user add --service --access-key s32p-webui --username s32p-webui
 ```
+
+The `s32p-admind` package creates the `s32p-webui` account this names on the S3
+host, with a uid of its own that need not match the portal host's. Run the
+command there; elsewhere, give that uid and gid with `--uid` and `--gid`.
 
 It signs the portal's login relay to `s32p-admind`, which is what lets a
 portal login use the *recently confirmed* window
@@ -998,9 +1001,10 @@ portal login use the *recently confirmed* window
   only `s32p-ctl` manages it.
 
 So a service key stolen from the portal host opens relayed logins, which still
-need a person's password, and reaches no data. Give it a uid of its own anyway,
-one that owns nothing and is in no group that does, and list that account in
-admind's `auth.never_login`.
+need a person's password, and reaches no data. Its account must own nothing and
+be in no group that does; list it in admind's `auth.never_login`. It must also
+resolve on the S3 host: admind's deprovisioning sweep, where configured, disables
+a key whose account does not.
 
 Remove a user (optionally scrubs their `access_key` from bucket ACLs):
 
@@ -1276,7 +1280,7 @@ contains AVX-512 code, which it uses only on CPUs that have it.
 | --- | --- | --- |
 | `s32p-proxy` | `s32p-proxy`, `s32p-gateway`, `restricted-exec`, unit, logrotate, sysctl for io_uring | the S3 host |
 | `s32p-proxy-lustre` | the same, the gateway linked against `liblustreapi` | the S3 host, if it is a Lustre client |
-| `s32p-admind` | `s32p-admind`, unit, the `s32p-admin` account | the S3 host |
+| `s32p-admind` | `s32p-admind`, unit, the `s32p-admin` account, and the `s32p-webui` account for the portal's service key | the S3 host |
 | `s32p-webui` | `s32p-webui` with its frontend compiled in, unit, the `s32p-webui` account | the portal host |
 | `s32p-ctl` | operator CLI | wherever operators work |
 | `s32p-cli` | `s32p`, the user CLI | login nodes |

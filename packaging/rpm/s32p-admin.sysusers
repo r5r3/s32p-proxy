@@ -3,3 +3,9 @@
 # group of the proxy's admind socket (`admind_channel.group` in
 # s32p-proxy.yaml), which must hold this account and nothing else.
 u s32p-admin - "s32p admin API (s32p-admind)" - /sbin/nologin
+# The account the portal's service key names (`s32p-ctl user add --service`).
+# Nothing runs as it here: the portal is usually on another host, where
+# s32p-webui.sysusers creates it with the same line. It exists on this one so
+# that the key's username resolves; a key whose account does not is reported by
+# `s32p-ctl user verify` and disabled by admind's deprovisioning sweep.
+u s32p-webui - "s32p self-service portal (s32p-webui)" - /sbin/nologin
