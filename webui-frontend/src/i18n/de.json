@@ -222,7 +222,7 @@
     "go": "Los",
     "noRoots": "Es gibt nichts, was Sie durchsuchen dürfen. Fragen Sie Ihre Systemadministration nach einer Browse-Berechtigung.",
     "noRegisterHere": "In diesem Verzeichnis lässt sich nichts als Bucket registrieren.",
-    "empty": "Dieses Verzeichnis ist leer.",
+    "empty": "In diesem Verzeichnis gibt es nichts anzuzeigen.",
     "more": "Mehr anzeigen",
     "register": "Registrieren",
     "registered": "{name} ist registriert.",

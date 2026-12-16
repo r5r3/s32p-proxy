@@ -613,7 +613,9 @@ fn meta(st: &libc::stat64) -> Meta {
     }
 }
 
-/// One directory level beneath a root.
+/// One directory level beneath a root, without the upload directory and without
+/// names starting with a dot. Display only: a hidden directory named in full is
+/// still listed and stat'ed, as `ls` does.
 fn list(
     staged: &Path,
     hidden: &str,
@@ -636,7 +638,9 @@ fn list(
         ),
         ReadNames::Io(e) => Unresolved::from_io(&e).into_ctl(&req.path),
     })?;
-    names.retain(|n| n != hidden);
+    // Before paging, so a page is full and `next` is right: in a home directory
+    // the dotfiles sort first and would fill the first page.
+    names.retain(|n| n != hidden && !n.starts_with('.'));
     names.sort_unstable();
 
     let start = match &req.after {
@@ -781,10 +785,10 @@ mod tests {
     }
 
     #[test]
-    fn a_level_lists_sorted_with_owner_and_mode_and_hides_only_the_upload_directory() {
+    fn a_level_lists_sorted_with_owner_and_mode_and_hides_dotfiles_and_the_upload_directory() {
         let t = Tree::new("level");
         let r = t.list("").unwrap();
-        assert_eq!(names(&r), [".hidden", "a"]);
+        assert_eq!(names(&r), ["a"]);
         assert_eq!(r.next, None);
 
         let a = entry(&r, "a");
@@ -799,6 +803,38 @@ mod tests {
         let file = entry(&listed, "file.txt").meta.as_ref().unwrap();
         assert!(!file.is_dir);
         assert_eq!(file.size, 5);
+    }
+
+    #[test]
+    fn hidden_names_take_no_room_in_a_page_and_a_hidden_directory_can_still_be_named() {
+        let t = Tree::new("dotfiles");
+        for name in ["b", ".config/app", "uploads"] {
+            fs::create_dir_all(t.root().join(name)).unwrap();
+        }
+        let page = |after: Option<&str>| {
+            list(
+                &t.0.join("staged"),
+                "uploads",
+                100,
+                &ListRequest {
+                    root:  "data".into(),
+                    path:  String::new(),
+                    after: after.map(str::to_string),
+                    limit: Some(1),
+                },
+            )
+            .unwrap()
+        };
+        let first = page(None);
+        assert_eq!((names(&first), first.next.as_deref()), (vec!["a"], Some("a")));
+        let last = page(Some("a"));
+        assert_eq!(
+            (names(&last), last.next.as_deref()),
+            (vec!["b"], None),
+            "`uploads` is hidden too"
+        );
+
+        assert_eq!(names(&t.list(".config").unwrap()), ["app"]);
     }
 
     /// The blocking half reports numbers; the async half names them. Direct

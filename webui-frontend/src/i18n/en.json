@@ -222,7 +222,7 @@
     "go": "Go",
     "noRoots": "There is nowhere you may browse. Ask your operator for a browse grant.",
     "noRegisterHere": "Nothing in this directory can be registered as a bucket.",
-    "empty": "This directory is empty.",
+    "empty": "There is nothing to show in this directory.",
     "more": "Show more",
     "register": "Register",
     "registered": "{name} is registered.",
