@@ -1295,7 +1295,8 @@ everybody out of the portal behind your back.
 
 Build on the oldest EL release you deploy to, because the binaries link
 against the build host's glibc. The script needs the toolchain in
-`rust-toolchain.toml`, pixi, `rpm-build` and `systemd-rpm-macros`. For the
+`rust-toolchain.toml`, pixi, `rpm-build`, `systemd-rpm-macros` and
+`openssl-devel` (`s32p-admind` speaks to LDAP over the system's OpenSSL). For the
 Lustre variant it also needs `lustre-devel`, ideally from the same Lustre
 release as the clients. It refuses a working tree with uncommitted changes
 unless given `--allow-dirty`. The release number is `1` for a commit tagged

@@ -47,9 +47,11 @@ s32p-admin = { path = "../s32p-admin" }
 async-trait = { workspace = true }
 serde_json = { workspace = true }
 
-# The LDAP login provider. rustls with aws-lc-rs, the provider this service
-# installs, rather than the default native-tls, which would link OpenSSL.
-ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-aws-lc-rs"] }
+# The LDAP login provider. Over the system's OpenSSL (native-tls), not rustls as
+# everything else here: rustls has no RSA key exchange, and directories exist
+# that offer nothing else (eDirectory with its default ciphers).
+ldap3 = { version = "0.12", default-features = false, features = ["tls-native"] }
+native-tls = "0.2"
 
 # The `static` login provider: password digests, compared in constant time.
 sha2 = { version = "0.11", optional = true }

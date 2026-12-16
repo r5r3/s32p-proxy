@@ -7,7 +7,8 @@
 //! - **TLS, always, and verified.** `ldaps://`, or `ldap://` with StartTLS;
 //!   `admind` refuses a plain URL at startup (`crate::config`). The certificate
 //!   is checked against `ldap.ca_file` or the system's roots, and no setting
-//!   skips that.
+//!   skips that. TLS 1.2 at least, by OpenSSL rather than rustls: rustls has no
+//!   RSA key exchange, and some directories offer nothing else ([`connector`]).
 //! - **The username in a DN** is escaped per RFC 4514 before it takes the
 //!   template's `{username}`. Login has already refused any username outside the
 //!   access-key charset, none of whose characters needs escaping: the escaping
@@ -52,7 +53,7 @@
 //! handshake or to answer in time, is an error: login reports it as `internal`,
 //! never as a wrong password.
 
-use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::Path, time::Duration};
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -60,6 +61,7 @@ use ldap3::{
     Ldap as Connection, LdapConnAsync, LdapConnSettings, Scope, SearchEntry, SearchResult,
     controls::{Control, RawControl},
 };
+use native_tls::{Certificate, Protocol, TlsConnector};
 
 use crate::{
     config::{LdapConfig, USERNAME_PLACEHOLDER},
@@ -82,15 +84,14 @@ pub struct Ldap {
     account_filter: Option<String>,
     uid_attribute:  Option<String>,
     timeout:        Duration,
-    /// Trusting `ldap.ca_file` alone; `None` for ldap3's own configuration,
-    /// which trusts the system's roots.
-    tls:            Option<Arc<rustls::ClientConfig>>,
+    /// Trusting `ldap.ca_file` alone, or the system's roots without one.
+    tls:            TlsConnector,
 }
 
 impl Ldap {
     /// Everything that can be checked before a login: the CA file above all.
     pub fn new(cfg: &LdapConfig) -> Result<Self> {
-        let tls = cfg.ca_file.as_deref().map(client_config).transpose()?.map(Arc::new);
+        let tls = connector(cfg.ca_file.as_deref(), "ldap.ca_file")?;
         Ok(Self {
             url: cfg.url.clone(),
             starttls: cfg.starttls,
@@ -106,12 +107,10 @@ impl Ldap {
     /// the directory calls usable: `None` if not, and otherwise the uid its entry
     /// carries, when `ldap.verify_uid_attribute` asks for one.
     async fn check(&self, username: &str, password: &str) -> Result<Option<Option<u32>>> {
-        let mut settings = LdapConnSettings::new()
+        let settings = LdapConnSettings::new()
             .set_conn_timeout(self.timeout)
-            .set_starttls(self.starttls);
-        if let Some(tls) = &self.tls {
-            settings = settings.set_config(Arc::clone(tls));
-        }
+            .set_starttls(self.starttls)
+            .set_connector(self.tls.clone());
         let (connection, mut ldap) = LdapConnAsync::with_settings(settings, &self.url)
             .await
             .with_context(|| format!("connect to {}", self.url))?;
@@ -326,20 +325,32 @@ fn tlv(bytes: &[u8]) -> Result<(u8, &[u8], &[u8]), &'static str> {
     Ok((tag, &bytes[..length], &bytes[length..]))
 }
 
-/// A TLS configuration trusting the CAs in `path` and nothing else.
-pub(crate) fn client_config(path: &Path) -> Result<rustls::ClientConfig> {
-    let what = || format!("ldap.ca_file {}", path.display());
-    let pem = std::fs::read(path).with_context(what)?;
-    let mut roots = rustls::RootCertStore::empty();
-    for certificate in rustls_pemfile::certs(&mut pem.as_slice()) {
-        roots.add(certificate.with_context(what)?).with_context(what)?;
+/// What a connection to a directory is secured with: TLS 1.2 or newer, trusting
+/// the CAs in `ca_file` and nothing else, or the system's roots without one. The
+/// certificate and the name in it are always checked. `setting` names the file
+/// in an error.
+///
+/// OpenSSL's, so that a directory which offers only the RSA key exchange can be
+/// reached. That exchange has no forward secrecy; one that does is preferred
+/// wherever the directory offers it.
+pub(crate) fn connector(ca_file: Option<&Path>, setting: &str) -> Result<TlsConnector> {
+    let mut builder = TlsConnector::builder();
+    builder.min_protocol_version(Some(Protocol::Tlsv12));
+    if let Some(path) = ca_file {
+        let what = || format!("{setting} {}", path.display());
+        let pem = std::fs::read(path).with_context(what)?;
+        let mut any = false;
+        for certificate in rustls_pemfile::certs(&mut pem.as_slice()) {
+            let certificate = certificate.with_context(what)?;
+            builder.add_root_certificate(Certificate::from_der(&certificate).with_context(what)?);
+            any = true;
+        }
+        if !any {
+            bail!("{} holds no certificate", what());
+        }
+        builder.disable_built_in_roots(true);
     }
-    if roots.is_empty() {
-        bail!("{} holds no certificate", what());
-    }
-    Ok(rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth())
+    builder.build().context("setting up TLS for LDAP")
 }
 
 #[cfg(test)]
@@ -358,10 +369,6 @@ mod tests {
             verify_uid_attribute: Some("uidNumber".into()),
             timeout_secs:         2,
         }
-    }
-
-    fn install_crypto_provider() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
 
     #[test]
@@ -463,7 +470,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_blank_password_is_refused_without_connecting() {
-        install_crypto_provider();
         // Nothing listens there: had it connected, this would be an error.
         let ldap = Ldap::new(&config("ldaps://127.0.0.1:1")).unwrap();
         for password in ["", "  "] {
@@ -473,14 +479,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_directory_that_cannot_be_reached_is_an_error_not_a_refusal() {
-        install_crypto_provider();
         let ldap = Ldap::new(&config("ldaps://127.0.0.1:1")).unwrap();
         assert!(ldap.authenticate("alice", "a-password").await.is_err());
     }
 
     #[test]
     fn a_ca_file_without_a_certificate_is_refused_at_startup() {
-        install_crypto_provider();
         let dir = tempfile::tempdir().unwrap();
         let empty = dir.path().join("ca.pem");
         std::fs::write(&empty, b"").unwrap();

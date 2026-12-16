@@ -24,13 +24,14 @@
 //! resolves the name through `getpwnam` / `getgrnam` and `sharing.deny_groups`
 //! exactly as it resolves a name nobody suggested.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use ldap3::{
     Ldap as Connection, LdapConnAsync, LdapConnSettings, Scope, SearchEntry, SearchResult,
 };
+use native_tls::TlsConnector;
 
 use crate::config::{DirectorySearchConfig, QUERY_PLACEHOLDER, SearchConfig};
 
@@ -56,9 +57,9 @@ pub struct DirectorySearch {
     url:      String,
     starttls: bool,
     timeout:  Duration,
-    /// Trusting `directory_search.ca_file` alone; `None` for ldap3's own
-    /// configuration, which trusts the system's roots.
-    tls:      Option<Arc<rustls::ClientConfig>>,
+    /// Trusting `directory_search.ca_file` alone, or the system's roots without
+    /// one.
+    tls:      TlsConnector,
     users:    Option<SearchConfig>,
     groups:   Option<SearchConfig>,
 }
@@ -67,12 +68,7 @@ impl DirectorySearch {
     /// Everything that can be checked before the first query: the CA file above
     /// all.
     pub fn new(cfg: &DirectorySearchConfig) -> Result<Self> {
-        let tls = cfg
-            .ca_file
-            .as_deref()
-            .map(crate::ldap::client_config)
-            .transpose()?
-            .map(Arc::new);
+        let tls = crate::ldap::connector(cfg.ca_file.as_deref(), "directory_search.ca_file")?;
         Ok(Self {
             url: cfg.url.clone(),
             starttls: cfg.starttls,
@@ -113,12 +109,10 @@ impl DirectorySearch {
     /// empty password is refused before it can become one. It is safe only
     /// because nothing it can read decides anything.
     async fn connect_anonymous(&self) -> Result<Connection> {
-        let mut settings = LdapConnSettings::new()
+        let settings = LdapConnSettings::new()
             .set_conn_timeout(self.timeout)
-            .set_starttls(self.starttls);
-        if let Some(tls) = &self.tls {
-            settings = settings.set_config(Arc::clone(tls));
-        }
+            .set_starttls(self.starttls)
+            .set_connector(self.tls.clone());
         let (connection, mut ldap) = LdapConnAsync::with_settings(settings, &self.url)
             .await
             .with_context(|| format!("connect to {}", self.url))?;

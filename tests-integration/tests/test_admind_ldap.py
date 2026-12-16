@@ -22,6 +22,8 @@ from __future__ import annotations
 import grp
 import os
 import pwd
+import socket
+import ssl
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -75,6 +77,7 @@ def world(
     *,
     entries: list[Entry],
     starttls: bool = False,
+    rsa_key_exchange_only: bool = False,
     templates: tuple[str, ...] = (PEOPLE,),
     account_filter: str | None = None,
     server_pki: Pki | None = None,
@@ -86,7 +89,12 @@ def world(
     trusts: by default the suite's own, which verify."""
     served = server_pki or pki
     ldap = FakeLdapServer(
-        tmp_path / "ldap", cert=served.cert, key=served.key, entries=entries, starttls=starttls
+        tmp_path / "ldap",
+        cert=served.cert,
+        key=served.key,
+        entries=entries,
+        starttls=starttls,
+        rsa_key_exchange_only=rsa_key_exchange_only,
     )
     settings: dict = {
         "url": ldap.url,
@@ -235,6 +243,30 @@ def test_a_directory_certificate_that_does_not_verify_gets_no_password(
         ops = [q["op"] for q in w.ldap.requests()]
         expected = ["bind", "search"]
         assert ops == (["starttls", *expected] if starttls else expected), ops
+
+
+@pytest.mark.parametrize("starttls", [False, True], ids=["ldaps", "starttls"])
+def test_a_directory_offering_only_the_rsa_key_exchange_is_reached(tmp_path, tls_pki, starttls):
+    """eDirectory's default, which rustls cannot speak to. Still verified."""
+    unknown_ca = make_pki(tmp_path / "unknown-ca", sans=("IP:127.0.0.1",))
+    options = {"entries": [entry(PEOPLE)], "starttls": starttls, "rsa_key_exchange_only": True}
+    with world(tmp_path / "trusted", tls_pki, **options) as w:
+        if not starttls:
+            ciphers = ssl.create_default_context()
+            ciphers.check_hostname = False
+            ciphers.verify_mode = ssl.CERT_NONE
+            ciphers.set_ciphers("ECDHE")
+            ciphers.maximum_version = ssl.TLSVersion.TLSv1_2
+            with (
+                socket.create_connection(("127.0.0.1", w.ldap.port)) as raw,
+                pytest.raises(ssl.SSLError),
+            ):
+                ciphers.wrap_socket(raw)
+        r = _login(w, ME.pw_name)
+        assert r.status_code == 200, r.text
+    with world(tmp_path / "unknown", tls_pki, trusted_ca=unknown_ca.ca, **options) as w:
+        assert _login(w, ME.pw_name).status_code == 500
+        assert w.ldap.binds() == []
 
 
 def test_a_user_under_a_later_template_logs_in(tmp_path, tls_pki):

@@ -55,7 +55,8 @@ class Entry:
 
 class FakeLdapServer:
     """One fake directory on a loopback port: LDAPS, or plain LDAP that offers
-    StartTLS."""
+    StartTLS. `rsa_key_exchange_only` is eDirectory with its default ciphers:
+    TLS 1.2, and no key exchange with forward secrecy."""
 
     def __init__(
         self,
@@ -65,6 +66,7 @@ class FakeLdapServer:
         key: Path,
         entries: list[Entry],
         starttls: bool = False,
+        rsa_key_exchange_only: bool = False,
     ):
         self.work_dir = Path(work_dir)
         self.work_dir.mkdir(parents=True, exist_ok=True)
@@ -78,6 +80,7 @@ class FakeLdapServer:
         self.config_path.write_text(json.dumps({
             "port": self.port,
             "starttls": starttls,
+            "rsa_key_exchange_only": rsa_key_exchange_only,
             "cert": str(cert),
             "key": str(key),
             "record": str(self.record_path),
@@ -155,6 +158,10 @@ def _run(config: dict, record: IO[str]) -> None:
     chain = Path(config["cert"]).read_bytes()
     leaf = chain.split(b"-----END CERTIFICATE-----")[0] + b"-----END CERTIFICATE-----\n"
     tls = ssl.PrivateCertificate.loadPEM(leaf + Path(config["key"]).read_bytes()).options()
+    if config["rsa_key_exchange_only"]:
+        context = tls.getContext()
+        context.set_max_proto_version(0x0303)  # TLS 1.2; 1.3 has no RSA key exchange
+        context.set_cipher_list(b"AES256-GCM-SHA384")
     entries = {e["dn"].lower(): e for e in config["entries"]}
 
     def note(**fields) -> None:
